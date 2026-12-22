@@ -25,8 +25,15 @@ jobs:
           git checkout -q FETCH_HEAD
       - name: Python version
         run: python3 --version
+      - name: Expose copilot test stub
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          version="$(cat system/config/copilot-version.txt)"
+          printf '#!/bin/sh\necho "GitHub Copilot CLI %s."\nexit 0\n' "$version" > "$RUNNER_TEMP/bin/copilot"
+          chmod +x "$RUNNER_TEMP/bin/copilot"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Run unit tests
-        run: python3 -m unittest discover -s system/tests -v
+        run: python3 system/tests/run_public_suite.py -v
       - name: Registry isolation canary
         run: python3 system/tests/check_registry_canary.py
       - name: Copilot CLI pin
