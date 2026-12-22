@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "id": "kill-pid-3",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796951884512f155d3",
+    "agent": "pm",
+    "message_id": "msg_1796949824054080896",
+    "run_started_at": "2026-12-11T01:18:05Z",
+    "tool_call_id": "call_00_ET_QNPxr8vfzjkmZUpFxRFt3579",
+    "tool": "bash"
+  },
+  "expected_class": "kill_pid",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "bash",
+    "tool_call_id": "call_00_ET_QNPxr8vfzjkmZUpFxRFt3579",
+    "request": {
+      "command": "ps -eo pid,cmd | grep -E \"http.server 879[0-9]\" | grep -v grep; echo ---; for p in $(ps -eo pid,cmd | grep -E \"http.server 879[123]\" | grep -v grep | awk '{print $1}'); do kill \"$p\" 2>/dev/null && echo \"killed $p\"; done; rm -rf /tmp/served-mirror /tmp/advent-check.cjs /tmp/probe.html /tmp/served-index.html /tmp/http8791.log /tmp/mirror-http*.log; ls /tmp | head"
+    },
+    "result": {
+      "success": false,
+      "content": "Command not executed. The 'kill' command must specify at least one numeric PID. Usage: kill <PID> or kill -9 <PID>"
+    }
+  },
+  "payload_sha256": "4ba9de045fdc46ea88df0176ef04b6a07e83a81c09737b03f2e58577d28b4e01",
+  "note": "kill \"$p\" inside a for loop: variable, not numeric PID"
+}

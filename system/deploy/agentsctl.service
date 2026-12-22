@@ -1,0 +1,30 @@
+[Unit]
+Description=agentsctl supervisor (autonomous Copilot CLI agent org)
+Documentation=file:/home/user/projects/agents/README.md
+After=network-online.target
+Wants=network-online.target
+# Stop an infinite crash loop at five starts in five minutes; the
+# watchdog timer (agentsctl-watchdog.timer) then repairs or rolls back.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Edit User and all paths for your account.
+User=user
+WorkingDirectory=/home/user/projects/agents
+# Provider + SMTP credentials. Also keeps them out of the unit file.
+EnvironmentFile=/home/user/projects/agents/copilot.env
+Environment=AGENTS_MAX_PARALLEL=4
+Environment=AGENTS_POLL_SECONDS=2
+ExecStart=/home/user/projects/agents/agentsctl daemon
+UMask=0077
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=120
+StandardOutput=append:/home/user/projects/agents/runtime/logs/supervisor.log
+StandardError=append:/home/user/projects/agents/runtime/logs/supervisor.log
+
+[Install]
+WantedBy=multi-user.target

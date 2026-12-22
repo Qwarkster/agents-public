@@ -1,0 +1,1059 @@
+#!/usr/bin/env python3
+"""Scripted browser check for the box dock's rendered geometry.
+
+A panel paints only as a member of a layout container (2026-11-28), so the
+dock's measurable units are the containers plus Send work, and the panels are
+slices of a container's body. This boots the real
+system/agentsctl/static/index.html in headless Chromium at 1440x900,
+1280x720 and 600x900 with a legacy agents.dock.v1 payload (half heights and
+#742's dock.resultWidth) and asserts:
+
+  * there is no height control and no half/full height class or dataset,
+  * the legacy heights map is ignored and never written back,
+  * desktop: the active workspace's containers plus Send work are the dock
+    sections, they share one band (same top and height), sit left to right
+    with no overlap, and no container from another workspace paints,
+  * a panel paints only inside a container: every painted panel is a member of
+    one, exactly once, and the painted set matches the dock state,
+  * inside a container the members stack: one column, equal slices of the body
+    on the dock's gap scale, filling it with no overlap and nothing painted
+    outside the container,
+  * nothing scrolls sideways (the page, or main at desktop), and the dock band
+    never gains its own vertical scroll for the default layout,
+  * the width control moves only the width of the section it is on (Send work
+    or a container): flex -> 30/40/50% -> flex keeps it in the same band as its
+    siblings, leaves every rendered height alone, and reflows the members of a
+    pinned container to its new width at unchanged heights; two containers
+    pinned at 50% land on the flex pair geometry,
+  * at 600px the deck is the panel set: every panel is one viewport-wide page
+    in the swipe strip, no box paints a page or a frame, the document never
+    scrolls horizontally and a pinned % (on a box included) never shrinks a
+    page,
+  * a Result panel seeded on another workspace is revealed into a container,
+    focused, and never steals an answer draft.
+
+Chromium comes from $PANEL_CHROMIUM or the Playwright cache; without a browser
+the check skips (exit 0) instead of failing a host that has none.
+
+    python3 system/tests/panel_geometry_check.py
+
+What a headless script cannot prove (check by hand; the dock is full height
+everywhere, so neither may reintroduce a height control):
+
+Container and member drag at 1440x900:
+
+  1. Open :8787 on a workspace with at least two containers.
+  2. Drag a container by its grip onto its sibling and hold: the dock paints
+     the end state under the pointer (the dragged box sits where it would land)
+     while nothing resizes and no insertion bar, outline or ghost appears.
+     Releasing inserts the box there; grabbing it again and dropping it on the
+     same edge is a no-op, not a swap.
+  3. Drag a member by its grip inside a container, over another member: the
+     only slots are between members inside that box (never between boxes), and
+     releasing reorders only the stack. Releasing outside every box is a no-op.
+  4. Reload and confirm the new order persisted in agents.dock.v1.
+
+Mobile stacking at <=600px:
+
+  1. Set DevTools to 390x844 (or any width <=600) and reload.
+  2. Swipe the strip: every page is one container (or Send work), the page
+     scrolls vertically, no member is wider than the viewport, and there is no
+     horizontal scrollbar on the document.
+  3. Repeat once with a persisted 30% width on a container: it must stay a full
+     page and must not overflow.
+  4. Check both light and dark themes for readable contrast.
+"""
+import glob
+import html
+import json
+import os
+import re
+import subprocess
+
+import panel_chrome
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# PANEL_INDEX lets the red-test proof point the harness at a pre-fix build
+# (e.g. `git show <old>:system/agentsctl/static/index.html > /tmp/old.html`).
+INDEX = os.environ.get("PANEL_INDEX") or os.path.join(
+    ROOT, "system", "agentsctl", "static", "index.html")
+SIZES = ("1440,900", "1280,720", "600,900")
+
+SEED = """<script>
+try { localStorage.setItem("agents.dock.v1", JSON.stringify({
+  heights: { follow: "half", queue: "half", agents: "half" },
+  followTab: "result",
+  resultWidth: 30
+})); } catch (e) {}
+</script>"""
+
+# Two containers on one workspace and Send work beside them. The remaining
+# panels keep their default homes, so their containers are hidden here and the
+# band is deterministic: box1, box2, compose.
+WIDTH_SEED = """<script>
+try { localStorage.setItem("agents.dock.v1", JSON.stringify({
+  rev: 3,
+  workspace: "w1",
+  order: ["queue", "inbox", "artifacts", "prs"],
+  placement: { queue: "w1", inbox: "w1", artifacts: "w1", prs: "w1",
+               compose: "w1" },
+  boxes: ["box1", "box2"],
+  boxPlacement: { box1: "w1", box2: "w1" },
+  boxAt: { box1: 0, box2: 2 },
+  boxParent: { queue: "box1", inbox: "box1", artifacts: "box2", prs: "box2" },
+  hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} }
+})); } catch (e) {}
+</script>"""
+
+PROBE = r"""
+<script>
+setTimeout(function () {
+  var out = {errors: []};
+  function n(v) { return Math.round(v * 100) / 100; }
+  function rect(el) {
+    var b = el.getBoundingClientRect();
+    return {x: n(b.x), y: n(b.y), w: n(b.width), h: n(b.height),
+            right: n(b.right), bottom: n(b.bottom)};
+  }
+  function shown(el) {
+    if (!el) return false;
+    var cs = getComputedStyle(el);
+    var b = el.getBoundingClientRect();
+    return cs.display !== "none" && cs.visibility !== "hidden" &&
+           b.width > 1 && b.height > 1;
+  }
+  function name(el) {
+    return el.dataset.panel || el.dataset.dock || el.id || "?";
+  }
+  function hit(a, b) {
+    return a.x < b.right - 1 && b.x < a.right - 1 &&
+           a.y < b.bottom - 1 && b.y < a.bottom - 1;
+  }
+  function members(el) {
+    return Array.prototype.filter.call(
+      el.querySelectorAll(".box-body > .panel, .box-body > .composer"),
+      function (child) { return shown(child); });
+  }
+  function bandOf(main) {
+    var cs = getComputedStyle(main);
+    return {w: n(main.clientWidth - parseFloat(cs.paddingLeft) -
+                 parseFloat(cs.paddingRight)),
+            h: n(main.clientHeight - parseFloat(cs.paddingTop) -
+                 parseFloat(cs.paddingBottom)),
+            gap: parseFloat(cs.columnGap) || 0};
+  }
+  try {
+    var main = document.querySelector("main");
+    out.vw = window.innerWidth;
+    out.vh = window.innerHeight;
+    out.mobile = document.body.classList.contains("mobile-shell");
+    out.band = bandOf(main);
+    out.heightControls = document.querySelectorAll(".ph-height").length;
+    out.heightState = Array.prototype.slice.call(
+      document.querySelectorAll(".half-height, .full-height, [data-height]"))
+      .map(name);
+    out.persistedHasHeights = false;
+    try { var raw = JSON.parse(localStorage.getItem("agents.dock.v1") || "null");
+      out.persistedHasHeights = !!(raw && "heights" in raw); } catch (e) {}
+    out.dockHasHeights = typeof dock !== "undefined" && "heights" in dock;
+    out.hasResultPanel = !!document.querySelector(
+      '#left .panel[data-panel="result"]');
+    out.consoleInFollow = !!document.querySelector('[data-panel="follow"] #d-side');
+    out.resultInDock = !!document.querySelector(
+      '#left .panel[data-panel="result"] #d-main');
+    // On the mobile gate a box is display:contents chrome, so the measured
+    // units are the panel pages; on desktop they are the box sections.
+    out.sections = out.mobile ? [] : Array.prototype.filter.call(
+      document.querySelectorAll("#left > .panel.box, main > .composer"),
+      shown).map(function (el) {
+        var box = el.classList.contains("box");
+        var body = box ? el.querySelector(".box-body") : null;
+        return {id: name(el), box: box, rect: rect(el),
+                body: body ? rect(body) : null,
+                gap: body ? (parseFloat(getComputedStyle(body).rowGap) || 0) : 0,
+                members: (box ? members(el) : []).map(function (child) {
+                  return {id: name(child), rect: rect(child)};
+                })};
+      });
+    out.pages = Array.prototype.filter.call(
+      document.querySelectorAll(".mobile-page"), shown).map(function (el) {
+        return {id: name(el), rect: rect(el),
+                // The strip paints slide i at --mobile-order i, so the deck
+                // order is the computed order, never the DOM order.
+                order: parseInt(getComputedStyle(el).order, 10) || 0,
+                wsFixed: el.classList.contains("ws-fixed")};
+      });
+    // Painted panels: members of every shown container, plus Send work when it
+    // paints in its own slot (it is the one non-panel section).
+    var painted = [];
+    function add(id) { if (painted.indexOf(id) < 0) painted.push(id); }
+    out.sections.forEach(function (s) {
+      if (s.box) s.members.forEach(function (m) { add(m.id); });
+      else add(s.id);
+    });
+    if (out.mobile) painted = out.pages.map(function (p) { return p.id; });
+    out.painted = painted;
+    out.duplicates = out.painted.filter(function (id, index) {
+      return out.painted.indexOf(id) !== index;
+    });
+    out.outsideBox = out.mobile ? [] : Array.prototype.filter.call(
+      document.querySelectorAll("main .panel, main .composer"),
+      function (el) {
+        if (!shown(el) || el.classList.contains("box")) return false;
+        // Send work is the one non-panel section and keeps its own slot.
+        if (el.dataset.dock === COMPOSE) return false;
+        return !el.closest(".box");
+      }).map(name);
+    out.allBoxes = Array.prototype.slice.call(
+      document.querySelectorAll("#left > .panel.box")).map(name);
+    out.hiddenBoxes = Array.prototype.filter.call(
+      document.querySelectorAll("#left > .panel.box"),
+      function (el) { return !shown(el); }).map(name);
+    out.overlaps = [];
+    for (var i = 0; i < out.sections.length; i++)
+      for (var j = i + 1; j < out.sections.length; j++)
+        if (hit(out.sections[i].rect, out.sections[j].rect))
+          out.overlaps.push(out.sections[i].id + " overlaps " +
+                            out.sections[j].id);
+    out.overflowMain = main.scrollWidth - main.clientWidth;
+    out.overflowDoc = document.documentElement.scrollWidth -
+                      document.documentElement.clientWidth;
+    out.dockH = main.clientHeight;
+    out.dockScrollH = main.scrollHeight;
+    out.pageScrollH = document.scrollingElement.scrollHeight;
+    out.pageClientH = document.documentElement.clientHeight;
+    out.pageScrollW = document.scrollingElement.scrollWidth;
+    out.pageClientW = document.documentElement.clientWidth;
+    out.mobileTabs = Array.prototype.slice.call(
+      document.querySelectorAll("#mobile-tabs [data-mobile-tab]"))
+      .map(function (el) { return el.dataset.mobileTab; });
+    // The paint set the dock state promises. Box membership is the paint
+    // condition, so an unboxed panel is expected to be absent everywhere.
+    if (typeof dock !== "undefined" && typeof WORKSPACE_PANELS !== "undefined") {
+      // The mobile deck lists every panel once (Send work included) whatever
+      // its workspace, box or hide flag; desktop still paints box members.
+      out.expected = out.mobile ? WORKSPACE_PANELS.slice()
+        : WORKSPACE_PANELS.filter(function (id) {
+            // Paint is gated on box membership, so an unboxed panel (Logs
+            // until the human opts in) is expected to be absent everywhere.
+            return panelVisible(dock.hidden, id) &&
+                   (id === COMPOSE || !!boxForPanel(id));
+          });
+      out.expectedSections = out.mobile ? []
+        : (dock.boxes || []).filter(function (id) {
+            return boxVisible(id);
+          }).concat(dock.hidden[COMPOSE] ? [] : [COMPOSE]);
+    }
+  } catch (e) { out.errors.push(String(e && e.stack || e)); }
+  var pre = document.createElement("pre");
+  pre.id = "geom";
+  pre.textContent = JSON.stringify(out);
+  document.body.appendChild(pre);
+}, 600);
+</script>"""
+
+
+WIDTH_SCENARIO = r"""
+<script>
+setTimeout(function () {
+  var out = {errors: [], states: {}};
+  function n(v) { return Math.round(v * 100) / 100; }
+  function rect(el) {
+    var b = el.getBoundingClientRect();
+    return {x: n(b.x), y: n(b.y), w: n(b.width), h: n(b.height),
+            right: n(b.right), bottom: n(b.bottom)};
+  }
+  function shown(el) {
+    if (!el) return false;
+    var cs = getComputedStyle(el);
+    var b = el.getBoundingClientRect();
+    return cs.display !== "none" && cs.visibility !== "hidden" &&
+           b.width > 1 && b.height > 1;
+  }
+  function name(el) { return el.dataset.panel || el.dataset.dock || el.id; }
+  function bandOf(main) {
+    var cs = getComputedStyle(main);
+    return {w: n(main.clientWidth - parseFloat(cs.paddingLeft) -
+                 parseFloat(cs.paddingRight)),
+            h: n(main.clientHeight - parseFloat(cs.paddingTop) -
+                 parseFloat(cs.paddingBottom)),
+            gap: parseFloat(cs.columnGap) || 0};
+  }
+  function sections() {
+    return Array.prototype.filter.call(
+      document.querySelectorAll("#left > .panel.box, main > .composer"),
+      shown);
+  }
+  function snap(tag) {
+    var main = document.querySelector("main");
+    out.states[tag] = {
+      vw: window.innerWidth,
+      band: bandOf(main),
+      sections: sections().map(function (el) {
+        var box = el.classList.contains("box");
+        var body = box ? el.querySelector(".box-body") : null;
+        return {id: name(el), box: box, rect: rect(el),
+                body: body ? rect(body) : null,
+                gap: body ? (parseFloat(getComputedStyle(body).rowGap) || 0) : 0,
+                members: (box ? Array.prototype.filter.call(
+                  el.querySelectorAll(".box-body > .panel, .box-body > .composer"),
+                  function (child) { return shown(child); }) : [])
+                  .map(function (child) {
+                    return {id: name(child), rect: rect(child)};
+                  })};
+      }),
+      pages: Array.prototype.filter.call(
+        document.querySelectorAll(".mobile-page"), shown).map(function (el) {
+          return {id: name(el), rect: rect(el)};
+        }),
+      overflowMain: main.scrollWidth - main.clientWidth,
+      overflowDoc: document.documentElement.scrollWidth -
+                   document.documentElement.clientWidth,
+      dockH: main.clientHeight,
+      dockScrollH: main.scrollHeight,
+      pageScrollH: document.scrollingElement.scrollHeight,
+      pageClientH: document.documentElement.clientHeight,
+      pageScrollW: document.scrollingElement.scrollWidth,
+      pageClientW: document.documentElement.clientWidth,
+    };
+  }
+  function setWidth(id, value) {
+    var btn = document.querySelector(
+      '[data-panel-width="' + id + '"] [data-width="' + value + '"]');
+    if (!btn) throw new Error("no width button " + id + "=" + value);
+    btn.click();
+  }
+  // Fixture isolation only: the pair comparison needs exactly two sections in
+  // the band, so the third container and Send work are taken out of flow. They
+  // are put back before the next state is measured.
+  function isolate(ids) {
+    // The gate dissolves boxes, so hiding one here would hide its member
+    // pages; the mobile page width check needs the whole deck.
+    if (document.body.classList.contains("mobile-shell")) return;
+    Array.prototype.forEach.call(
+      document.querySelectorAll("#left > .panel.box, main > .composer"),
+      function (el) {
+        var id = name(el);
+        el.style.display = ids.indexOf(id) >= 0 ? "" : "none";
+      });
+  }
+  function restore() {
+    if (document.body.classList.contains("mobile-shell")) return;
+    isolate(["box1", "box2", "compose"]);
+  }
+  try {
+    restore();
+    setWidth("box1", "flex"); setWidth("box2", "flex");
+    setWidth("compose", "flex");
+    snap("all-flex");
+    ["30", "40", "50"].forEach(function (pct) {
+      setWidth("compose", pct); snap("compose" + pct);
+    });
+    setWidth("compose", "flex"); snap("compose-back");
+    ["30", "40", "50"].forEach(function (pct) {
+      setWidth("box1", pct);
+      // The pinned container's members must reflow to its new width at the
+      // same heights: read them off the same snapshot.
+      snap("box" + pct);
+    });
+    setWidth("box1", "flex"); snap("box-back");
+
+    // Two sections only: pinning both containers at 50% must reproduce the
+    // flex pair, exactly like two flex panels did before the box model.
+    isolate(["box1", "box2"]);
+    snap("pair-flex");
+    setWidth("box1", "50"); setWidth("box2", "50");
+    snap("pair50");
+    setWidth("box1", "flex"); setWidth("box2", "flex");
+    restore();
+
+    // Send work is the one non-panel section: its own width control moves it
+    // and leaves the containers on the same band.
+    setWidth("compose", "30"); snap("compose30-wide");
+    setWidth("compose", "flex");
+  } catch (e) { out.errors.push(String(e && e.stack || e)); }
+  var pre = document.createElement("pre");
+  pre.id = "scenario";
+  pre.textContent = JSON.stringify(out);
+  document.body.appendChild(pre);
+}, 1200);
+</script>"""
+
+# Reveal/focus coverage. The Result panel now lives inside a container, so the
+# page seeds it on another workspace (therefore off-view) and exercises the real
+# reveal path: show it here inside a container, move focus only when it was
+# off-view, and never past the answer draft/focus guard.
+REVEAL_SEED = """<script>
+try {
+  localStorage.setItem("agents.dock.v1", JSON.stringify({
+    workspace: "w1",
+    placement: { result: "w2" }
+  }));
+  // Both width keys exist so the migration has to retire the legacy one
+  // without touching the value the human already chose under the new key.
+  localStorage.setItem("agents.result.panelWidth.v1", "45");
+  localStorage.setItem("agents.result.overlayWidth.v1", "70");
+} catch (e) {}
+</script>"""
+
+REVEAL_SCENARIO = r"""
+<script>
+setTimeout(function () {
+  var out = {};
+  function onScreen(el) {
+    // resultPanelInView() is the state predicate; at <=900px the stacked dock
+    // is a long page, so "shown" only means rendered, not above the fold.
+    if (!el || el.classList.contains("hidden-panel")) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }
+  try {
+    var panel = document.querySelector('#left .panel[data-panel="result"]');
+    out.panelFound = !!panel;
+    out.hasReveal = typeof revealResultPanel === "function";
+    out.hasInView = typeof resultPanelInView === "function";
+    out.hasGuard = typeof answerBlocksFollow === "function";
+    out.legacyRemoved = localStorage.getItem(
+      "agents.result.overlayWidth.v1") === null;
+    if (out.hasReveal && out.hasInView && out.hasGuard && panel) {
+      // Positive: seeded on w2 while w1 is active, so it is off-view.
+      out.offViewBootHidden = panel.classList.contains("hidden-panel");
+      out.offViewBootInView = resultPanelInView();
+      revealResultPanel();
+      out.offViewShown = onScreen(panel);
+      out.offViewInView = resultPanelInView();
+      out.offViewFocused = document.activeElement === panel;
+      // The gate dissolves boxes, so on mobile the painted page itself is the
+      // revealed container; on desktop it is the box the panel was placed in.
+      var mobile = document.body.classList.contains("mobile-shell");
+      var shownBox = panel.closest(".box");
+      out.offViewInBox = mobile
+        ? panel.classList.contains("mobile-page") && onScreen(panel)
+        : !!shownBox && shownBox.classList.contains("panel") &&
+          !shownBox.classList.contains("hidden-panel") &&
+          shownBox.getBoundingClientRect().width > 1;
+      // Hidden: hide the now-visible panel, then reveal it back.
+      hidePanel("result");
+      out.hiddenBeforeReveal = panel.classList.contains("hidden-panel") &&
+                               !resultPanelInView();
+      revealResultPanel();
+      out.hiddenShown = onScreen(panel);
+      out.hiddenInView = resultPanelInView();
+      out.hiddenFocused = document.activeElement === panel;
+      var backBox = panel.closest(".box");
+      out.hiddenInBox = mobile
+        ? panel.classList.contains("mobile-page") && onScreen(panel)
+        : !!backBox && !backBox.classList.contains("hidden-panel");
+      // Negative: an unsaved answer draft must survive reveal untouched.
+      var answer = document.querySelector("#d-answer");
+      var wrap = document.createElement("div");
+      wrap.className = "answer-box";
+      var input = document.createElement("textarea");
+      input.value = "half-written answer";
+      wrap.appendChild(input);
+      answer.appendChild(wrap);
+      answerMessageId = "probe-answer";
+      input.focus();
+      out.guardActive = answerBlocksFollow();
+      // Off-view again, with the draft still in the (now hidden) form: this is
+      // the state a poll-driven reveal can reach while the human is answering.
+      assignPanel("result", "w2");
+      out.draftBefore = input.value;
+      var scrollBefore = document.scrollingElement.scrollTop;
+      revealResultPanel();
+      out.guardShown = onScreen(panel);
+      out.guardInView = resultPanelInView();
+      out.guardStoleFocus = document.activeElement === panel;
+      out.guardKeptDraft = input.value === out.draftBefore;
+      out.guardKeptScroll = document.scrollingElement.scrollTop === scrollBefore;
+      answerMessageId = null;
+      answer.innerHTML = "";
+    }
+  } catch (e) { out.error = String(e && e.stack || e); }
+  var pre = document.createElement("pre");
+  pre.id = "scenario";
+  pre.textContent = JSON.stringify(out);
+  document.body.appendChild(pre);
+}, 900);
+</script>"""
+
+
+def measure(browser, page, size, marker="geom", budget=6000):
+    run = panel_chrome.run(
+        browser,
+        ["--headless", "--disable-gpu", "--no-sandbox",
+         "--window-size=" + size, "--virtual-time-budget=" + str(budget),
+         "--dump-dom", "file://" + page], timeout=120)
+    match = re.search(r'<pre[^>]*id="' + marker + r'"[^>]*>(.*?)</pre>',
+                      run.stdout, re.S)
+    if not match:
+        raise SystemExit("no %s probe in the DOM dump for %s" % (marker, size))
+    data = json.loads(html.unescape(match.group(1)))
+    if data.get("error"):
+        raise SystemExit("%s probe failed for %s: %s"
+                         % (marker, size, data["error"]))
+    return data
+
+
+def _overlap(a, b):
+    return (a["x"] < b["right"] - 1 and b["x"] < a["right"] - 1 and
+            a["y"] < b["bottom"] - 1 and b["y"] < a["bottom"] - 1)
+
+
+def _stack(tag, label, section, failures):
+    """Members are equal slices of the container body, one column, no overlap.
+
+    Desktop only: the body is the stack and every member is bounded to its
+    slice. On a phone the container is a page and its members flow at natural
+    height inside the page's own scroller, so `_mobile_stack` checks them.
+    """
+    body = section["body"]
+    kids = section["members"]
+    if not body:
+        failures.append("%s %s: container has no body box" % (tag, label))
+        return
+    if not kids:
+        failures.append("%s %s: painted container stacks no panels"
+                        % (tag, label))
+        return
+    first = kids[0]["rect"]
+    if abs(first["y"] - body["y"]) > 2:
+        failures.append("%s %s: the first member starts %rpx below the body "
+                        "top %r" % (tag, label, first["y"] - body["y"],
+                                    body["y"]))
+    heights = [m["rect"]["h"] for m in kids]
+    if max(heights) - min(heights) > 2:
+        failures.append("%s %s: members are not equal slices of the stack "
+                        "(%r)" % (tag, label, heights))
+    for member in kids:
+        r = member["rect"]
+        if abs(r["w"] - body["w"]) > 1:
+            failures.append("%s %s: %s is %rpx wide inside a %rpx body"
+                            % (tag, label, member["id"], r["w"], body["w"]))
+        if abs(r["x"] - body["x"]) > 1:
+            failures.append("%s %s: %s is indented %rpx from the body edge"
+                            % (tag, label, member["id"], r["x"] - body["x"]))
+        if (r["x"] < section["rect"]["x"] - 1 or
+                r["right"] > section["rect"]["right"] + 1):
+            failures.append("%s %s: %s paints outside its container (%r)"
+                            % (tag, label, member["id"], r))
+        if (r["y"] < section["rect"]["y"] - 1 or
+                r["bottom"] > section["rect"]["bottom"] + 1):
+            failures.append("%s %s: %s paints past the container band (%r)"
+                            % (tag, label, member["id"], r))
+    for i in range(len(kids)):
+        for j in range(i + 1, len(kids)):
+            if _overlap(kids[i]["rect"], kids[j]["rect"]):
+                failures.append("%s %s: %s and %s overlap"
+                                % (tag, label, kids[i]["id"], kids[j]["id"]))
+    gap = section["gap"]
+    filled = sum(heights) + (len(kids) - 1) * gap
+    if abs(filled - body["h"]) > 2:
+        failures.append("%s %s: the stack fills %rpx of its %rpx body "
+                        "(gap %r)" % (tag, label, filled, body["h"], gap))
+
+
+def _mobile_stack(tag, label, section, failures):
+    """A phone page flows its members at natural height inside its scroller."""
+    body = section["body"]
+    kids = section["members"]
+    if not body or not kids:
+        return
+    for member in kids:
+        r = member["rect"]
+        if r["w"] > body["w"] + 1:
+            failures.append("%s %s: %s is %rpx wide on a %rpx page"
+                            % (tag, label, member["id"], r["w"], body["w"]))
+        if (r["x"] < section["rect"]["x"] - 1 or
+                r["right"] > section["rect"]["right"] + 1):
+            failures.append("%s %s: %s paints outside its page (%r)"
+                            % (tag, label, member["id"], r))
+    for i in range(len(kids)):
+        for j in range(i + 1, len(kids)):
+            if _overlap(kids[i]["rect"], kids[j]["rect"]):
+                failures.append("%s %s: %s and %s overlap"
+                                % (tag, label, kids[i]["id"], kids[j]["id"]))
+
+
+def check_dock(tag, data, desktop, failures):
+    """Containers and Send work share one band; panels only live in them."""
+    if data["errors"]:
+        failures.append("%s: probe error %r" % (tag, data["errors"]))
+    if data["heightControls"] != 0:
+        failures.append("%s: %d height controls still rendered"
+                        % (tag, data["heightControls"]))
+    if data["heightState"]:
+        failures.append("%s: half/full height state painted on %r"
+                        % (tag, data["heightState"]))
+    if data["persistedHasHeights"] or data["dockHasHeights"]:
+        failures.append("%s: heights map still persisted or held in state"
+                        % tag)
+    if not data["hasResultPanel"]:
+        failures.append("%s: Result dock panel is not rendered" % tag)
+    if not (data["consoleInFollow"] and data["resultInDock"]):
+        failures.append("%s: console/result are not separate dock panels" % tag)
+    if data["duplicates"]:
+        failures.append("%s: a panel painted twice %r"
+                        % (tag, data["duplicates"]))
+    if data["outsideBox"]:
+        failures.append("%s: panels paint outside a container %r"
+                        % (tag, data["outsideBox"]))
+    if data["mobile"] and not data.get("pages"):
+        failures.append("%s: no panel page paints" % tag)
+    if sorted(data["painted"]) != sorted(data.get("expected", [])):
+        failures.append("%s: painted set %r does not match the dock state %r"
+                        % (tag, sorted(data["painted"]),
+                           sorted(data.get("expected", []))))
+    painted_ids = [s["id"] for s in data["sections"]]
+    if sorted(painted_ids) != sorted(data.get("expectedSections", [])):
+        failures.append("%s: dock sections %r do not match the state %r"
+                        % (tag, painted_ids, data.get("expectedSections")))
+    if data["overlaps"]:
+        failures.append("%s: dock sections overlap (%r)"
+                        % (tag, data["overlaps"]))
+    if data["overflowDoc"] > 1:
+        failures.append("%s: the page overflows horizontally (%dpx)"
+                        % (tag, data["overflowDoc"]))
+    if not data["sections"] and not data["mobile"]:
+        failures.append("%s: no dock section paints" % tag)
+        return ""
+    for section in data["sections"]:
+        if not section["box"]:
+            continue
+        if desktop:
+            _stack(tag, section["id"], section, failures)
+        else:
+            _mobile_stack(tag, section["id"], section, failures)
+    evidence = []
+    if desktop:
+        tops = [s["rect"]["y"] for s in data["sections"]]
+        heights = [s["rect"]["h"] for s in data["sections"]]
+        if max(tops) - min(tops) > 2:
+            failures.append("%s: dock sections start on different tops %r"
+                            % (tag, tops))
+        if max(heights) - min(heights) > 2:
+            failures.append("%s: dock sections have different band heights %r"
+                            % (tag, heights))
+        if data["overflowMain"] > 1:
+            failures.append("%s: the dock band overflows main (%dpx)"
+                            % (tag, data["overflowMain"]))
+        if data["dockScrollH"] > data["dockH"] + 1:
+            failures.append("%s: the dock band needs its own vertical scroll "
+                            "(%r > %r)" % (tag, data["dockScrollH"],
+                                           data["dockH"]))
+        if data["pageScrollH"] > data["pageClientH"] + 1:
+            failures.append("%s: the page scrolls vertically (%r > %r)"
+                            % (tag, data["pageScrollH"],
+                               data["pageClientH"]))
+        if data["hiddenBoxes"]:
+            evidence.append("hidden containers " + repr(data["hiddenBoxes"]))
+        members = sum(len(s["members"]) for s in data["sections"] if s["box"])
+        evidence.insert(0, "band %rx%r gap %r; %d sections, %d members"
+                        % (data["band"]["w"], data["band"]["h"],
+                           data["band"]["gap"], len(data["sections"]), members))
+        for section in data["sections"]:
+            evidence.append("%s %rx%r at (%r,%r) stacks %r"
+                            % (section["id"], section["rect"]["w"],
+                               section["rect"]["h"], section["rect"]["x"],
+                               section["rect"]["y"],
+                               [m["id"] for m in section["members"]]))
+    else:
+        # Mobile: every panel is one viewport-wide page of the swipe strip and
+        # no box paints a page or a frame.
+        if not data["mobile"]:
+            failures.append("%s: not the mobile shell at this width" % tag)
+        vw = data["vw"]
+        page_ids = [p["id"] for p in data.get("pages") or []]
+        for page in data.get("pages") or []:
+            r = page["rect"]
+            if abs(r["w"] - vw) > 1:
+                failures.append("%s: %s is %rpx, the %dpx page is the viewport"
+                                % (tag, page["id"], r["w"], vw))
+            extra = r["x"] % vw
+            if extra > 1 and vw - extra > 1:
+                failures.append("%s: %s starts %rpx into a page, not on a page "
+                                "boundary" % (tag, page["id"], extra))
+        deck = [p["id"] for p in sorted(data.get("pages") or [],
+                                        key=lambda p: p["order"])]
+        if data["mobileTabs"] != deck:
+            failures.append("%s: the strip tabs %r do not match the deck %r"
+                            % (tag, data["mobileTabs"], deck))
+        if data["overflowMain"] % max(1, vw) > 1:
+            failures.append("%s: the swipe strip is not whole pages (overflow "
+                            "%rpx, %dpx viewport)"
+                            % (tag, data["overflowMain"], vw))
+        if data["pageScrollW"] > data["pageClientW"] + 1:
+            failures.append("%s: the document scrolls horizontally (%r > %r)"
+                            % (tag, data["pageScrollW"], data["pageClientW"]))
+        if data["pageScrollH"] > data["pageClientH"] + 1:
+            failures.append("%s: the page scrolls vertically (%r > %r)"
+                            % (tag, data["pageScrollH"], data["pageClientH"]))
+        evidence.append("strip %d panel pages of %dpx; overflow main %rpx"
+                        % (len(data.get("pages") or []), vw,
+                           data["overflowMain"]))
+    return "; ".join(evidence)
+
+
+def _section(state, sid):
+    for section in state["sections"]:
+        if section["id"] == sid:
+            return section
+    return None
+
+
+def _row_fill(state):
+    """Sum of section widths plus the inter-section gaps, against the band."""
+    gap = state["band"]["gap"]
+    widths = [s["rect"]["w"] for s in state["sections"]]
+    total = sum(widths) + (len(widths) - 1) * gap
+    return total, state["band"]["w"], len(widths)
+
+
+def check_width_control(tag, data, desktop, failures):
+    """The width control moves width only, and keeps its band."""
+    if data["errors"]:
+        failures.append("%s: width probe error %r" % (tag, data["errors"]))
+        return ""
+    states = data["states"]
+    base = states["all-flex"]
+    band = base["band"]["w"]
+    gap = base["band"]["gap"]
+    facts = ["band %r gap %r" % (band, gap)]
+
+    for name in ("all-flex", "compose30", "compose40", "compose50",
+                 "compose-back", "box30", "box40", "box50", "box-back",
+                 "compose30-wide"):
+        if name not in states:
+            failures.append("%s %s: state was not measured" % (tag, name))
+            return "; ".join(facts)
+    base_compose = _section(base, "compose")
+    base_box1 = _section(base, "box1")
+    base_box2 = _section(base, "box2")
+    if desktop and not (base_compose and base_box1 and base_box2):
+        failures.append("%s all-flex: the fixture did not paint box1, box2 and "
+                        "Send work (sections %r)"
+                        % (tag, [s["id"] for s in base["sections"]]))
+        return "; ".join(facts)
+    if desktop:
+        if abs(base_box1["rect"]["w"] - base_box2["rect"]["w"]) > 1:
+            failures.append("%s all-flex: two flex containers are not equal "
+                            "width (%r/%r)"
+                            % (tag, base_box1["rect"]["w"],
+                               base_box2["rect"]["w"]))
+        fill, want, count = _row_fill(base)
+        if abs(fill - want) > 2:
+            failures.append("%s all-flex: %d sections fill %rpx of the %rpx "
+                            "band" % (tag, count, fill, want))
+    base_height = base_compose["rect"]["h"] if base_compose else 0
+
+    def common(st, label):
+        # A phone puts one page per section in a horizontal strip, so the band
+        # top/height and row-fill identities only apply at desktop.
+        if desktop:
+            tops = [s["rect"]["y"] for s in st["sections"]]
+            if max(tops) - min(tops) > 2:
+                failures.append("%s %s: sections are not on one band top %r"
+                                % (tag, label, tops))
+            heights = [s["rect"]["h"] for s in st["sections"]]
+            if max(heights) - min(heights) > 2:
+                failures.append("%s %s: sections are not one band height %r"
+                                % (tag, label, heights))
+            for sid in ("compose", "box1", "box2"):
+                sec = _section(st, sid)
+                if sec is None:
+                    failures.append("%s %s: %s left the band"
+                                    % (tag, label, sid))
+                elif abs(sec["rect"]["h"] - base_height) > 1:
+                    failures.append("%s %s: %s height moved with width "
+                                    "(%r -> %r)"
+                                    % (tag, label, sid, base_height,
+                                       sec["rect"]["h"]))
+            fill, want, count = _row_fill(st)
+            if abs(fill - want) > 2:
+                failures.append("%s %s: %d sections fill %rpx of the %rpx band"
+                                % (tag, label, count, fill, want))
+        if st["overflowMain"] > 1 or st["overflowDoc"] > 1:
+            failures.append("%s %s: horizontal overflow main=%r doc=%r"
+                            % (tag, label, st["overflowMain"],
+                               st["overflowDoc"]))
+        if st["pageScrollW"] > st["pageClientW"] + 1:
+            failures.append("%s %s: the page scrolls horizontally (%r > %r)"
+                            % (tag, label, st["pageScrollW"],
+                               st["pageClientW"]))
+        if desktop and st["pageScrollH"] > st["pageClientH"] + 1:
+            failures.append("%s %s: the page scrolls vertically (%r > %r)"
+                            % (tag, label, st["pageScrollH"],
+                               st["pageClientH"]))
+        if desktop and st["dockScrollH"] > st["dockH"] + 1:
+            failures.append("%s %s: the dock gained its own vertical scroll "
+                            "(%r > %r)" % (tag, label, st["dockScrollH"],
+                                           st["dockH"]))
+
+    if desktop:
+        for name, pct in (("compose30", 0.30), ("compose40", 0.40),
+                          ("compose50", 0.50)):
+            st = states[name]
+            common(st, name)
+            sec = _section(st, "compose")
+            want_w = pct * band - gap / 2
+            if sec is None:
+                failures.append("%s %s: Send work left the band" % (tag, name))
+                continue
+            if abs(sec["rect"]["w"] - want_w) > 1.5:
+                failures.append("%s %s: Send work is %rpx, %d%% of the %rpx "
+                                "band after its gap share is %rpx"
+                                % (tag, name, sec["rect"]["w"], pct * 100,
+                                   band, want_w))
+            if sec["rect"]["w"] >= band - 1:
+                failures.append("%s %s: Send work took the whole band (%rpx)"
+                                % (tag, name, sec["rect"]["w"]))
+        back = states["compose-back"]
+        sec = _section(back, "compose")
+        if sec is None or abs(sec["rect"]["w"] - base_compose["rect"]["w"]) > 1:
+            failures.append("%s compose-back: width did not return to flex (%r)"
+                            % (tag, sec and sec["rect"]["w"]))
+        facts.append("Send work w flex=%r 30/40/50=%r back=%r"
+                     % (base_compose["rect"]["w"],
+                        [(_section(states[n], "compose") or {}).get("rect", {})
+                         .get("w") for n in
+                         ("compose30", "compose40", "compose50")],
+                        sec and sec["rect"]["w"]))
+        for name, pct in (("box30", 0.30), ("box40", 0.40), ("box50", 0.50)):
+            st = states[name]
+            common(st, name)
+            box = _section(st, "box1")
+            if box is None:
+                failures.append("%s %s: box1 left the band" % (tag, name))
+                continue
+            want_w = pct * band - gap / 2
+            if abs(box["rect"]["w"] - want_w) > 1.5:
+                failures.append("%s %s: box1 is %rpx, %d%% of the %rpx band "
+                                "after its gap share is %rpx"
+                                % (tag, name, box["rect"]["w"], pct * 100,
+                                   band, want_w))
+            if box["rect"]["w"] >= band - 1:
+                failures.append("%s %s: the container took the whole band "
+                                "(%rpx)" % (tag, name, box["rect"]["w"]))
+            # Members reflow to the container's new width at unchanged heights.
+            base_members = base_box1["members"]
+            if [m["id"] for m in box["members"]] != [m["id"] for m in
+                                                     base_members]:
+                failures.append("%s %s: the width control changed membership "
+                                "%r -> %r"
+                                % (tag, name, [m["id"] for m in base_members],
+                                   [m["id"] for m in box["members"]]))
+            else:
+                for member, before in zip(box["members"], base_members):
+                    if abs(member["rect"]["w"] - box["body"]["w"]) > 1:
+                        failures.append("%s %s: member %s did not reflow to "
+                                        "the %rpx body (%rpx)"
+                                        % (tag, name, member["id"],
+                                           box["body"]["w"],
+                                           member["rect"]["w"]))
+                    if abs(member["rect"]["h"] - before["rect"]["h"]) > 1:
+                        failures.append("%s %s: member %s height moved with "
+                                        "the container width (%r -> %r)"
+                                        % (tag, name, member["id"],
+                                           before["rect"]["h"],
+                                           member["rect"]["h"]))
+            _stack(tag, name + " box1", box, failures)
+        back = states["box-back"]
+        box = _section(back, "box1")
+        if box is None or abs(box["rect"]["w"] - base_box1["rect"]["w"]) > 1:
+            failures.append("%s box-back: container width did not return to "
+                            "flex (%r)" % (tag, box and box["rect"]["w"]))
+        facts.append("box1 w flex=%r 30/40/50=%r back=%r; members %r"
+                     % (base_box1["rect"]["w"],
+                        [(_section(states[n], "box1") or {}).get("rect", {})
+                         .get("w") for n in
+                         ("box30", "box40", "box50")],
+                        box and box["rect"]["w"],
+                        [m["rect"]["w"] for m in base_box1["members"]]))
+
+        pair = states["pair-flex"]
+        pinned = states["pair50"]
+        if sorted(s["id"] for s in pair["sections"]) != ["box1", "box2"]:
+            failures.append("%s pair: the fixture did not isolate two "
+                            "containers (%r)"
+                            % (tag, [s["id"] for s in pair["sections"]]))
+        else:
+            if not all(abs(_section(pair, sid)["rect"]["y"] -
+                           _section(pinned, sid)["rect"]["y"]) <= 1
+                       for sid in ("box1", "box2")):
+                failures.append("%s pair50: the two 50%% containers wrapped "
+                                "onto separate bands" % tag)
+            for sid in ("box1", "box2"):
+                a = _section(pair, sid)["rect"]
+                b = _section(pinned, sid)["rect"]
+                for field in ("x", "y", "w", "h"):
+                    if abs(a[field] - b[field]) > 1:
+                        failures.append("%s pair50: %s %s differs flex=%r "
+                                        "fixed=%r" % (tag, sid, field,
+                                                      a[field], b[field]))
+            if abs(pair["dockH"] - pinned["dockH"]) > 1:
+                failures.append("%s pair50: dock height moved with the width "
+                                "control (%r -> %r)"
+                                % (tag, pair["dockH"], pinned["dockH"]))
+            if pair["overflowDoc"] > 1 or pinned["overflowDoc"] > 1:
+                failures.append("%s pair50: horizontal overflow doc=%r/%r"
+                                % (tag, pair["overflowDoc"],
+                                   pinned["overflowDoc"]))
+        facts.append("pair50 == flex pair: %r"
+                     % [[s["id"], s["rect"]["w"], s["rect"]["x"]]
+                        for s in pinned["sections"]])
+        # Send work keeps its band beside the containers.
+        wide = states["compose30-wide"]
+        common(wide, "compose30-wide")
+        wide_sec = _section(wide, "compose")
+        if wide_sec is None:
+            failures.append("%s compose30-wide: Send work left the band"
+                            % tag)
+    else:
+        # The deck: a stored width (on Send work or on a box) must never narrow
+        # a panel page, and every page stays one viewport wide.
+        vw = base["vw"]
+        for name in ("compose30", "compose40", "compose50", "box30", "box40",
+                     "box50"):
+            st = states[name]
+            for page in st["pages"]:
+                if abs(page["rect"]["w"] - vw) > 1:
+                    failures.append("%s %s: %s is %rpx, the %dpx page is the "
+                                    "viewport" % (tag, name, page["id"],
+                                                  page["rect"]["w"], vw))
+            if st["overflowDoc"] > 1:
+                failures.append("%s %s: the document overflows horizontally "
+                                "(%dpx)" % (tag, name, st["overflowDoc"]))
+            if st["overflowMain"] % max(1, vw) > 1:
+                failures.append("%s %s: the swipe strip is not whole pages "
+                                "(overflow %rpx)" % (tag, name,
+                                                     st["overflowMain"]))
+        facts.append("deck: every page stays %rpx wide" % vw)
+    return "; ".join(facts)
+
+
+def check_result_reveal(tag, data, desktop, failures):
+    """Reveal shows an off-view Result panel in a container, never a draft."""
+    if not data.get("panelFound"):
+        failures.append("%s reveal: Result dock panel is not rendered" % (tag,))
+    if not (data.get("hasReveal") and data.get("hasInView") and
+            data.get("hasGuard")):
+        failures.append("%s reveal: revealResultPanel/resultPanelInView/"
+                        "answerBlocksFollow missing" % (tag,))
+        return ""
+    if not data.get("legacyRemoved"):
+        failures.append("%s reveal: agents.result.overlayWidth.v1 survived "
+                        "migration while the new key existed" % (tag,))
+    if not data.get("offViewBootHidden") or data.get("offViewBootInView"):
+        failures.append("%s reveal: the seeded off-workspace panel started "
+                        "in view, so the reveal path was not exercised" % (tag,))
+    if not data.get("offViewShown") or not data.get("offViewInView"):
+        failures.append("%s reveal: reveal did not bring the off-workspace "
+                        "panel into view" % (tag,))
+    if not data.get("offViewInBox"):
+        failures.append("%s reveal: the revealed panel is not painted inside "
+                        "a container" % (tag,))
+    if not data.get("offViewFocused"):
+        failures.append("%s reveal: reveal did not move focus to the panel "
+                        "it brought into view" % (tag,))
+    if not data.get("hiddenBeforeReveal"):
+        failures.append("%s reveal: hidePanel did not hide the panel" % (tag,))
+    if not data.get("hiddenShown") or not data.get("hiddenInView"):
+        failures.append("%s reveal: reveal did not show the hidden panel" % (tag,))
+    if not data.get("hiddenInBox"):
+        failures.append("%s reveal: the re-shown panel is not inside a "
+                        "container" % (tag,))
+    if not data.get("hiddenFocused"):
+        failures.append("%s reveal: reveal did not focus the shown panel" % (tag,))
+    if not data.get("guardActive"):
+        failures.append("%s reveal: an unsaved answer did not trip "
+                        "answerBlocksFollow()" % (tag,))
+    if not data.get("guardShown") or not data.get("guardInView"):
+        failures.append("%s reveal: the answer guard also blocked showing "
+                        "the panel" % (tag,))
+    if data.get("guardStoleFocus"):
+        failures.append("%s reveal: reveal stole focus from an answer draft"
+                        % (tag,))
+    if not data.get("guardKeptDraft"):
+        failures.append("%s reveal: reveal rebuilt or cleared the answer draft"
+                        % (tag,))
+    if desktop and not data.get("guardKeptScroll"):
+        failures.append("%s reveal: reveal moved the page under an answer "
+                        "draft" % (tag,))
+    return ("reveal: off-view shown=%s inView=%s inBox=%s focus=%s; hidden "
+            "shown=%s inBox=%s; guard active=%s shown=%s stoleFocus=%s "
+            "keptDraft=%s legacyGone=%s"
+            % (data.get("offViewShown"), data.get("offViewInView"),
+               data.get("offViewInBox"), data.get("offViewFocused"),
+               data.get("hiddenShown"), data.get("hiddenInBox"),
+               data.get("guardActive"), data.get("guardShown"),
+               data.get("guardStoleFocus"), data.get("guardKeptDraft"),
+               data.get("legacyRemoved")))
+
+
+def find_chromium():
+    env = os.environ.get("PANEL_CHROMIUM")
+    if env and os.path.exists(env):
+        return env
+    roots = ["~/.cache/ms-playwright", "~/.cache/puppeteer"]
+    names = ("headless_shell", "chrome", "chromium", "chrome-headless-shell")
+    for root in roots:
+        for name in names:
+            hits = sorted(glob.glob(os.path.join(os.path.expanduser(root), "**", name),
+                                    recursive=True))
+            if hits:
+                return hits[-1]
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        from shutil import which
+        hit = which(name)
+        if hit:
+            return hit
+    return None
+
+
+def write_page(source, seed, probe, path):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(source.replace("<script>", seed + "<script>", 1)
+                     .replace("</body>", probe + "</body>"))
+
+
+def main():
+    browser = find_chromium()
+    if not browser:
+        print("skip: no headless Chromium found (set PANEL_CHROMIUM)")
+        return 0
+    source = open(INDEX, encoding="utf-8").read()
+    workdir = tempfile.mkdtemp(prefix="panel-geom-")
+    page = os.path.join(workdir, "index.html")
+    write_page(source, SEED, PROBE, page)
+    width_page = os.path.join(workdir, "width.html")
+    write_page(source, WIDTH_SEED, WIDTH_SCENARIO, width_page)
+    reveal_page = os.path.join(workdir, "reveal.html")
+    write_page(source, REVEAL_SEED, REVEAL_SCENARIO, reveal_page)
+    failures = []
+    for size in SIZES:
+        data = measure(browser, page, size)
+        desktop = data["vw"] > 900
+        print("viewport %s (%dpx): %d sections, painted=%r"
+              % (size, data["vw"], len(data["sections"]),
+                 sorted(data["painted"])))
+        evidence = check_dock(size, data, desktop, failures)
+        print("  DOCK EVIDENCE " + evidence)
+        width = measure(browser, width_page, size, "scenario", 8000)
+        width_evidence = check_width_control(size, width, desktop, failures)
+        print("  WIDTH EVIDENCE " + width_evidence)
+        reveal = measure(browser, reveal_page, size, "scenario", 8000)
+        reveal_evidence = check_result_reveal(size, reveal, desktop, failures)
+        print("  REVEAL EVIDENCE " + reveal_evidence)
+    if failures:
+        for line in failures:
+            print("FAIL:", line)
+        return 1
+    print("ok: panels live only in containers; one band, equal member slices, "
+          "width moves width only")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

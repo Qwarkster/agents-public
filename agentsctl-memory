@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stdio MCP server for agent memory. Referenced by agents/<name>/mcp.json.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec env PYTHONPATH="$here/system${PYTHONPATH:+:$PYTHONPATH}" python3 -m agentsctl.memory_mcp "$@"

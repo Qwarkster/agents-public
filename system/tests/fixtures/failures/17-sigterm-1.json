@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "sigterm-1",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1797031922036dca6bf",
+    "agent": "pm",
+    "message_id": "msg_179703191995073573f",
+    "run_started_at": "2026-12-11T23:32:03Z",
+    "stop_cause": "external_sigterm"
+  },
+  "expected_class": "external_sigterm",
+  "payload": {
+    "surface": "runs.error",
+    "text": "copilot exited with code -15"
+  },
+  "payload_sha256": "0fe91f63ded5640bcd2e8a16f66dc489e4170617e8505ad70a174867a1ac1abb",
+  "note": "clean negative-signal exit: -15 (SIGTERM)"
+}

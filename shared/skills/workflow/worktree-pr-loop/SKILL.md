@@ -1,0 +1,37 @@
+---
+name: worktree-pr-loop
+description: Private worktree, task branch, narrow test, commit, push and PR with evidence - without touching the shared checkout. Load when a run must deliver repo work.
+when-to-load: An inbox task asks for a file change, PR or branch in a repo checkout.
+inputs: Worktree path and branch from the run prompt, the change, the narrow test command.
+outputs: A pushed agent/<role>/<task> branch, a PR with evidence, and its URL.
+triggers:
+  keywords: ["worktree", "work tree", "pull request", "open a pr", "task branch"]
+---
+
+# Worktree PR loop
+
+1. Use the private worktree and branch named in the run prompt. Never edit or
+   commit in the shared checkout; its HEAD moves under other runs.
+2. If the prompt says `(none)`, do not touch a project checkout: report the gap
+   instead of guessing a path.
+3. Make the change, then run the narrowest test that covers it and keep the exact
+   command plus result line.
+4. Commit one logical change with the trailer:
+
+   ```text
+   Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+   ```
+
+5. Push only your own branch, never `main` and never another run's branch:
+
+   ```bash
+   git push origin HEAD
+   gh pr create --base main --head agent/<role>/<task> --title "..." --body "..."
+   ```
+
+6. PR body: what changed and why, command plus result, `git diff --stat`, limits,
+   and the trigger when a review was requested. Never force-push a shared branch.
+7. Do not merge. The project lead merges under policy; report the PR URL upward.
+
+Example: branch `agent/generalist/docs-skills-catalog`, one commit, `gh pr create`
+returns `https://github.com/Qwarkster/agents/pull/<n>`.

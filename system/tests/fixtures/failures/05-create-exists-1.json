@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "create-exists-1",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796442999766b1a73f",
+    "agent": "reviewer",
+    "message_id": "msg_1796442989815d79d80",
+    "run_started_at": "2026-12-05T03:56:40Z",
+    "tool_call_id": "call_00_lWIuNR6YxuKk7Dqc2Cji4131",
+    "tool": "create"
+  },
+  "expected_class": "create_exists",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "create",
+    "tool_call_id": "call_00_lWIuNR6YxuKk7Dqc2Cji4131",
+    "request": {
+      "path": "/home/user/projects/agents/runtime/out/run_1796442999766b1a73f/result.json",
+      "file_text_bytes": 1928
+    },
+    "result": {
+      "success": false,
+      "content": "Path /home/user/projects/agents/runtime/out/run_1796442999766b1a73f/result.json already exists as a file. Use `view` to check contents then edit it."
+    }
+  },
+  "payload_sha256": "24c4495e6ba3710de4265e91498ba1acc23f0d2b789f3af0ab79663b100593c9",
+  "note": "result.json write on a rerun that already left a result"
+}

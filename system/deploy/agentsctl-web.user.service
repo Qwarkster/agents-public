@@ -1,0 +1,30 @@
+[Unit]
+Description=agentsctl web panel
+Documentation=file:/home/user/projects/agents/README.md
+After=network-online.target agentsctl.service
+Wants=network-online.target
+# Stage 2 supervision: the daemon skips ensure_web when this unit is enabled,
+# so a supervisor restart must carry the panel or the old build keeps serving.
+PartOf=agentsctl.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/projects/agents
+EnvironmentFile=/home/user/projects/agents/copilot.env
+# Must match the supervisor unit: /api/queue reports this as UI capacity.
+Environment=AGENTS_MAX_PARALLEL=4
+# Bind is the reviewed value in system/config/org.json -> web.host / web.port.
+# `./agentsctl init` renders it into runtime/deploy/agentsctl-web.user.service.
+# Do not hand-write a .service.d/*.conf drop-in to change it: `./agentsctl init`
+# and `./agentsctl deploy check` report such drop-ins as drift.
+ExecStart=/home/user/projects/agents/agentsctl web --host 127.0.0.1 --port 8787
+UMask=0077
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=append:/home/user/projects/agents/runtime/logs/web.log
+StandardError=append:/home/user/projects/agents/runtime/logs/web.log
+
+[Install]
+WantedBy=default.target

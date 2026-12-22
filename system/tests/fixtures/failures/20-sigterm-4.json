@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "sigterm-4",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_179702907439656b63f",
+    "agent": "pm",
+    "message_id": "msg_17970287759361f1cd4",
+    "run_started_at": "2026-12-11T22:44:36Z",
+    "stop_cause": "external_sigterm"
+  },
+  "expected_class": "external_sigterm",
+  "payload": {
+    "surface": "runs.error",
+    "text": "copilot exited with code 143: bf6-a020-9d158852d7c7\"} {\"type\":\"session.background_tasks_changed\",\"data\":{},\"ephemeral\":true,\"id\":\"829b9e7e-5f26-4250-a1cc-2a780643f899\",\"timestamp\":\"2026-12-11T22:45:50.652Z\",\"parentId\":\"872d3a7a-4e7a-4bf6-a020-9d158852d7c7\"} {\"type\":\"result\",\"timestamp\":\"2026-12-11T22:45:50.785Z\",\"sessionId\":\"4ac01047-0a93-417c-84f4-d1a4b523bc04\",\"exitCode\":143,\"usage\":{\"premiumRequests\":0,\"totalApiDurationMs\":18370,\"sessionDurationMs\":67212,\"codeChanges\":{\"linesAdded\":0,\"linesRemoved\":0,\"filesModified\":[]}}}"
+  },
+  "payload_sha256": "19cbee743f4525d01e8c84e1c10ce7dcf8554a0fbe82c54f60e4766f8517cd12",
+  "note": "shell-style 143 exit with a background-task tail"
+}

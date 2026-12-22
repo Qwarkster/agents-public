@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Run the read-only terminal agents TUI without a new agentsctl verb.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec env PYTHONPATH="$here/system${PYTHONPATH:+:$PYTHONPATH}" python3 -m agentsctl.tui "$@"

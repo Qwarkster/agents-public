@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth 1 origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+      - name: Python version
+        run: python3 --version
+      - name: Run unit tests
+        run: python3 -m unittest discover -s system/tests -v
+      - name: Registry isolation canary
+        run: python3 system/tests/check_registry_canary.py
+      - name: Copilot CLI pin
+        run: python3 system/tools/check_cli_pin.py
+      - name: Token/cost regression gate
+        run: python3 system/tools/token_gate.py --check

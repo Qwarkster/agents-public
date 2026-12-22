@@ -1,0 +1,14 @@
+{
+  "sources": [
+    {
+      "id": "fixture-tail",
+      "label": "Fixture file tail",
+      "site": "home",
+      "transport": "file",
+      "path": "system/tests/fixtures/sample.log",
+      "poll_ms": 50,
+      "backlog_lines": 5,
+      "max_lines": 5
+    }
+  ]
+}

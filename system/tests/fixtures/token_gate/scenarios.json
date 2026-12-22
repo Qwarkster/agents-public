@@ -1,0 +1,65 @@
+{
+  "description": "Representative assembled prompts for the SI-040 token regression gate. Text is paraphrased from the real prompt sections; no credentials, inbox bodies or personal data.",
+  "scenarios": [
+    {
+      "name": "generalist-task",
+      "segments": {
+        "system": "You are generalist, the default worker for work that does not justify a specialist. Work inside the project worktree and branch assigned to the message; never push to main and never merge. Prefer the smallest reversible change. Open a pull request with a test plan for project work; do not leave uncommitted work behind. Delegate depth or risk to a specialist instead of stretching a small change.",
+        "agent_prompt": "Organization charter: the team is a set of headless runs coordinated by a supervisor. Each run owns one inbox message, writes one result file, and never waits for a human mid-run. Memory is durable facts, the journal is per-day narration, and the backlog is the single list of improvement work.",
+        "project": "Project facts:\n- repo: Qwarkster/agents\n- local path: /home/user/projects/agents\n- lead: main\n- contributors: generalist, ops, implementer, reviewer\n- merge policy: {\"require_review\": true, \"squash\": true}\n\nMerge policy: squash only, never force-push a shared branch, one pull request per task thread.",
+        "memory": "[shared] org.ci-advisory-not-gating — All projects are advisory and tests are workflow-dispatch only. [agent] tooling.agentsctl-home-not-cwd — agentsctl resolves the org root from its own path, so pass AGENTS_HOME when targeting a worktree.\nKey index:\n- [shared] backlog.si-040 — token/cost regression gate in CI\n- [shared] policy.ci-gating — canonical rollback scope",
+        "history": "# Prior turns (compacted)\n- assistant.message: Created the worktree and branch from origin/main; the existing suite is green.\n- tool.result: {\"exit_code\": 0, \"summary\": \"23 tests passed\"}",
+        "message": "Implement backlog item SI-040: a deterministic offline token and cost regression gate. The gate reads a committed fixture set of representative prompts, compares token counts with a committed baseline, and fails when prompt tokens grow by more than ten percent. Add unit tests for the synthetic growth case and document baseline refresh in the tools README.",
+        "result_contract": "Write exactly one JSON object to the result path: status, summary, artifacts, questions, next_actions, memories. Put real deliverables in artifacts. Do not leave background processes running."
+      }
+    },
+    {
+      "name": "implementer-feature",
+      "segments": {
+        "system": "You are implementer and own substantial feature or architectural work. Read the project instructions before editing. Add or update tests when behavior changes, run the smallest command that covers the change, and open one pull request against the default branch.",
+        "agent_prompt": "Agent instructions: prefer existing tooling over hand-written replacements. Do not fix unrelated pre-existing issues. Keep docs in sync with the code you change. Report the exact validation command and its result in the pull request body.",
+        "project": "Project facts:\n- repo: example-org/lunar-lander\n- local path: /home/user/projects/lunar-lander\n- lead: main\n- merge policy: {\"require_review\": true, \"squash\": true}",
+        "memory": "[agent] implementer.build-cmd — npm run build covers the frontend and takes about forty seconds. [shared] project.lunar-lander-deploy — deploys are triggered by the release workflow only.",
+        "history": "# Prior turns (compacted)\n- user.message: Add a pause control to the game loop.\n- assistant.message: Located the loop in src/game/loop.ts and the input map in src/game/input.ts.",
+        "message": "Add a pause control that freezes the simulation without losing accumulated delta time. Keep the existing keyboard bindings working and add a regression test for the resume path. Update the controls section of the README.",
+        "result_contract": "status, summary, artifacts, questions, next_actions, memories. Artifacts must include the pull request URL and the branch name."
+      }
+    },
+    {
+      "name": "reviewer-pull-request",
+      "segments": {
+        "system": "You are reviewer. Review the staged and branch diff for high-confidence bugs and logic errors. Do not rewrite the change. Report findings with file, line range and severity, and say explicitly when no blocking issue exists.",
+        "agent_prompt": "Review rules: a finding needs a concrete failure mode and a reproduction path. Ignore style preferences and pre-existing defects. Never approve secrets in the diff. Keep the review advisory unless a correctness or security defect is proven.",
+        "project": "Project facts:\n- repo: Qwarkster/agents\n- base branch: main\n- merge policy: {\"require_review\": true, \"squash\": true}",
+        "memory": "[shared] review.findings-format — one table row per finding with severity, file, lines and confidence. [agent] reviewer.mid-tier — review comments run on the mid tier.",
+        "history": "# Prior turns (compacted)\n- user.message: Review pull request #331.\n- tool.result: {\"files_changed\": 6, \"additions\": 214, \"deletions\": 33}",
+        "message": "Review pull request #331: add a token regression gate. Check the gate fails closed on a missing baseline, that the tolerance comparison is strict, and that the new tests cover the fifteen percent growth case. Confirm the workflow step fails the job and does not swallow the exit code.",
+        "result_contract": "status, summary, artifacts, questions, next_actions, memories. Findings must be ranked by severity and confidence."
+      }
+    },
+    {
+      "name": "handoff-child",
+      "segments": {
+        "system": "You are a delegated agent working one inbox message for a project. Finish the work or stop cleanly; nobody will answer mid-run. Work only in the assigned worktree and branch.",
+        "agent_prompt": "Output contract: status is one of done, needs_input, blocked or failed. summary stands alone. next_actions become real inbox messages. A handoff is not waiting: enqueue the next owner and keep working.",
+        "project": "Project facts:\n- repo: Qwarkster/agents\n- task branch: agent/generalist/si-040-token-gate\n- base: origin/main\n- merge policy: {\"require_review\": true, \"squash\": true}",
+        "memory": "[shared] org.worktree-convention — per-task worktrees live under /home/user/projects/agents.worktrees. [shared] generalist.preflight — fetch origin before branching so the worktree starts from current main.",
+        "history": "# Prior turns (compacted)\n- user.message: Implement SI-040 under ticket msg_1795326620730b2a4b8.\n- tool.result: {\"worktree\": \"generalist-si-040-token-gate\", \"branch\": \"agent/generalist/si-040-token-gate\"}",
+        "message": "Parent handoff: implement the offline token gate, commit the fixtures and baseline, wire one workflow step, add unit tests and document the baseline refresh command. Report the pull request link and the exact test output back to main.",
+        "result_contract": "One JSON object at the result path: status, summary, artifacts, questions, next_actions, memories. No background processes may remain."
+      }
+    },
+    {
+      "name": "pm-digest-tick",
+      "segments": {
+        "system": "You are pm. One zero-LLM digest call gives you inbox counts, open pull requests, due schedules and blocked backlog rows. Read only what the digest names; do not enumerate the queue with extra calls.",
+        "agent_prompt": "Sprint rules: pull requests are policy-evaluated; merge only green, reviewed work owned by the project lead. Close backlog rows with a one-line evidence summary. Never mark a row done without a merged pull request or a committed artifact.",
+        "project": "Project facts:\n- repo: Qwarkster/agents\n- sprint: sprint-2 token wave\n- merge policy: {\"require_review\": true, \"squash\": true}",
+        "memory": "[shared] sprint-2.wave-w5 — generalist owns SI-040 after SI-038 merged. [shared] backlog.counts — thirty-three done, ten ready, two gated.",
+        "history": "# Prior turns (compacted)\n- tool.result: {\"inbox\": 3, \"open_prs\": 2, \"blocked\": 1, \"due\": 0}",
+        "message": "Digest: 3 queued messages, 2 open pull requests, 1 blocked backlog row, 0 due schedules. Triage the oldest message, check the pull requests that are waiting on review, and unblock the row whose dependency has merged.",
+        "result_contract": "status, summary, artifacts, questions, next_actions, memories. The digest is advisory; show remains the source for a chosen item."
+      }
+    }
+  ]
+}

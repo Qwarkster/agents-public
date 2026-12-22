@@ -1,0 +1,15 @@
+[Unit]
+Description=agentsctl hourly update check (fast-forward, release+activate, restart)
+Documentation=file:/home/user/projects/agents/system/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/projects/agents
+ExecStart=%h/.local/bin/agents-update-tick
+# The tick is a host-side check: no agent run, no worker slot. It logs to
+# ~/.local/state/agents-update/tick.log (bounded, rotated at 256 KiB).
+Nice=10
+UMask=0077
+TimeoutStartSec=1800

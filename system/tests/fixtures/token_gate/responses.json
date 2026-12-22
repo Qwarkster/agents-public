@@ -1,0 +1,397 @@
+{
+  "description": "Canned read-verb responses for SI-059 concise-mode measurement. Paraphrased operational data; no credentials, personal data or live rows.",
+  "median_floor": 0.3,
+  "scenarios": [
+    {
+      "detailed_bytes": 940,
+      "name": "backlog-si059",
+      "payload": {
+        "items": [
+          {
+            "id": "SI-059",
+            "item": "Agent-shaped tool responses: opt-in concise mode on the noisy read verbs that drops ids, absolute paths and timestamps and returns a compact record",
+            "notes": "Token (research 2026-11-22, SI-059; ranked #2). Acceptance: median response bytes fall 30%; owner implementer; PR #337 unblocks.",
+            "size": "M",
+            "state": "in_progress"
+          },
+          {
+            "id": "SI-060",
+            "item": "Per-run stop-loss: measure the run-length distribution, then force a bounded handoff when fresh input crosses a threshold",
+            "notes": "Token (research 2026-11-22, SI-060; ranked #3). Needs a measured p50/p95/max fresh input tok/run before phase 2.",
+            "size": "M",
+            "state": "ready"
+          },
+          {
+            "id": "SI-040",
+            "item": "Token/cost regression gate in CI: fail a pull request that raises prompt tokens for a canned scenario set by more than ten percent",
+            "notes": "Merged: PR #326 squash-merged to main as 8d74aae; offline deterministic counter and committed baseline.",
+            "size": "M",
+            "state": "done 2026-11-22"
+          },
+          {
+            "id": "SI-031",
+            "item": "Result contract validation in the supervisor hook",
+            "notes": "Merged as #212; follow-up #216 landed the assertion fix.",
+            "size": "S",
+            "state": "done 2026-11-20"
+          }
+        ],
+        "path": "/home/user/projects/agents/org/SELF-IMPROVEMENT.md",
+        "totals": {
+          "blocked": 0,
+          "done": 2,
+          "dropped": 0,
+          "gated": 0,
+          "in_progress": 1,
+          "pending": 0,
+          "ready": 1,
+          "unknown": 0
+        },
+        "upcoming": {
+          "id": "SI-060",
+          "item": "Per-run stop-loss: measure the run-length distribution"
+        }
+      },
+      "verb": "backlog"
+    },
+    {
+      "detailed_bytes": 996,
+      "detailed_exact": "id                       state        category  project  source  to           type      att  subject                                             created (MBT)\n-----------------------  -----------  --------  -------  ------  -----------  --------  ---  --------------------------------------------------  --------------------\nmsg_1795369870075f289ad  queued       work      -        -       implementer  task      0    SI-059 opt-in concise mode for noisy agentsctl re\u2026  2026-11-22 15:10 MBT\nmsg_17953698212426a85cc  running      work      -        -       main         task      1    Triage the sprint-3 token rows and route the next\u2026  2026-11-22 15:05 MBT\nmsg_17953697000001a1b2   needs_input  human     -        -       ops          question  1    Panel bind needs a human decision on the reviewed\u2026  2026-11-22 14:40 MBT\nmsg_17953696000002c3d4   dead         report    -        -       reviewer     report    3    Standup digest for the office site with queue and\u2026  2026-11-22 14:20 MBT",
+      "name": "inbox-list",
+      "payload": {
+        "rows": [
+          {
+            "attempts": 0,
+            "category": "work",
+            "created_at": "2026-11-22T20:10:49Z",
+            "id": "msg_1795369870075f289ad",
+            "recipient": "implementer",
+            "state": "queued",
+            "subject": "SI-059 opt-in concise mode for noisy agentsctl read verbs",
+            "type": "task"
+          },
+          {
+            "attempts": 1,
+            "category": "work",
+            "created_at": "2026-11-22T20:05:00Z",
+            "id": "msg_17953698212426a85cc",
+            "recipient": "main",
+            "state": "running",
+            "subject": "Triage the sprint-3 token rows and route the next owner",
+            "type": "task"
+          },
+          {
+            "attempts": 1,
+            "category": "human",
+            "created_at": "2026-11-22T19:40:12Z",
+            "id": "msg_17953697000001a1b2",
+            "recipient": "ops",
+            "state": "needs_input",
+            "subject": "Panel bind needs a human decision on the reviewed address",
+            "type": "question"
+          },
+          {
+            "attempts": 3,
+            "category": "report",
+            "created_at": "2026-11-22T19:20:00Z",
+            "id": "msg_17953696000002c3d4",
+            "recipient": "reviewer",
+            "state": "dead",
+            "subject": "Standup digest for the office site with queue and run totals",
+            "type": "report"
+          }
+        ]
+      },
+      "verb": "ls"
+    },
+    {
+      "detailed_bytes": 1165,
+      "name": "show-one",
+      "payload": {
+        "body": "Backlog item SI-059: add an opt-in concise output mode to the noisy agentsctl read verbs. Concise mode returns a compact record per row and drops fields an agent rarely needs. Detailed mode must stay byte-for-byte unchanged.",
+        "event_count": 42,
+        "message": {
+          "attempts": 1,
+          "body": "Backlog item SI-059: add an opt-in concise output mode to the noisy agentsctl read verbs. Concise mode returns a compact record per row and drops fields an agent rarely needs: message and run ids where not required to act, absolute paths and timestamps. Detailed mode must stay byte-for-byte unchanged. Add tests under system/tests and report the per-verb before/after byte table plus the token_gate delta. Do not merge.",
+          "id": "msg_1795369870075f289ad",
+          "last_error": "exit 1: token gate regression",
+          "max_attempts": 3,
+          "priority": "normal",
+          "project": null,
+          "recipient": "implementer",
+          "reply_to": "msg_17953698212426a85cc",
+          "root_id": "msg_17953698212426a85cc",
+          "sender": "main",
+          "session_id": "run_17953782426044b2c1e",
+          "state": "failed",
+          "subject": "SI-059 opt-in concise mode for noisy read verbs",
+          "type": "task"
+        },
+        "runs": [
+          {
+            "error": "exit 1: token gate regression",
+            "exit_code": 1,
+            "id": "run_17953782426044b2c1e",
+            "result": null,
+            "started_at": "2026-11-22T20:11:00Z",
+            "status": "failed",
+            "tokens": {
+              "inputTokens": 36000,
+              "outputTokens": 350
+            },
+            "transcript_path": "/home/user/projects/agents/runtime/runs/run_17953782426044b2c1e/transcript.log"
+          },
+          {
+            "error": null,
+            "exit_code": 0,
+            "id": "run_17953782426044b2c1f",
+            "result": {
+              "status": "done",
+              "summary": "Concise mode wired for the covered verbs."
+            },
+            "started_at": "2026-11-22T20:01:00Z",
+            "status": "succeeded",
+            "tokens": {
+              "inputTokens": 34000,
+              "outputTokens": 900
+            },
+            "transcript_path": "/home/user/projects/agents/runtime/runs/run_17953782426044b2c1f/transcript.log"
+          },
+          {
+            "error": null,
+            "exit_code": 0,
+            "id": "run_17953782426044b2c1g",
+            "result": null,
+            "started_at": "2026-11-22T19:51:00Z",
+            "status": "succeeded",
+            "tokens": {
+              "inputTokens": 35000,
+              "outputTokens": 800
+            },
+            "transcript_path": "/home/user/projects/agents/runtime/runs/run_17953782426044b2c1g/transcript.log"
+          },
+          {
+            "error": null,
+            "exit_code": 0,
+            "id": "run_17953782426044b2c1h",
+            "result": null,
+            "started_at": "2026-11-22T19:41:00Z",
+            "status": "succeeded",
+            "tokens": {
+              "inputTokens": 33000,
+              "outputTokens": 700
+            },
+            "transcript_path": "/home/user/projects/agents/runtime/runs/run_17953782426044b2c1h/transcript.log"
+          }
+        ]
+      },
+      "verb": "show"
+    },
+    {
+      "detailed_bytes": 1484,
+      "name": "metrics-snapshot",
+      "payload": {
+        "cancellations": {
+          "by_code": {
+            "target_coalesce": 1
+          },
+          "by_reason": {
+            "duplicate target": 1
+          },
+          "total": 1
+        },
+        "context": {
+          "bytes": 840000,
+          "omitted_bytes": 120000,
+          "prompt_bytes": 560000,
+          "prompt_runs": 40,
+          "segments": {
+            "history": {
+              "bytes": 220000,
+              "cache_read": 210000
+            },
+            "memory": {
+              "bytes": 200000,
+              "cache_read": 190000
+            },
+            "message": {
+              "bytes": 140000,
+              "cache_read": 130000
+            }
+          },
+          "truncations": 7
+        },
+        "cost": {
+          "assumed_cache_miss_runs": 2,
+          "basis": "off_peak",
+          "est_usd": 0.0812,
+          "est_usd_off_peak": 0.0812,
+          "est_usd_peak": 0.1624,
+          "model": "deepseek-flash"
+        },
+        "denials": {
+          "by_rule": {
+            "deny_force_push": 2,
+            "deny_git_in_org_root": 1
+          },
+          "total": 3
+        },
+        "durations": {
+          "overall": {
+            "p50_seconds": 240,
+            "p90_seconds": 610,
+            "runs": 41
+          }
+        },
+        "failures": {
+          "by_class": {
+            "timeout": 1,
+            "tool_error": 2
+          },
+          "total": 3
+        },
+        "messages": {
+          "dead": 0,
+          "failed": 2,
+          "needs_input": 1,
+          "queued": 12,
+          "running": 3
+        },
+        "models": [
+          {
+            "cache_read": 398000,
+            "cache_write": 0,
+            "fallback_reasons": [
+              "tier pool exhausted"
+            ],
+            "fallbacks": 1,
+            "input_cache_miss": 14000,
+            "input_tokens": 412000,
+            "model": "deepseek-flash",
+            "output_tokens": 9000,
+            "reasoning": 0,
+            "runs": 41,
+            "tier": "fast",
+            "total": 421000
+          }
+        ],
+        "queued": 12,
+        "running": 3,
+        "runs": {
+          "by_status": {
+            "cancelled": 1,
+            "failed": 3,
+            "succeeded": 37
+          },
+          "total": 41
+        },
+        "since": "2026-11-15",
+        "tokens": {
+          "cache_read": 398000,
+          "cache_write": 12000,
+          "input": 412000,
+          "output": 9000
+        },
+        "window_days": 7
+      },
+      "verb": "metrics"
+    },
+    {
+      "detailed_bytes": 1359,
+      "name": "memory-search",
+      "payload": {
+        "results": [
+          {
+            "key": "si058.merged-2026-11-22",
+            "scope": "shared",
+            "value": "SI-058 restorable tool-output spill landed: PR #337 squash-merged 2026-11-22T13:48:53Z from branch agent/implementer/tool-output-spill; elided tool middles are now written to runtime/runs/<run>/tool-<n>.log with a resolving marker path so a reader can follow the evidence without re-running the tool. This unblocks SI-059 (concise read verbs) and SI-060 (per-run stop-loss measurement)."
+          },
+          {
+            "key": "org.ci-advisory-not-gating",
+            "scope": "shared",
+            "value": "CURRENT POLICY per the 2026-11-22 human decision (answer b): all projects are advisory and tests.yml stays workflow_dispatch-only. A pull request cannot be failed by CI until that policy changes, so the token gate is advisory in the pull request lane and authoritative only on a dispatched run."
+          },
+          {
+            "key": "implementer.worktree-convention",
+            "scope": "agent",
+            "value": "Per-task worktrees live at .worktrees/<task> in the org checkout; branch names follow agent/<agent>/<slug>. Fetch origin before creating the worktree so the branch starts from current main, and remove the worktree after the pull request merges to keep the checkout clean."
+          },
+          {
+            "key": "implementer.test-command",
+            "scope": "agent",
+            "value": "Run python3 -m pytest system/tests/test_concise_output.py for the focused change, then python3 -m pytest system/tests for the suite and python3 system/tools/token_gate.py --check for the prompt-token gate. The whole suite takes under two minutes on this host."
+          }
+        ]
+      },
+      "verb": "memory-search"
+    },
+    {
+      "detailed_bytes": 1198,
+      "name": "memory-key-index",
+      "payload": {
+        "items": [
+          {
+            "key": "si058.merged-2026-11-22",
+            "scope": "shared",
+            "summary": "restorable tool-output spill landed; PR #337 squash-merged; unblocks SI-059 and SI-060"
+          },
+          {
+            "key": "org.ci-advisory-not-gating",
+            "scope": "shared",
+            "summary": "all projects advisory, tests workflow-dispatch-only; PR gate cannot fail until policy changes"
+          },
+          {
+            "key": "implementer.worktree-convention",
+            "scope": "agent",
+            "summary": "per-task worktrees under .worktrees/<task>; branch agent/<agent>/<slug>; fetch origin first"
+          },
+          {
+            "key": "implementer.test-command",
+            "scope": "agent",
+            "summary": "focused pytest, then full suite, then token_gate --check"
+          },
+          {
+            "key": "pm.sprint3-token-sequence-2026-11-22",
+            "scope": "shared",
+            "summary": "sprint-3 token order: SI-058 spill, then SI-059 concise responses, then SI-060 stop-loss"
+          },
+          {
+            "key": "si040.closed-and-lane-unblocked-2026-11-22",
+            "scope": "shared",
+            "summary": "SI-040 closed; PR #326 squash-merged 8d74aae; token fixture lane unblocked"
+          },
+          {
+            "key": "implementer.review-loop",
+            "scope": "agent",
+            "summary": "push follow-up commits to the same branch; never force-push or merge"
+          },
+          {
+            "key": "policy.merge",
+            "scope": "shared",
+            "summary": "squash only, require review, one pull request per task thread; only the lead merges"
+          },
+          {
+            "key": "policy.ci-gating",
+            "scope": "shared",
+            "summary": "tests are workflow-dispatch only; advisory unless a human changes the policy"
+          },
+          {
+            "key": "implementer.result-contract",
+            "scope": "agent",
+            "summary": "one JSON object: status, summary, artifacts, questions, next_actions, memories"
+          }
+        ]
+      },
+      "verb": "memory-keys"
+    },
+    {
+      "detailed_bytes": 831,
+      "name": "brief-get",
+      "payload": {
+        "key": "sprint-3-token-wave",
+        "text": "# Sprint 3 token wave\n\nOwner: pm. Sequence: SI-058 restorable tool-output spill first, then SI-059 concise\nread responses, then SI-060 per-run stop-loss. Do not pick a later row before its\npredecessor merges.\n\n## Rules\n\n- One branch and one pull request per task thread.\n- Token work lands with a measured before/after table, not a claim.\n- The token gate is advisory in the pull request lane until policy.ci-gating changes.\n- Report the exact validation command and its result in the pull request body.\n- Never force-push a shared branch and never merge; only the project lead merges.\n\n## Acceptance for SI-059\n\nMedian response bytes per covered verb fall at least thirty percent in concise mode,\ndetailed mode stays byte-for-byte unchanged, prompt tokens per run do not regress, and\nerror text names the next corrective command.\n"
+      },
+      "verb": "brief"
+    }
+  ]
+}

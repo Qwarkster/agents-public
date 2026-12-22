@@ -1,0 +1,2367 @@
+#!/usr/bin/env python3
+"""Deny-with-reason tool guard for the ``tool.pre`` hook (SI-085).
+
+Reads one hook event as JSON on stdin. Rules live in ``system/config/org.json``
+under the optional top-level ``tool_guards`` object::
+
+    "tool_guards": {
+      "deny_git_in_org_root": ["commit", "checkout", "switch"],
+      "deny_force_push": true,
+      "deny_pr_merge_non_lead": true,
+      "deny_pr_self_review": true,
+      "deny_outbound_secrets": true,
+      "deny_copilot_env_write": true,
+      "deny_create_existing_path": true,
+      "deny_kill_non_numeric_pid": true,
+      "deny_send_operator": true,
+      "deny_shadowed_program": false,
+      "lead_agents": ["main", "pm"]
+    }
+
+A denied call prints one JSON object to stdout and exits 0::
+
+    {"deny": true, "rule": "deny_git_in_org_root",
+     "reason": "git commit is forbidden in the shared checkout"}
+
+The runner turns that into a ``tool.denied`` trace event and hands the reason to
+the agent as the tool error. ``rule`` is the stable id this decision used, so
+``agentsctl metrics`` can group denials without parsing the reason text (SI-099).
+Anything else is an allow: the guard prints nothing and exits 0. Every failure
+path (missing config, bad stdin, unexpected tool shape) also exits 0, because a
+crashed guard must never block an org run by default. Configure the hook entry
+with ``on_failure: "block"`` (SI-165) to make a non-zero exit, timeout or
+unparsable stdout deny the tool call with the hook error as its reason.
+
+``tool_guards.hints`` optionally maps a rule id to one line of guidance that is
+appended to that rule's reason as ``<reason> (hint: ...)``. A rule with no hint
+(no ``hints`` key, or no entry for it) emits exactly the pre-SI-099 reason::
+
+    "tool_guards": {
+      "deny_force_push": true,
+      "hints": {"deny_force_push": "open a new branch instead of rewriting one"}
+    }
+
+Rule scope:
+  * git commit/checkout/switch run *in the shared checkout* (any target equal to
+    or nested under the org root, via the run cwd, ``cd``, ``git -C``, or a
+    symlink to the root). Nested checkouts with their own ``.git`` (private
+    worktrees) are allowed, so agents can still commit their own branch.
+  * any ``git push`` carrying ``--force``, ``-f`` or ``--force-with-lease``.
+  * merging a pull request from an agent outside ``lead_agents`` (merges belong
+    to the lead under project policy). ``gh pr merge`` is one route; the
+    ``gh api`` REST merge endpoint (``.../pulls/<n>/merge``) and the GraphQL
+    ``mergePullRequest`` mutation are matched too, so a non-lead cannot merge
+    by switching subcommands.
+  * ``gh pr review`` carrying ``--approve`` (``-a``) or ``--request-changes``
+    (``-r``): every agent authenticates as the PR author, so GitHub rejects those
+    states with HTTP 422. The reason names the working replacement
+    (``--comment`` with a ``Verdict:`` marker) so the agent never reports it as
+    a blocked approval.
+  * a shell write into ``copilot.env`` (redirect, ``tee``, ``cp``/``mv``/``install``,
+    in-place ``sed``/``perl``, ``dd of=``, ``rm``). That file selects the CLI for
+    every lane; ``write(copilot.env)`` is a ``--deny-tool`` rule and a redirect
+    never goes through it (2026-12-04). Reads stay allowed. An interpreter can
+    still write the file -- this is a tripwire for the shell routes, not a
+    filesystem boundary.
+  * a ``create`` call whose target path already exists (SI-110): the file is
+    there, so the whole tool call would fail and burn a turn. The reason names
+    ``edit``; a new path is allowed, and so is any other edit tool. The run's
+    own ``result.json`` (the event's ``result_path``) is a pre-created
+    supervisor checkpoint (SI-070/SI-197): its denial uses
+    ``deny_create_result_checkpoint`` and names the checkpoint explicitly.
+  * a bash read verb (SI-172, SI-186): ``sed -n``, ``grep``, ``tail``,
+    ``head`` and ``cat`` on a shell/bash tool. When SI-171's per-verb cap is
+    active (``tool_guards.read_cap_bytes`` > 0 and the verb's
+    ``limits.context_max_bytes_by_verb`` entry is not 0), a safe, parseable
+    read is allowed through and the guard returns a ``guard_routed`` decision
+    (``deny: false``) so the trace and metrics record the route and the
+    SI-171 cap returns bounded head/tail with a spill. Unsafe or unparseable
+    forms, and a disabled cap, keep the existing ``deny_bash_read`` denial
+    with its one-line ``view``/``view_range`` hint. ``deny_bash_read: false``
+    turns the guard off; ``tool_guards.allow_bash_read: true`` or
+    ``AGENTS_ALLOW_BASH_READ=1`` is the deliberate broad-read escape.
+    In-place ``sed -i``, write redirects and non-read commands are untouched.
+  * a ``kill`` whose operand is not a numeric PID (SI-112): ``kill $PID``,
+    ``kill $(pgrep -f x)`` and job specs (``%1``) expand at run time and can
+    signal the wrong process. The reason asks for a numeric PID. A literal
+    number, with or without signal flags, passes.
+  * a bare shell program name whose PATH resolution lands inside an
+    agent-writable tree (the checkout, ``.venv/bin``, ``node_modules/.bin``,
+    ``~/.local/bin``) or outside trusted system directories (SI-248), unless
+    the file identity is pinned in ``tool_guards.witnessed_programs``. Off by
+    default: ``deny_shadowed_program`` is ``false``/absent (current allow),
+    ``"warning"`` (warning-audit: allow and trace the rule and resolved path
+    only, never env values) or ``true``/``"enforce"`` (deny). Explicit
+    relative/absolute paths, shell builtins and non-enumerable forms keep the
+    existing rules. ``trusted_program_dirs`` overrides the trusted system
+    directories; ``witnessed_programs`` pins a path to its sha256 digest.
+  * ``agentsctl send --operator`` or ``--from human`` from an agent shell
+    (SI-104): the operator marker is human-only, because it certifies a human
+    answer and closes a question gate. Only the human keyboard or the panel
+    answer endpoint may set it; agents send as ``--from <agent>``. The panel
+    endpoint enqueues in-process and is not touched. Disable with
+    ``tool_guards.deny_send_operator: false``.
+  * ``agentsctl guard approve --operator`` from an agent shell (SI-245): the
+    operator marker on one-shot approval is human-only, so an agent may not
+    approve its own blocked call. Disable with
+    ``tool_guards.deny_guard_approve: false``.
+  * a denied call also writes a best-effort pending record
+    ``runtime/approvals/<message_id>/pending-<rule>.json`` (tool, canonical
+    args digest, rule, ts, run id). The human runs ``agentsctl guard approve
+    <message-id> --rule <rule> --operator`` to turn that pending entry into a
+    one-use token; a retried call with the same rule and args digest consumes
+    the token atomically and is allowed with a ``guard_approved`` decision.
+    Expired, malformed or mismatched tokens never allow a call, and no token
+    keeps the ordinary denial. State lives only under ``runtime/approvals``.
+  * an outbound write whose content carries a high-confidence secret shape: the
+    added lines of a ``git commit`` diff (staged, plus unstaged under ``-a``),
+    the ``--body``/``--body-file`` of ``gh pr create``/``gh pr edit``, and the
+    body of ``./agentsctl outbox send``. Shapes are ``ghp_``/``github_pat_``
+    GitHub tokens, ``sk-`` OpenAI keys, ``AKIA``/``ASIA`` AWS keys and
+    upper-case PASS-family environment assignments. The reason names the class only and
+    never echoes the secret; a false positive is a one-line disable with
+    ``tool_guards.deny_outbound_secrets: false``.
+
+Global options are skipped before the subcommand is read, so ``git -c k=v commit``
+and ``gh --repo o/r pr merge`` are matched like their bare forms.
+
+The org root defaults to this hook's cwd (the runner runs hooks there) and can
+be pinned with ``AGENTS_ORG_ROOT``. Stdlib only, no network.
+"""
+
+from __future__ import annotations
+
+import calendar
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULTS = {
+    "deny_git_in_org_root": ["commit", "checkout", "switch"],
+    "deny_force_push": True,
+    "deny_pr_merge_non_lead": True,
+    "deny_pr_self_review": True,
+    "deny_outbound_secrets": True,
+    "deny_copilot_env_write": True,
+    "deny_create_existing_path": True,
+    "deny_kill_non_numeric_pid": True,
+    "deny_bash_read": True,
+    "deny_send_operator": True,
+    "deny_guard_approve": True,
+    "deny_shadowed_program": False,
+    "lead_agents": ["main", "pm"],
+}
+
+PR_SELF_REVIEW_REASON = (
+    "PRs are authored by the same GitHub account as the reviewer, so"
+    " --approve/--request-changes is rejected (HTTP 422). Re-run as: gh pr review"
+    " <n> --comment --body-file <file> with a first line 'Verdict: approve <sha>'"
+    " or 'Verdict: request changes <sha>'; agentsctl pr status parses that marker."
+    " This denial is expected, not a blocker - continue with --comment."
+)
+
+# Stable rule ids. They are emitted on every denial and grouped by metrics.
+RULE_GIT_IN_ORG_ROOT = "deny_git_in_org_root"
+RULE_FORCE_PUSH = "deny_force_push"
+RULE_PR_MERGE = "deny_pr_merge_non_lead"
+RULE_PR_SELF_REVIEW = "deny_pr_self_review"
+RULE_OUTBOUND_SECRETS = "deny_outbound_secrets"
+RULE_COPILOT_ENV = "deny_copilot_env_write"
+RULE_CREATE_EXISTING_PATH = "deny_create_existing_path"
+RULE_CREATE_RESULT_CHECKPOINT = "deny_create_result_checkpoint"
+RULE_KILL_NON_NUMERIC_PID = "deny_kill_non_numeric_pid"
+RULE_BASH_READ = "deny_bash_read"
+RULE_SEND_OPERATOR = "deny_send_operator"
+SEND_OPERATOR_REASON = (
+    "deny_send_operator: agentsctl send --operator / --from human is"
+    " human-only: the operator marker certifies a human answer and closes a"
+    " question gate, so an agent shell may not set it. Send as --from <agent>,"
+    " or ask the human to answer from the panel"
+)
+RULE_GUARD_APPROVE = "deny_guard_approve"
+GUARD_APPROVE_REASON = (
+    "deny_guard_approve: agentsctl guard approve --operator is human-only:"
+    " the operator marker on one-shot approval is human-only, so an agent"
+    " shell may not approve its own blocked call; ask the human at the"
+    " keyboard to run guard approve"
+)
+RULE_BASH_READ_REASON = "deny_bash_read"
+RULE_GUARD_ROUTED = "guard_routed"
+RULE_GUARD_APPROVED = "guard_approved"
+RULE_SHADOWED_PROGRAM = "deny_shadowed_program"
+ROUTE_CAPPED = "capped"
+RULE_HINTS = "hints"
+APPROVALS_DIRNAME = "approvals"
+DEFAULT_TRUSTED_PROGRAM_DIRS = (
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/usr/local/bin",
+)
+SHADOWED_PROGRAM_MODES = {"off": "", "false": "", "warning": "warning",
+                          "warn": "warning", "audit": "warning",
+                          "enforce": "enforce", "true": "enforce",
+                          "deny": "enforce"}
+BARE_PROGRAM = re.compile(r"^[A-Za-z0-9_+.-]+$")
+ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+SHELL_BUILTINS = frozenset(
+    {
+        ":", ".", "[", "alias", "bg", "bind", "break", "builtin", "case",
+        "cd", "command", "compgen", "complete", "continue", "declare",
+        "dirs", "disown", "do", "done", "echo", "elif", "else", "enable",
+        "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi",
+        "for", "function", "getopts", "hash", "help", "history", "if", "in",
+        "jobs", "kill", "let", "local", "logout", "popd", "printf", "pushd",
+        "pwd", "read", "readonly", "return", "select", "set", "shift",
+        "shopt", "source", "suspend", "test", "then", "time", "times",
+        "trap", "true", "type", "typeset", "ulimit", "umask", "unalias",
+        "unset", "until", "wait", "while", "!",
+    }
+)
+SHELL_PREFIX_WORDS = frozenset({"then", "elif", "else", "do", "while",
+                               "until", "!", "if", "time", "nohup"})
+SHELL_WRAPPERS = frozenset({"command", "builtin", "exec", "env"})
+
+# SI-172: bash file-read verbs that run unbounded. Denied at tool.pre with a
+# one-line view/grep hint unless the escape is configured; a capped wrapper or
+# the SI-171 per-verb cap is the in-process alternative.
+READ_VERBS = frozenset(
+    {"sed", "grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack", "cat",
+     "head", "tail", "nl"}
+)
+BASH_TOOLS = frozenset({"shell", "bash", "run"})
+ALLOW_BASH_READ_ENV = "AGENTS_ALLOW_BASH_READ"
+# Override the SI-171 cap size the hint names, so the hint is accurate.
+DEFAULT_READ_CAP_BYTES = 4_000
+
+# Tools whose contract is "make a new file". ``edit``/``write``/``apply_patch``
+# are deliberately absent: they are the correct verb for an existing path.
+CREATE_TOOL_NAMES = frozenset({"create", "create_file"})
+PATH_ARGUMENT_KEYS = ("file_path", "filePath", "path", "target_file", "filename", "file")
+
+# Shell separators, longest forms first. ``&`` and ``\n`` are boundaries too: a
+# background job and the next line are separate commands, exactly like ``;``.
+SEPARATOR_RUNS = ("&&", "||", ";", "|", "&", "\n")
+
+
+def _text_segments(text: str):
+    """Yield ``(chunk, separator_before)`` pairs over the raw command text.
+
+    Segmentation is quoting-aware: a separator inside a quoted string is part of
+    that argument, so ``git commit -m "fix a & b" -a`` is one command and
+    ``git push origin "a&b" --force`` keeps its ``--force`` in the same segment.
+    A backslash-escaped separator is literal too.
+    """
+    start = 0
+    separator: str | None = None
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 2
+            elif char == quote:
+                quote = ""
+                index += 1
+            else:
+                index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        found = next(
+            (run for run in SEPARATOR_RUNS if text.startswith(run, index)), None
+        )
+        if found is None:
+            index += 1
+            continue
+        yield text[start:index], separator
+        separator = found
+        index += len(found)
+        start = index
+    yield text[start:], separator
+
+# ``gh pr merge`` is not the only merge route. The REST endpoint and the GraphQL
+# mutation merge a PR just as well, so they carry the same rule.
+PULL_MERGE_PATH = re.compile(r"/pulls/[0-9]+/merge(?:$|[?#])")
+MERGE_MUTATION = re.compile(r"\bmergePullRequest\b")
+GH_API_FIELD_OPTS = {"-f", "-F", "--field", "--raw-field"}
+# ``--input`` takes a file (or ``-`` for stdin) holding the whole request body,
+# e.g. the GraphQL payload, so it must be read like any other field value.
+GH_API_INPUT_OPTS = {"--input"}
+# Shell expansions a ``gh api graphql`` body may hide behind: command and
+# parameter substitution, backtick quoting, and a bare ``$NAME``
+# (``Q=...; gh api graphql -f query=$Q``). shlex keeps them literal, so a
+# non-lead segment carrying one is denied: the merge text only exists after the
+# shell expands it.
+SHELL_EXPANSION = re.compile(r"\$\(|\$\{|\$[A-Za-z_@*!#?0-9]|`")
+
+# High-confidence secret shapes. Only the class name is ever reported; the
+# matched text stays inside this process so a denial cannot echo the secret.
+SECRET_SHAPES: tuple[tuple[str, re.Pattern], ...] = (
+    ("github token shape", re.compile(r"\bghp_[A-Za-z0-9]{20,}")),
+    ("github fine-grained token shape", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
+    ("openai api key shape", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}")),
+    ("aws access key shape", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+)
+# ``NAME=value`` with an upper-case PASS-family env name (``DB_PASS=``,
+# ``AGENTS_SMTP_PASSWORD=``). Only ``=`` counts: prose like "PASS: 200" is not an
+# assignment. Values that read as documentation (placeholders, code, paths) are
+# skipped by ``_secretish_value`` so the rule stays high-confidence.
+#
+# The lookbehind anchors a name to the start of a whitespace-delimited token.
+# Without it the engine retried the name class at every offset of a long
+# ``[A-Za-z0-9_.-]`` run, which made the scan quadratic: a 30k ``x`` run with a
+# hidden ``DB_PASS=`` at the end blew the 5s hook timeout, and a timed-out hook
+# reads as ALLOW. The anchor makes every failed attempt O(1), so the scan is
+# linear and a hidden assignment is found in milliseconds.
+PASSWORD_ASSIGNMENT = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.-])"
+    r"(?P<name>[A-Za-z0-9_.-]*(?:pass(?:word|wd)?))"
+    r"=(?P<value>[^\s'\",;)]{4,})"
+)
+PLACEHOLDER_WORDS = frozenset(
+    {
+        "password",
+        "passwd",
+        "changeme",
+        "change",
+        "replace",
+        "example",
+        "your",
+        "placeholder",
+        "redacted",
+        "dummy",
+        "sample",
+        "fake",
+        "secret",
+        "todo",
+        "tbd",
+    }
+)
+
+
+def _secretish_value(value: str) -> bool:
+    """True when ``value`` looks like a real password, not documentation of one."""
+    text = value.strip().strip("'\"").lower()
+    if len(text) < 6 or text[0] in "$<{%*-./":
+        return False
+    if "." in text or "/" in text:
+        return False
+    # Whole-token match, not substring: ``secretHunter2`` is a real password,
+    # while ``replace-with-app-password`` is documentation.
+    tokens = re.findall(r"[a-z0-9]+", text)
+    return not any(token in PLACEHOLDER_WORDS for token in tokens)
+
+
+def _secret_class(text: str) -> str:
+    """Name of the first high-confidence secret shape in ``text``, or ""."""
+    if not text:
+        return ""
+    for klass, pattern in SECRET_SHAPES:
+        if pattern.search(text):
+            return klass
+    for match in PASSWORD_ASSIGNMENT.finditer(text):
+        if not any(char.isupper() for char in match.group("name")):
+            continue
+        if _secretish_value(match.group("value")):
+            return "password assignment shape"
+    return ""
+
+
+def _config_path() -> Path:
+    configured = (os.environ.get("AGENTS_ORG_CONFIG") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve().parents[2] / "system" / "config" / "org.json"
+
+
+def _load_rules() -> dict:
+    rules = dict(DEFAULTS)
+    try:
+        data = json.loads(_config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return rules
+    raw = data.get("tool_guards")
+    if isinstance(raw, dict):
+        if isinstance(raw.get("deny_git_in_org_root"), list):
+            rules["deny_git_in_org_root"] = [
+                str(item) for item in raw["deny_git_in_org_root"] if isinstance(item, str)
+            ]
+        for key in (
+            "deny_force_push",
+            "deny_pr_merge_non_lead",
+            "deny_pr_self_review",
+            "deny_outbound_secrets",
+            "deny_copilot_env_write",
+            "deny_create_existing_path",
+            "deny_kill_non_numeric_pid",
+            "deny_bash_read",
+            "deny_send_operator",
+            "deny_guard_approve",
+        ):
+            if isinstance(raw.get(key), bool):
+                rules[key] = raw[key]
+        if isinstance(raw.get("allow_bash_read"), bool):
+            rules["allow_bash_read"] = raw["allow_bash_read"]
+        if isinstance(raw.get("bash_read_verbs"), list):
+            rules["bash_read_verbs"] = [
+                str(item).strip()
+                for item in raw["bash_read_verbs"]
+                if isinstance(item, str) and item.strip()
+            ]
+        if isinstance(raw.get("read_cap_bytes"), int) and not isinstance(
+            raw.get("read_cap_bytes"), bool
+        ):
+            rules["read_cap_bytes"] = max(0, raw["read_cap_bytes"])
+        if isinstance(raw.get(RULE_BASH_READ), bool):
+            rules[RULE_BASH_READ] = raw[RULE_BASH_READ]
+        shadow_mode = raw.get(RULE_SHADOWED_PROGRAM)
+        if isinstance(shadow_mode, bool):
+            rules[RULE_SHADOWED_PROGRAM] = shadow_mode
+        elif isinstance(shadow_mode, str):
+            rules[RULE_SHADOWED_PROGRAM] = (
+                SHADOWED_PROGRAM_MODES.get(shadow_mode.strip().lower(), False)
+                or False
+            )
+        if isinstance(raw.get("trusted_program_dirs"), list):
+            rules["trusted_program_dirs"] = [
+                str(item).strip()
+                for item in raw["trusted_program_dirs"]
+                if isinstance(item, str) and item.strip()
+            ]
+        if "witnessed_programs" in raw:
+            rules["witnessed_programs"] = _parse_witnessed_programs(
+                raw.get("witnessed_programs")
+            )
+        if isinstance(raw.get("lead_agents"), list):
+            rules["lead_agents"] = [
+                str(item).strip()
+                for item in raw["lead_agents"]
+                if isinstance(item, str) and item.strip()
+            ]
+        if isinstance(raw.get("org_root"), str) and raw["org_root"].strip():
+            rules["org_root"] = raw["org_root"].strip()
+        if isinstance(raw.get(RULE_HINTS), dict):
+            rules[RULE_HINTS] = {
+                str(key): value
+                for key, value in raw[RULE_HINTS].items()
+                if isinstance(value, str) and value.strip()
+            }
+    limits = data.get("limits")
+    if isinstance(limits, dict):
+        verb_caps = limits.get("context_max_bytes_by_verb")
+        if isinstance(verb_caps, dict):
+            caps = {}
+            for key, value in verb_caps.items():
+                if (
+                    isinstance(key, str)
+                    and key.strip()
+                    and isinstance(value, int)
+                    and not isinstance(value, bool)
+                ):
+                    caps[key.strip()] = max(0, value)
+            rules["verb_caps"] = caps
+    return rules
+
+
+def _hint(rules: dict, rule: str) -> str:
+    """One line of guidance configured for ``rule``, or "" when unset."""
+    hints = rules.get(RULE_HINTS)
+    if not isinstance(hints, dict):
+        return ""
+    value = hints.get(rule)
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def _denial(rules: dict, rule: str, reason: str, hint: str = "") -> dict:
+    """The denial object for ``rule``; a configured hint is appended as one line."""
+    hint = _hint(rules, rule) or hint
+    return {
+        "deny": True,
+        "rule": rule,
+        "reason": f"{reason} (hint: {hint})" if hint else reason,
+    }
+
+
+def _org_root(rules: dict) -> str:
+    for candidate in (
+        (os.environ.get("AGENTS_ORG_ROOT") or "").strip(),
+        str(rules.get("org_root") or "").strip(),
+        os.getcwd(),
+    ):
+        if candidate:
+            return os.path.normpath(os.path.abspath(os.path.expanduser(candidate)))
+    return ""
+
+
+def _command_text(event: dict) -> str:
+    arguments = event.get("arguments")
+    if isinstance(arguments, str):
+        return arguments
+    if isinstance(arguments, dict):
+        command = arguments.get("command")
+        if command is None:
+            command = arguments.get("cmd")
+        if isinstance(command, str) and command.strip():
+            return command
+        return ""
+    return ""
+
+
+def _tokens(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=False)
+    except ValueError:
+        return segment.split()
+
+
+def _same_dir(path: str, root: str) -> bool:
+    """True when ``path`` is the org root or a directory inside that same checkout.
+
+    A path deeper than ``root`` counts too (``cd system && git commit`` still
+    commits to the shared checkout), unless a ``.git`` marker is found between it
+    and the root: then it is a private worktree or a nested clone, which agents
+    may commit in. ``realpath`` so a symlinked org root is still recognised.
+    """
+    if not path or not root:
+        return False
+    target = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    real_root = os.path.realpath(root)
+    if target == real_root:
+        return True
+    if not target.startswith(real_root + os.sep):
+        return False
+    current = target
+    while current != real_root and current.startswith(real_root + os.sep):
+        if os.path.exists(os.path.join(current, ".git")):
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return True
+
+
+def _shadowed_program_mode(rules: dict) -> str:
+    """The SI-248 mode: "", "warning" (audit only) or "enforce"."""
+    raw = rules.get(RULE_SHADOWED_PROGRAM, False)
+    if isinstance(raw, bool):
+        return "enforce" if raw else ""
+    return SHADOWED_PROGRAM_MODES.get(str(raw or "").strip().lower(), "")
+
+
+def _sha256_pin(value) -> str:
+    text = str(value or "").strip().lower()
+    if text.startswith("sha256:"):
+        text = text[len("sha256:"):]
+    if len(text) == 64 and all(ch in "0123456789abcdef" for ch in text):
+        return text
+    return ""
+
+
+def _pin_path(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return os.path.realpath(os.path.abspath(os.path.expanduser(text)))
+
+
+def _parse_witnessed_programs(raw) -> dict:
+    """Normalize ``tool_guards.witnessed_programs`` into pinned file identities.
+
+    Accepts ``{path: sha256}``, ``{sha256: path}``, ``{"path": ..., "sha256": ...}``
+    or a list of those, plus a bare sha256 pin that matches any resolved file.
+    Entries without a valid sha256 digest are ignored (fail-open).
+    """
+    paths: dict[str, set[str]] = {}
+    hashes: set[str] = set()
+
+    def add(path: str, value) -> None:
+        digest = _sha256_pin(value)
+        if not digest:
+            return
+        if not path:
+            hashes.add(digest)
+            return
+        paths.setdefault(_pin_path(path), set()).add(digest)
+
+    def add_text(text: str) -> None:
+        text = text.strip()
+        if not text:
+            return
+        if "=" in text:
+            left, right = text.split("=", 1)
+            if _sha256_pin(left) and not _sha256_pin(right):
+                add(right, left)
+            else:
+                add(left, right)
+            return
+        if any(ch.isspace() for ch in text):
+            first, second = text.split(None, 1)
+            if _sha256_pin(first) and not _sha256_pin(second):
+                add(second, first)
+            else:
+                add(first, second)
+            return
+        add("", text)
+
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                continue
+            if isinstance(value, dict):
+                add(str(value.get("path") or key), value.get("sha256") or "")
+            elif _sha256_pin(key) and isinstance(value, str) and not _sha256_pin(value):
+                add(value, key)
+            else:
+                add(key, value)
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                add(str(item.get("path") or ""), item.get("sha256") or item.get("hash") or "")
+            elif isinstance(item, str):
+                add_text(item)
+    return {"paths": paths, "hashes": hashes}
+
+
+def _resolve_bare_program(name: str, cwd: str) -> str:
+    """Resolve ``name`` against the run's PATH; "" when not found (SI-248)."""
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path.strip():
+        return ""
+    entries: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        entry = os.path.expanduser(entry)
+        if not os.path.isabs(entry):
+            entry = os.path.join(cwd or os.getcwd(), entry)
+        entries.append(entry)
+    found = shutil.which(name, path=os.pathsep.join(entries))
+    if not found:
+        return ""
+    return os.path.realpath(os.path.abspath(found))
+
+
+def _within(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _trusted_program_dirs(rules: dict) -> list[str]:
+    raw = rules.get("trusted_program_dirs")
+    values = raw if isinstance(raw, list) else list(DEFAULT_TRUSTED_PROGRAM_DIRS)
+    dirs: list[str] = []
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            dirs.append(
+                os.path.realpath(
+                    os.path.abspath(os.path.expanduser(value.strip()))
+                )
+            )
+    return dirs
+
+
+def _in_writable_program_tree(path: str, rules: dict, cwd: str) -> bool:
+    """True when ``path`` is inside a checkout or an agent-writable bin dir."""
+    home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
+    if _within(path, os.path.join(home, ".local", "bin")):
+        return True
+    parts = path.split(os.sep)
+    for index in range(len(parts) - 1):
+        if parts[index] == ".venv" and parts[index + 1] == "bin":
+            return True
+        if parts[index] == "node_modules" and parts[index + 1] == ".bin":
+            return True
+    roots: list[str] = []
+    org_root = _org_root(rules)
+    if org_root:
+        roots.append(os.path.realpath(org_root))
+    if cwd:
+        roots.append(
+            os.path.realpath(os.path.abspath(os.path.expanduser(cwd)))
+        )
+    for root in roots:
+        if _within(path, root):
+            return True
+    parent = os.path.dirname(path)
+    while parent:
+        marker = os.path.join(parent, ".git")
+        if os.path.isfile(marker) or (
+            os.path.isdir(marker)
+            and os.path.exists(os.path.join(marker, "HEAD"))
+        ):
+            return True
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+    return False
+
+
+def _file_sha256(path: str) -> str:
+    try:
+        hasher = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return ""
+
+
+def _shadowed_program_pinned(path: str, rules: dict) -> bool:
+    pins = rules.get("witnessed_programs")
+    if not isinstance(pins, dict):
+        return False
+    paths = pins.get("paths")
+    hashes = pins.get("hashes")
+    candidates: set[str] = set()
+    if isinstance(hashes, set):
+        candidates.update(hashes)
+    if isinstance(paths, dict):
+        pinned = paths.get(path)
+        if isinstance(pinned, set):
+            candidates.update(pinned)
+    if not candidates:
+        return False
+    digest = _file_sha256(path)
+    return bool(digest and digest in candidates)
+
+
+def _bare_program_name(segment: str) -> str:
+    """The bare program token at the head of one shell segment, or ""."""
+    tokens = _tokens(segment.strip())
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not token:
+            index += 1
+            continue
+        if ENV_ASSIGNMENT.match(token):
+            index += 1
+            continue
+        if token in SHELL_PREFIX_WORDS:
+            index += 1
+            while index < len(tokens) and tokens[index].startswith("-"):
+                if (
+                    tokens[index] in {"-u", "--unset", "-C", "--chdir"}
+                    and index + 1 < len(tokens)
+                ):
+                    index += 2
+                else:
+                    index += 1
+            continue
+        if token in SHELL_WRAPPERS:
+            index += 1
+            while index < len(tokens):
+                nxt = tokens[index]
+                if ENV_ASSIGNMENT.match(nxt):
+                    index += 1
+                    continue
+                if (
+                    nxt
+                    in {
+                        "-u", "--unset", "-C", "--chdir", "-S",
+                        "--split-string", "-a",
+                    }
+                    and index + 1 < len(tokens)
+                ):
+                    index += 2
+                    continue
+                if nxt.startswith("-"):
+                    index += 1
+                    continue
+                break
+            continue
+        return token
+    return ""
+
+
+def _is_bare_program_token(token: str) -> bool:
+    if not token or "/" in token or "\\" in token:
+        return False
+    if token.startswith("~"):
+        return False
+    if token in SHELL_BUILTINS:
+        return False
+    return bool(BARE_PROGRAM.match(token))
+
+
+def _shadowed_program_decision(text: str, rules: dict, cwd: str) -> dict | None:
+    """SI-248: deny/audit a bare program shadowed by PATH resolution."""
+    mode = _shadowed_program_mode(rules)
+    if not mode:
+        return None
+    trusted = _trusted_program_dirs(rules)
+    for segment, _separator in _text_segments(text):
+        program = _bare_program_name(segment)
+        if not _is_bare_program_token(program):
+            continue
+        resolved = _resolve_bare_program(program, cwd)
+        if not resolved:
+            continue
+        in_trusted = any(_within(resolved, directory) for directory in trusted)
+        if in_trusted and not _in_writable_program_tree(resolved, rules, cwd):
+            continue
+        if _shadowed_program_pinned(resolved, rules):
+            continue
+        reason = (
+            f"bare program {program!r} resolves to {resolved}, which is inside"
+            " an agent-writable tree or outside trusted system directories and"
+            " its file identity is not pinned in tool_guards.witnessed_programs;"
+            " call the trusted absolute path or pin the witnessed file"
+        )
+        if mode == "warning":
+            return {
+                "deny": False,
+                "rule": RULE_SHADOWED_PROGRAM,
+                "routed": True,
+                "warning": True,
+                "route": "warning",
+                "resolved_path": resolved,
+                "reason": f"shadowed-program audit (warning only): {reason}",
+            }
+        decision = _denial(rules, RULE_SHADOWED_PROGRAM, reason)
+        decision["resolved_path"] = resolved
+        return decision
+    return None
+
+
+GIT_VALUE_OPTS = {
+    "-c",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+}
+GIT_PATH_OPTS = {"-C", "--git-dir", "--work-tree"}
+GH_VALUE_OPTS = {"-R", "--repo", "--hostname"}
+
+
+def _git_target(args: list[str], current: str) -> tuple[str, str, list[str]]:
+    """Resolve ``(git_dir, subcommand, rest)`` across git's global options.
+
+    ``git -c user.name=x commit`` and ``git --work-tree=... commit`` must resolve
+    to ``commit``; the value of a flag must never be mistaken for a subcommand.
+    ``-C``/``--git-dir``/``--work-tree`` also retarget the checkout being judged.
+    """
+    git_dir = current
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token.startswith("-") and token != "-":
+            name, sep, inline = token.partition("=")
+            if name in GIT_PATH_OPTS:
+                if sep:
+                    value, step = inline, 1
+                elif index + 1 < len(args):
+                    value, step = args[index + 1], 2
+                else:
+                    index += 1
+                    continue
+                resolved = (
+                    value
+                    if os.path.isabs(os.path.expanduser(value))
+                    else os.path.join(git_dir or ".", value)
+                )
+                if name == "--git-dir":
+                    resolved = os.path.normpath(resolved)
+                    if os.path.basename(resolved) == ".git":
+                        resolved = os.path.dirname(resolved)
+                git_dir = resolved
+                index += step
+                continue
+            index += 2 if name in GIT_VALUE_OPTS and not sep else 1
+            continue
+        return git_dir, token, args[index + 1 :]
+    return git_dir, "", []
+
+
+def _git_diff(git_dir: str, cached: bool) -> str:
+    """Unified-0 diff text of ``git_dir``; "" when git is absent or refuses.
+
+    ``--no-ext-diff``/``--no-textconv`` keep a configured diff driver from
+    running: the guard reads committed content, not whatever a repo config wants
+    to execute.
+    """
+    args = [
+        "git",
+        "-C",
+        os.path.abspath(os.path.expanduser(git_dir or ".")),
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=0",
+    ]
+    if cached:
+        args.append("--cached")
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, text=True, timeout=20, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout[:4_000_000] if proc.returncode == 0 else ""
+
+
+def _added_lines(diff: str) -> str:
+    return "\n".join(
+        line
+        for line in diff.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+
+
+def _commit_all(tokens: list[str]) -> bool:
+    for token in tokens:
+        if token in {"-a", "--all"}:
+            return True
+        if token.startswith("-") and not token.startswith("--") and "a" in token[1:]:
+            return True
+    return False
+
+
+def _commit_added_text(git_dir: str, rest: list[str]) -> str:
+    """Added lines a ``git commit`` would record (``-a`` also commits the worktree)."""
+    text = _added_lines(_git_diff(git_dir, cached=True))
+    if _commit_all(rest):
+        text = text + "\n" + _added_lines(_git_diff(git_dir, cached=False))
+    return text
+
+
+def _sub_words(tokens: list[str], value_opts: set[str]) -> list[str]:
+    """First two non-flag tokens after the program, skipping global options."""
+    words: list[str] = []
+    index = 1
+    while index < len(tokens) and len(words) < 2:
+        token = tokens[index]
+        if token.startswith("-") and token != "-":
+            name = _resolve_long_flag(token.split("=", 1)[0], value_opts)
+            index += 2 if name in value_opts and "=" not in token else 1
+            continue
+        words.append(token)
+        index += 1
+    return words
+
+
+def _gh_words(tokens: list[str]) -> list[str]:
+    """First two non-flag tokens after ``gh``, skipping global options."""
+    return _sub_words(tokens, GH_VALUE_OPTS)
+
+
+# A ``cd`` only carries into the next command across sequential separators. A
+# pipeline element or a background job runs in a subshell, so ``cd X | cmd``
+# runs ``cmd`` in the original cwd. A newline ends one command line and starts
+# the next in the same shell, so it carries the directory over.
+SEQUENTIAL_SEPARATORS = {"&&", "||", ";", "\n"}
+BODY_FLAGS = {"--body", "-b"}
+BODY_FILE_FLAGS = {"--body-file", "-F"}
+# ``gh pr create`` shorthands. pflag parses a cluster left to right and a
+# value-taking shorthand consumes the rest of the token as its value, so
+# ``-fHfeature`` is ``-f`` then ``-H feature``. ``-d``/``-f``/``-w`` are
+# booleans; every other shorthand takes a value.
+GH_PR_VALUE_SHORTS = {"a", "B", "b", "F", "H", "l", "m", "p", "r", "T", "t"}
+# pflag's ``strconv.ParseBool`` false spellings, lowercased.
+FALSE_VALUES = {"false", "0", "f", "no", "off"}
+# Whole budget for the ``--fill`` commit scan, across every git call it makes.
+# The hook itself times out at 5s and a timed-out hook reads as allow.
+FILL_SCAN_SECONDS = 3.0
+PR_FILL_FLAGS = {"--fill", "--fill-first", "--fill-verbose", "-f"}
+# Bodies above this many bytes are refused rather than truncated: a partial
+# scan would let a secret past the cut reach the outbound text.
+MAX_BODY_BYTES = 1_000_000
+AGENTCTL_VALUE_OPTS = {
+    "--home",
+    "--agent",
+    "--to",
+    "--subject",
+    "--reply-to",
+    "--in-reply-to",
+    "--attach",
+}
+
+AGENTCTL_GLOBAL_VALUE_OPTS = {"--home"}
+SEND_OPERATOR_VALUE_FLAGS = {
+    "--to",
+    "--from",
+    "--type",
+    "--subject",
+    "--body",
+    "--body-file",
+    "--project",
+    "--priority",
+    "--reply-to",
+    "--root-id",
+    "--idempotency-key",
+    "--max-attempts",
+    "--runner",
+    "--pr",
+    "--sha",
+    "--depends-on",
+    "--gate-deadline",
+    "--gate-slack",
+}
+SEND_OPERATOR_BOOL_FLAGS = {
+    "--operator",
+    "--expects-reply",
+    "--force",
+    "--allow-ack",
+    "--allow-local",
+    "--run",
+    "--json",
+}
+SEND_OPERATOR_FLAGS = SEND_OPERATOR_VALUE_FLAGS | SEND_OPERATOR_BOOL_FLAGS
+
+
+def _read_body_file(path: str, cwd: str) -> str | None:
+    """Text of ``path``; ``None`` when it cannot be inspected.
+
+    ``""`` is a genuinely empty path, ``-`` (stdin), an unreadable file, a file
+    larger than ``MAX_BODY_BYTES`` and a non-regular file such as ``/dev/stdin``
+    or a FIFO all yield ``None`` so a caller that must stay fail-closed can deny
+    instead of treating unread content as an empty, harmless body. Refusing a
+    too-large file keeps the scan from truncating, and refusing non-regular
+    files keeps opening a FIFO from blocking the hook.
+    """
+    if not path:
+        return ""
+    if path == "-":
+        return None
+    resolved = os.path.expanduser(path)
+    if not os.path.isabs(resolved) and cwd:
+        resolved = os.path.join(cwd, resolved)
+    if not os.path.isfile(resolved):
+        return None
+    try:
+        with open(resolved, "rb") as handle:
+            raw = handle.read(MAX_BODY_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > MAX_BODY_BYTES:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _resolve_long_flag(name: str, flags: set[str]) -> str:
+    """Canonical flag for an unambiguous long-option prefix.
+
+    ``argparse`` accepts unique prefixes (``--body-f`` resolves to
+    ``--body-file``), so the guard must resolve the same way or an abbreviated
+    flag would carry a body past the scanner. An ambiguous prefix is left alone:
+    the CLI rejects it, so no body is sent.
+    """
+    if name in flags or not name.startswith("--") or len(name) < 3:
+        return name
+    matches = [flag for flag in flags if flag.startswith(name)]
+    return matches[0] if len(matches) == 1 else name
+
+
+def _flag_value(token: str, flags: set[str]) -> tuple[bool, str | None]:
+    """``(matched, value)`` for ``token`` against ``flags``.
+
+    ``value`` is ``None`` when the flag is bare and its value is the next token.
+    A long flag takes ``--flag value``, ``--flag=value`` or an unambiguous
+    prefix (``--body-f``); a short flag also takes pflag's attached form
+    (``-btext``, ``-Fpath``), which ``gh`` accepts and which would otherwise
+    carry a body past the scanner unscanned.
+    """
+    name, sep, inline = token.partition("=")
+    name = _resolve_long_flag(name, flags)
+    if sep and name in flags:
+        return True, inline
+    if not sep and name in flags:
+        return True, None
+    for flag in flags:
+        if (
+            not flag.startswith("--")
+            and token.startswith(flag)
+            and len(token) > len(flag)
+        ):
+            return True, token[len(flag):]
+    return False, None
+
+
+def _body_values(segment: list[str], cwd: str) -> list[str | None]:
+    """Texts passed through ``--body``/``--body-file`` (or ``-b``/``-F``).
+
+    Attached short-flag values (``-btext``, ``-Fpath``) count, matching how
+    ``gh`` parses them, and so does a body shorthand inside a pflag cluster
+    (``-fb <body>`` is ``-f`` then ``-b <body>``, ``-dF <file>`` is ``-d`` then
+    ``-F <file>``). ``None`` marks a named body this process could not inspect:
+    an unreadable or non-regular file, stdin (``-``), or binary content. The
+    caller denies so an outbound body is never sent unscanned.
+    """
+    values: list[str | None] = []
+    index = 1
+    while index < len(segment):
+        token = segment[index]
+        matched, attached = _flag_value(token, BODY_FLAGS)
+        if matched:
+            if attached is not None:
+                values.append(attached)
+                index += 1
+            else:
+                if index + 1 < len(segment):
+                    values.append(segment[index + 1])
+                index += 2
+            continue
+        matched, attached = _flag_value(token, BODY_FILE_FLAGS)
+        if matched:
+            if attached is not None:
+                path, index = attached, index + 1
+            else:
+                path = segment[index + 1] if index + 1 < len(segment) else ""
+                index += 2
+            body = _read_body_file(path, cwd)
+            # A NUL byte means binary content that did not decode to text; it
+            # is as uninspectable as an unreadable file.
+            values.append(None if body is None or "\x00" in body else body)
+            continue
+        cluster = _shorthand_cluster(token)
+        if cluster:
+            takes_next = False
+            for letter, attached in cluster:
+                if letter not in {"b", "F"}:
+                    continue
+                if letter == "b":
+                    if attached is not None:
+                        values.append(attached)
+                    else:
+                        takes_next = True
+                        values.append(
+                            segment[index + 1] if index + 1 < len(segment) else ""
+                        )
+                else:
+                    path = attached
+                    if path is None:
+                        takes_next = True
+                        path = segment[index + 1] if index + 1 < len(segment) else ""
+                    body = _read_body_file(path, cwd)
+                    values.append(None if body is None or "\x00" in body else body)
+                # pflag's value shorthand ends the cluster: later letters are
+                # part of the value, not flags.
+                break
+            index += 2 if takes_next else 1
+            continue
+        index += 1
+    return values
+
+
+def _shorthand_cluster(token: str) -> list[tuple[str, str | None]]:
+    """``(letter, attached value)`` pairs for a ``-abc`` cluster, left to right.
+
+    Matches pflag, including its ``=`` forms: after a shorthand, ``=value`` is
+    that shorthand's value and ends the cluster, so ``-fb=text`` is ``-f`` then
+    ``-b text`` and ``-dF=/tmp/body.md`` is ``-d`` then ``-F /tmp/body.md``.
+    A value-taking shorthand (``GH_PR_VALUE_SHORTS``) without an ``=`` consumes
+    the rest of the token as its value, so ``-fHfeature`` is ``-f`` then
+    ``-H feature``. ``-bwhat_f`` is a single ``-b`` with the value ``what_f``.
+
+    ``attached`` is ``None`` when the value is the next token, which is also
+    the case for a bare boolean. A ``--long`` flag and ``-`` alone are not
+    clusters and yield nothing.
+    """
+    if not token.startswith("-") or token.startswith("--") or token == "-":
+        return []
+    parts: list[tuple[str, str | None]] = []
+    chars = token[1:]
+    while chars:
+        letter = chars[0]
+        rest = chars[1:]
+        if rest.startswith("="):
+            parts.append((letter, rest[1:]))
+            break
+        if letter in GH_PR_VALUE_SHORTS:
+            parts.append((letter, rest or None))
+            break
+        parts.append((letter, None))
+        chars = rest
+    return parts
+
+
+def _pr_fill_requested(tokens: list[str]) -> bool:
+    """True when ``gh pr create`` derives title/body from commit messages."""
+    for token in tokens:
+        name, sep, value = token.partition("=")
+        if name in PR_FILL_FLAGS:
+            if sep and value.strip().lower() in FALSE_VALUES:
+                continue
+            return True
+        for letter, attached in _shorthand_cluster(token):
+            if letter != "f":
+                continue
+            if attached is not None and attached.strip().lower() in FALSE_VALUES:
+                continue
+            return True
+    return False
+
+
+def _git_output(
+    git_dir: str, *args: str, deadline: float | None = None
+) -> str | None:
+    """Stdout of a read-only git command, or ``None`` when it cannot run.
+
+    The timeout stays under the hook budget so a slow command returns ``None``
+    (deny) instead of letting the hook time out, which the runtime reads as
+    allow. ``deadline`` (a ``time.monotonic()`` value) bounds the whole scan,
+    not one call: each call gets only the time left, and an exhausted deadline
+    returns ``None`` without running git. ``errors="replace"`` keeps a
+    non-UTF-8 commit message from raising.
+    """
+    timeout: float = 4.0
+    if deadline is not None:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            return None
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                os.path.abspath(os.path.expanduser(git_dir or ".")),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _pr_flag_value(tokens: list[str], long_name: str, short: str) -> str:
+    """Value of ``long_name``/``short`` in a ``gh pr create`` segment, or ``""``."""
+    letter = short.lstrip("-")
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        name, sep, inline = token.partition("=")
+        if name in {long_name, short}:
+            if sep:
+                return inline
+            return tokens[index + 1] if index + 1 < len(tokens) else ""
+        for found, attached in _shorthand_cluster(token):
+            if found != letter:
+                continue
+            if attached is not None:
+                return attached
+            return tokens[index + 1] if index + 1 < len(tokens) else ""
+        index += 1
+    return ""
+
+
+def _resolve_base(git_dir: str, base: str, deadline: float | None = None) -> str:
+    """A locally resolvable ref for ``base``; prefer the remote-tracking one."""
+    if not base:
+        return ""
+    candidates = [base] if base.startswith("origin/") else [f"origin/{base}", base]
+    for ref in candidates:
+        if _git_output(
+            git_dir,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{ref}^{{commit}}",
+            deadline=deadline,
+        ):
+            return ref
+    return ""
+
+
+def _resolve_head(git_dir: str, head: str, deadline: float | None = None) -> str:
+    """A locally resolvable commit for ``--head`` (which may be ``owner:branch``)."""
+    branch = head.split(":", 1)[-1]
+    for ref in (f"refs/heads/{branch}", branch, f"origin/{branch}"):
+        if _git_output(
+            git_dir,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{ref}^{{commit}}",
+            deadline=deadline,
+        ):
+            return ref
+    return ""
+
+
+def _fill_body(
+    tokens: list[str], cwd: str, deadline: float | None = None
+) -> str | None:
+    """Commit messages ``gh pr create --fill*`` can turn into the PR body.
+
+    ``None`` means the range could not be established or read: the caller denies
+    rather than let a commit message reach the PR body unscanned. The whole
+    resolution runs under one deadline: the per-call cap alone let a git that is
+    slow but under it run the hook past its timeout, which reads as allow.
+    ``evaluate`` passes one deadline for the whole event so a command with
+    several fill segments cannot spend the budget once per segment.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + FILL_SCAN_SECONDS
+    git_dir = os.path.abspath(os.path.expanduser(cwd or "."))
+    explicit_base = _pr_flag_value(tokens, "--base", "-B")
+    if explicit_base:
+        base = _resolve_base(git_dir, explicit_base, deadline)
+        if not base:
+            return None
+    else:
+        default = (
+            _git_output(
+                git_dir,
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+                deadline=deadline,
+            )
+            or ""
+        ).strip()
+        base = _resolve_base(git_dir, default, deadline)
+        if not base:
+            for candidate in ("origin/main", "origin/master", "main", "master"):
+                base = _resolve_base(git_dir, candidate, deadline)
+                if base:
+                    break
+        if not base:
+            return None
+    explicit_head = _pr_flag_value(tokens, "--head", "-H")
+    if explicit_head:
+        head = _resolve_head(git_dir, explicit_head, deadline)
+        if not head:
+            return None
+    else:
+        head = "HEAD"
+    text = _git_output(
+        git_dir, "log", "--format=%B", f"{base}..{head}", deadline=deadline
+    )
+    if text is None or len(text) > 4_000_000:
+        return None
+    return text
+
+
+def _outbound_bodies(
+    segment: list[str], cwd: str, deadline: float | None = None
+) -> list[tuple[str, str | None]]:
+    """``(label, text)`` for each outbound body in one shell segment.
+
+    ``text`` is ``None`` when the body source could not be inspected.
+    ``deadline`` is the caller's budget for any ``--fill`` commit read.
+    """
+    head = os.path.basename(segment[0]) if segment else ""
+    if head == "gh":
+        words = _gh_words(segment)
+        if words not in (["pr", "create"], ["pr", "edit"]):
+            return []
+        bodies = [("pull request body", text) for text in _body_values(segment, cwd)]
+        if words == ["pr", "create"] and _pr_fill_requested(segment):
+            bodies.append(
+                (
+                    "pull request body (commit message)",
+                    _fill_body(segment, cwd, deadline),
+                )
+            )
+        return bodies
+    if head == "agentsctl":
+        if _sub_words(segment, AGENTCTL_VALUE_OPTS) != ["outbox", "send"]:
+            return []
+        return [("outbound mail body", text) for text in _body_values(segment, cwd)]
+    return []
+
+
+def _agentsctl_command(tokens: list[str]) -> tuple[str, list[str]]:
+    """First non-flag token after ``agentsctl`` and the remaining arguments."""
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("-") and token != "-":
+            name = _resolve_long_flag(
+                token.partition("=")[0], AGENTCTL_GLOBAL_VALUE_OPTS
+            )
+            index += (
+                2
+                if name in AGENTCTL_GLOBAL_VALUE_OPTS and "=" not in token
+                else 1
+            )
+            continue
+        return token, tokens[index + 1:]
+    return "", []
+
+
+def _send_operator_denial(tokens: list[str], rules: dict) -> dict | None:
+    """Deny ``agentsctl send`` carrying the human-only operator marker."""
+    subcommand, rest = _agentsctl_command(tokens)
+    if subcommand != "send":
+        return None
+    has_operator = False
+    sender = ""
+    index = 0
+    while index < len(rest):
+        token = rest[index]
+        index += 1
+        if token == "--":
+            break
+        if not token.startswith("-") or token == "-":
+            continue
+        name = _resolve_long_flag(token.partition("=")[0], SEND_OPERATOR_FLAGS)
+        if name == "--operator":
+            has_operator = True
+            continue
+        if name == "--from":
+            if "=" in token:
+                sender = token.partition("=")[2]
+            else:
+                sender = rest[index] if index < len(rest) else ""
+                index += 1
+            continue
+        if name in SEND_OPERATOR_VALUE_FLAGS and "=" not in token:
+            index += 1
+    if not has_operator and sender.strip().lower() != "human":
+        return None
+    return _denial(rules, RULE_SEND_OPERATOR, SEND_OPERATOR_REASON)
+
+
+def _guard_approve_denial(tokens: list[str], rules: dict) -> dict | None:
+    """Deny an agent shell invoking ``agentsctl guard approve`` (SI-245)."""
+    subcommand, rest = _agentsctl_command(tokens)
+    if subcommand != "guard":
+        return None
+    for token in rest:
+        if token == "--":
+            break
+        if token.startswith("-") and token != "-":
+            continue
+        if token == "approve":
+            return _denial(rules, RULE_GUARD_APPROVE, GUARD_APPROVE_REASON)
+        return None
+    return None
+
+
+def _approval_root(rules: dict) -> Path | None:
+    root = _org_root(rules)
+    if not root:
+        return None
+    return Path(root) / "runtime" / APPROVALS_DIRNAME
+
+
+def _approval_message_dir(base: Path, message_id: str) -> Path | None:
+    if (
+        not message_id
+        or message_id in {".", ".."}
+        or "/" in message_id
+        or "\\" in message_id
+    ):
+        return None
+    return base / message_id
+
+
+def _rule_filename(rule: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", rule)
+
+
+def _approval_digest(event: dict) -> str:
+    arguments = event.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            pass
+    elif arguments is None:
+        arguments = {}
+    try:
+        blob = json.dumps(
+            arguments,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+    except Exception:
+        blob = repr(arguments)
+    digest = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _write_pending(event: dict, decision: dict, rules: dict) -> None:
+    """Best-effort pending record for a denied call (SI-245). Never raises."""
+    try:
+        rule = str(decision.get("rule") or "").strip()
+        message_id = str(event.get("message_id") or "").strip()
+        if not rule or not message_id or rule == RULE_GUARD_APPROVE:
+            return
+        base = _approval_root(rules)
+        if base is None:
+            return
+        folder = _approval_message_dir(base, message_id)
+        if folder is None:
+            return
+        digest = _approval_digest(event)
+        folder.mkdir(parents=True, exist_ok=True)
+        record = {
+            "message_id": message_id,
+            "run_id": str(event.get("run_id") or ""),
+            "tool": str(event.get("tool") or ""),
+            "rule": rule,
+            "args_digest": digest,
+            "digest": digest,
+            "ts": _utc_now(),
+        }
+        target = folder / f"pending-{_rule_filename(rule)}.json"
+        temp = folder / f".{target.name}.{os.getpid()}.tmp"
+        temp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        os.replace(temp, target)
+    except Exception:
+        return
+
+
+def _token_expired(token: dict, now: float) -> bool:
+    expires = token.get("expires_ts")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+        if float(expires) <= now:
+            return True
+    raw = token.get("expires_at")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if float(raw) <= now:
+            return True
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = time.strptime(raw.strip(), "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return False
+        if calendar.timegm(parsed) <= now:
+            return True
+    return False
+
+
+def _consume_approval(event: dict, decision: dict, rules: dict) -> dict | None:
+    """Consume one matching active token; None leaves the call denied."""
+    try:
+        rule = str(decision.get("rule") or "").strip()
+        message_id = str(event.get("message_id") or "").strip()
+        if not rule or not message_id or rule == RULE_GUARD_APPROVE:
+            return None
+        base = _approval_root(rules)
+        if base is None:
+            return None
+        folder = _approval_message_dir(base, message_id)
+        if folder is None or not folder.is_dir():
+            return None
+        digest = _approval_digest(event)
+        now = time.time()
+        for path in sorted(folder.glob("token-*.json")):
+            try:
+                token = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if not isinstance(token, dict):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if _token_expired(token, now):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            token_rule = str(token.get("rule") or "").strip()
+            token_digests = [
+                str(token.get(key) or "").strip()
+                for key in ("args_digest", "digest")
+                if str(token.get(key) or "").strip()
+            ]
+            if (
+                token_rule != rule
+                or not token_digests
+                or any(value != digest for value in token_digests)
+            ):
+                continue
+            claimed = path.with_name(
+                f".{path.name}.claimed-{os.getpid()}-{time.time_ns()}"
+            )
+            try:
+                os.replace(path, claimed)
+            except OSError:
+                continue
+            try:
+                claimed.unlink()
+            except OSError:
+                pass
+            return {
+                "deny": False,
+                "rule": RULE_GUARD_APPROVED,
+                "guard_approved": True,
+                "approved": True,
+                "approval_rule": rule,
+                "message_id": message_id,
+                "reason": f"one-shot operator approval consumed for {rule}",
+            }
+        return None
+    except Exception:
+        return None
+
+
+def _outbound_secret(
+    text: str, cwd: str, deadline: float | None = None
+) -> tuple[str, str | None] | None:
+    """``(label, secret class)`` for the first outbound body carrying a secret.
+
+    ``klass`` is ``None`` when a body source could not be inspected: a real
+    secret still wins, otherwise the body is denied rather than sent unscanned.
+    ``deadline`` bounds every ``--fill`` git read this scan triggers, so several
+    fill segments cannot each spend a full budget past the hook timeout.
+    """
+    uninspectable: str | None = None
+    current = cwd
+    for chunk, separator in _text_segments(text):
+        if separator is not None and separator not in SEQUENTIAL_SEPARATORS:
+            # ``cd X | cmd`` and ``cd X & cmd`` run ``cmd`` in a subshell, in the
+            # original cwd; only ``;``/``&&``/``||``/newline carry the directory
+            # over. Segmenting on text, not shlex tokens, keeps quoted
+            # separators and attached ones (``a;b``) from hiding a command.
+            current = cwd
+        segment = _tokens(chunk.strip())
+        if not segment:
+            continue
+        if os.path.basename(segment[0]) == "cd" and len(segment) > 1:
+            target = os.path.expanduser(segment[1])
+            current = (
+                target
+                if os.path.isabs(target)
+                else os.path.join(current or ".", target)
+            )
+            continue
+        for label, body in _outbound_bodies(segment, current, deadline):
+            if body is None:
+                uninspectable = uninspectable or label
+                continue
+            klass = _secret_class(body)
+            if klass:
+                return label, klass
+    if uninspectable is not None:
+        return uninspectable, None
+    return None
+
+
+def _force_push(tokens: list[str]) -> bool:
+    for token in tokens:
+        if token in {"--force", "-f"} or token == "--force-with-lease" or token.startswith(
+            "--force-with-lease="
+        ):
+            return True
+        if token.startswith("-") and not token.startswith("--") and "f" in token[1:]:
+            return True
+    return False
+
+
+#: The host env file that selects the CLI for every lane. ``write(copilot.env)``
+#: is a ``--deny-tool`` rule, which a shell redirect does not go through.
+COPILOT_ENV = "copilot.env"
+# A redirect whose target is the env file: ``> copilot.env``, ``2>>copilot.env``,
+# ``>& copilot.env``, ``1>&copilot.env``, ``>|copilot.env``.
+# The trailing boundary keeps ``copilot.env.example`` and ``copilot.env.md`` out.
+_COPILOT_ENV_REDIRECT = re.compile(
+    r">(?:>|[&|])?\s*[\"']?[^\s\"';|&]*copilot\.env(?![\w.-])"
+)
+# Writers that rewrite every file argument.
+_ALL_ARG_WRITERS = frozenset({"tee", "touch", "truncate", "rm"})
+# Writers that only rewrite in place, with ``-i``/``--in-place``.
+_IN_PLACE_WRITERS = frozenset({"sed", "perl"})
+
+
+def _is_copilot_env(path: str) -> bool:
+    """True when ``path`` names the env file itself, not a near name."""
+    return os.path.basename(path.strip("\"'")) == COPILOT_ENV
+
+
+def _target_directory(args: list[str]) -> str | None:
+    """The ``-t``/``--target-directory`` value of ``cp``/``mv``/``ln``/``install``."""
+    for index, arg in enumerate(args):
+        if arg in {"-t", "--target-directory"} and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--target-directory="):
+            return arg.split("=", 1)[1]
+        if arg.startswith("-t") and len(arg) > 2 and not arg.startswith("--"):
+            return arg[2:]
+    return None
+
+
+def _in_place(arg: str, name: str = "") -> bool:
+    """True for ``-i``, ``-i.bak``, ``-pi``, ``--in-place`` and ``--in-place=...``.
+
+    Perl's ``-M``/``-m``/``-I``/``-e``/``-E`` take the rest of the token as
+    their argument, so an ``i`` inside one (``-MList::Util``) is not in-place.
+    """
+    if arg == "--in-place" or arg.startswith("--in-place="):
+        return True
+    if not arg.startswith("-") or arg.startswith("--"):
+        return False
+    # ``-i.bak``/``-pi.bak``: the optional suffix follows the first dot.
+    cluster = arg[1:].split(".", 1)[0]
+    if name == "perl":
+        for index, char in enumerate(cluster):
+            if char in "mMIeE":
+                cluster = cluster[:index]
+                break
+    return "i" in cluster
+
+
+def _copilot_env_write(text: str, rules: dict) -> str | None:
+    """How ``text`` rewrites copilot.env, or None when it only reads it.
+
+    Deliberately narrow: reads (``cat``, ``grep``, ``cp copilot.env /tmp/x``) are
+    allowed, writes are denied. An interpreter (``python3 -c`` with ``open()``)
+    can still write the file; this is a tripwire for the shell routes, not a
+    filesystem boundary.
+    """
+    if not rules.get(RULE_COPILOT_ENV, True):
+        return None
+    previous = ""
+    for segment, separator in _text_segments(text):
+        # ``>&``/``>|`` split into a trailing ``>`` plus an ``&``/``|``
+        # separator, so rejoin the operator before testing the redirect.
+        probe = segment
+        if separator in {"&", "|"} and previous.endswith(">"):
+            probe = previous[-1] + separator + segment
+        previous = segment
+        if COPILOT_ENV not in probe:
+            continue
+        if _COPILOT_ENV_REDIRECT.search(probe):
+            return "shell redirect"
+        tokens = _tokens(segment.strip())
+        for index, token in enumerate(tokens):
+            name = os.path.basename(token.strip("\"'"))
+            args = tokens[index + 1 :]
+            positionals = [arg for arg in args if not arg.startswith("-")]
+            if name in _ALL_ARG_WRITERS and any(
+                _is_copilot_env(arg) for arg in positionals
+            ):
+                return name
+            if name in {"cp", "mv", "ln", "install"}:
+                target_dir = _target_directory(args)
+                destination = (
+                    target_dir
+                    if target_dir is not None
+                    else (positionals[-1] if positionals else None)
+                )
+                if destination is not None and _is_copilot_env(destination):
+                    return name
+                # ``mv copilot.env /tmp/x`` removes the file as surely as it
+                # rewrites a destination.
+                if name == "mv" and any(_is_copilot_env(arg) for arg in positionals):
+                    return name
+            if name in _IN_PLACE_WRITERS and any(
+                _in_place(arg, name) for arg in args
+            ):
+                if any(_is_copilot_env(arg) for arg in positionals):
+                    return f"{name} -i"
+            if name == "dd" and any(
+                arg.startswith("of=") and _is_copilot_env(arg.split("=", 1)[1])
+                for arg in args
+            ):
+                return "dd"
+    return None
+
+
+KILL_NAME = "kill"
+KILL_VALUE_OPTS = {"-s", "--signal", "-n"}
+KILL_REDIRECT_OPS = {
+    "<", ">", ">>", "<<", "2>", "2>>", "1>", "1>>", "&>", "&>>", ">|", "2>|",
+}
+
+
+def _kill_bad_operand(tokens: list[str]) -> str:
+    """First non-numeric ``kill`` operand in ``tokens``, or "" when all numeric."""
+    args = tokens[1:]
+    operands: list[str] = []
+    index = 0
+    options_done = False
+    while index < len(args):
+        token = args[index]
+        index += 1
+        if not options_done and token == "--":
+            options_done = True
+            continue
+        if not options_done and token.startswith("-") and token != "-":
+            name = token.split("=", 1)[0]
+            if name in KILL_VALUE_OPTS and "=" not in token:
+                index += 1
+            continue
+        if token in KILL_REDIRECT_OPS:
+            index += 1
+            continue
+        if "<" in token or ">" in token:
+            continue
+        operands.append(token)
+    for operand in operands:
+        if operand.isdigit():
+            continue
+        return operand
+    return ""
+
+
+def _kill_preflight(text: str) -> str:
+    """Offending ``kill`` operand anywhere in ``text``, or "" when clean."""
+    for chunk, _separator in _text_segments(text):
+        tokens = _tokens(chunk.strip())
+        if not tokens:
+            continue
+        if os.path.basename(tokens[0]) != KILL_NAME:
+            continue
+        bad = _kill_bad_operand(tokens)
+        if bad:
+            return bad
+    return ""
+
+
+def _event_path(event: dict) -> str:
+    """Target path of a create-like call, resolved against the event cwd."""
+    arguments = event.get("arguments")
+    if not isinstance(arguments, dict):
+        return ""
+    path = ""
+    for key in PATH_ARGUMENT_KEYS:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            path = value.strip()
+            break
+    if not path:
+        return ""
+    expanded = os.path.expanduser(path)
+    if not os.path.isabs(expanded):
+        cwd = str(event.get("cwd") or "").strip() or os.getcwd()
+        expanded = os.path.join(cwd, expanded)
+    return os.path.normpath(expanded)
+
+
+def _own_result_path(event: dict) -> str:
+    """The run's own result.json path from the event, normalized, or ``""``."""
+    raw = event.get("result_path")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    expanded = os.path.expanduser(raw.strip())
+    if not os.path.isabs(expanded):
+        cwd = str(event.get("cwd") or "").strip() or os.getcwd()
+        expanded = os.path.join(cwd, expanded)
+    return os.path.normpath(expanded)
+
+
+def _create_existing_path_denial(event: dict, rules: dict) -> dict | None:
+    """Deny a ``create`` whose target already exists, naming ``edit`` (SI-110).
+
+    ``create`` is the new-file verb; on an existing path it fails after a turn
+    is spent, which was 83.5% of failed tool calls in the SI-110 evidence. The
+    check is a preflight against the filesystem at call time: a path that does
+    not exist (or cannot be resolved) is allowed, and every other tool is
+    untouched. It is a deterrent, not a race-free boundary.
+
+    The run's own ``result.json`` is a supervisor checkpoint created before the
+    first turn (SI-070), so its denial carries its own rule and a checkpoint
+    guidance reason instead of looking like an ordinary existing-file clash.
+    """
+    if not rules.get(RULE_CREATE_EXISTING_PATH, True):
+        return None
+    path = _event_path(event)
+    if not path or not os.path.lexists(path):
+        return None
+    shown = path if len(path) <= 200 else path[:197] + "..."
+    if path == _own_result_path(event):
+        return _denial(
+            rules,
+            RULE_CREATE_RESULT_CHECKPOINT,
+            f"create targets {shown!r}, this run's own result.json; the supervisor"
+            " pre-created it as the result checkpoint and it already exists. Write"
+            " your final result with edit (create is for a new path)",
+        )
+    return _denial(
+        rules,
+        RULE_CREATE_EXISTING_PATH,
+        f"create targets {shown!r}, which already exists; use edit to change an"
+        " existing file (create is for a new path)",
+    )
+
+
+def _bash_read_verb(segment: str, rules: dict) -> str:
+    """Return the offending read verb label for one bash segment, or ``""``."""
+    tokens = _tokens(segment.strip())
+    if not tokens:
+        return ""
+    # Skip leading env assignments and ``cd`` prefixes.
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if "=" in token and not token.startswith("-") and token.split("=", 1)[0].isidentifier():
+            index += 1
+            continue
+        if token == "cd":
+            index += 2
+            continue
+        if token in {"export", "set", "true", "source", "."}:
+            index += 1
+            continue
+        break
+    if index >= len(tokens):
+        return ""
+    program = os.path.basename(tokens[index]) or tokens[index]
+    args = tokens[index + 1 :]
+    if program not in READ_VERBS:
+        return ""
+    if program == "sed" and any(
+        arg == "--in-place"
+        or arg.startswith("--in-place=")
+        or (arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:].split(".", 1)[0])
+        for arg in args
+    ):
+        return ""
+    if any(arg in {">", ">>", "&>", ">|", "1>", "2>"} for arg in args):
+        return ""
+    if program == "sed":
+        quiet = any(
+            arg in {"--quiet", "--silent"}
+            or (arg.startswith("-") and not arg.startswith("--") and "n" in arg[1:])
+            for arg in args
+        )
+        return "sed -n" if quiet else "sed"
+    if program in {"grep", "egrep", "fgrep", "rg", "ripgrep"}:
+        recursive = any(
+            arg in {"-r", "-R", "--recursive"}
+            or (arg.startswith("-") and not arg.startswith("--") and
+                any(ch in arg[1:] for ch in ("r", "R")))
+            for arg in args
+        )
+        return f"{program} -rn" if recursive else program
+    return program
+
+
+def _bash_read_allowed(rules: dict) -> bool:
+    """Honor config ``allow_bash_read`` or the ``AGENTS_ALLOW_BASH_READ`` env."""
+    if rules.get("allow_bash_read", False):
+        return True
+    raw = (os.environ.get(ALLOW_BASH_READ_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _bash_read_parseable(segment: str) -> bool:
+    """True when shell quoting parses cleanly; unsafe forms stay denied."""
+    try:
+        shlex.split(segment.strip(), comments=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _effective_read_cap(rules: dict, verb: str) -> int:
+    """The SI-171 cap for ``verb``, or 0 when the capped route is off."""
+    raw = rules.get("read_cap_bytes", DEFAULT_READ_CAP_BYTES)
+    try:
+        cap = int(raw or 0)
+    except (TypeError, ValueError):
+        cap = DEFAULT_READ_CAP_BYTES
+    if cap <= 0:
+        return 0
+    caps = rules.get("verb_caps")
+    if not isinstance(caps, dict):
+        return cap
+    candidates = [verb]
+    if verb.endswith(" -rn"):
+        candidates.append(verb[:-4])
+    if verb == "ripgrep":
+        candidates.append("rg")
+    for candidate in candidates:
+        if candidate in caps:
+            return int(caps[candidate] or 0)
+    return cap
+
+
+def _bash_read_route(segment: str, rules: dict) -> dict | None:
+    """The capped route for a safe bash read (SI-186), or None."""
+    if not rules.get("deny_bash_read", True) or _bash_read_allowed(rules):
+        return None
+    if not _bash_read_parseable(segment):
+        return None
+    verb = _bash_read_verb(segment, rules)
+    if not verb:
+        return None
+    cap = _effective_read_cap(rules, verb)
+    if cap <= 0:
+        return None
+    return {"verb": verb, "cap": cap}
+
+
+def _bash_read_denial(
+    segment: str, rules: dict, cwd: str
+) -> dict | None:
+    """Deny a bash read verb with a one-line view/grep hint (SI-172)."""
+    if not rules.get("deny_bash_read", True) or _bash_read_allowed(rules):
+        return None
+    verb = _bash_read_verb(segment, rules)
+    if not verb:
+        return None
+    cap = _effective_read_cap(rules, verb)
+    if cap <= 0:
+        cap = DEFAULT_READ_CAP_BYTES
+    hint = (
+        f"use the view tool with view_range for the slice you need"
+        f" (SI-171 caps bash reads at {cap} bytes per verb with a spill);"
+        f" for text search use grep -n on the file;"
+        f" pass tool_guards.allow_bash_read=true (or"
+        f" {ALLOW_BASH_READ_ENV}=1) only for a deliberate broad read"
+    )
+    reason = (
+        f"bash read verb {verb!r} is denied before it runs: broad"
+        " sed/grep/tail/head/cat results dominate tool output;"
+        " the SI-126 view nudge and SI-171 cap are post-tool only."
+    )
+    return _denial(rules, RULE_BASH_READ, reason, hint)
+
+
+def evaluate(event: dict) -> dict | None:
+    """The denial for ``event``, or None to allow."""
+    tool = str(event.get("tool") or "")
+    if tool in CREATE_TOOL_NAMES:
+        # Load the rules only for the verb this rule owns, so an ordinary
+        # view/edit call does not re-read org.json.
+        denial = _create_existing_path_denial(event, _load_rules())
+        if denial is not None:
+            return denial
+    text = _command_text(event)
+    if not text.strip():
+        return None
+    if (
+        "git" not in text
+        and "gh" not in text
+        and "agentsctl" not in text
+        and tool not in {"shell", "bash", "run"}
+    ):
+        return None
+    rules = _load_rules()
+    root = _org_root(rules)
+    current = str(event.get("cwd") or "")
+    routed: list[dict] = []
+
+    if tool in {"shell", "bash", "run"}:
+        if rules.get(RULE_KILL_NON_NUMERIC_PID, True):
+            bad_pid = _kill_preflight(text)
+            if bad_pid:
+                shown = bad_pid if len(bad_pid) <= 80 else bad_pid[:77] + "..."
+                return _denial(
+                    rules,
+                    RULE_KILL_NON_NUMERIC_PID,
+                    f"kill operand {shown!r} is not a numeric PID; the shell"
+                    " expands it at run time and can signal the wrong process."
+                    " Resolve the PID first (e.g. pgrep -f ...) and pass the"
+                    " number: kill <numeric-pid>",
+                )
+        writer = _copilot_env_write(text, rules)
+        if writer:
+            return _denial(
+                rules,
+                RULE_COPILOT_ENV,
+                f"{writer} into copilot.env is forbidden: the file selects the CLI"
+                " for every lane and the write(copilot.env) --deny-tool rule does not"
+                " cover shell redirection. Selection is operator-only: ask the"
+                " operator to change it, or for a policy change",
+            )
+        shadowed = _shadowed_program_decision(text, rules, current)
+        if shadowed is not None:
+            return shadowed
+        if rules.get("deny_bash_read", True):
+            for segment, _separator in _text_segments(text):
+                route = _bash_read_route(segment, rules)
+                if route is not None:
+                    routed.append(route)
+                    continue
+                bash_read = _bash_read_denial(segment, rules, current)
+                if bash_read is not None:
+                    return bash_read
+        if rules.get(RULE_SEND_OPERATOR, True):
+            for segment, _separator in _text_segments(text):
+                tokens = _tokens(segment.strip())
+                if not tokens:
+                    continue
+                head = tokens[0]
+                if head != "agentsctl" and not head.endswith("/agentsctl"):
+                    continue
+                denial = _send_operator_denial(tokens, rules)
+                if denial is not None:
+                    return denial
+        if rules.get(RULE_GUARD_APPROVE, True):
+            for segment, _separator in _text_segments(text):
+                tokens = _tokens(segment.strip())
+                if not tokens:
+                    continue
+                head = tokens[0]
+                if head != "agentsctl" and not head.endswith("/agentsctl"):
+                    continue
+                denial = _guard_approve_denial(tokens, rules)
+                if denial is not None:
+                    return denial
+
+    if rules.get("deny_outbound_secrets", True):
+        # One fill budget for the whole event: every ``--fill`` segment it scans
+        # shares it, so N segments cannot each spend the full allowance.
+        outbound = _outbound_secret(
+            text, current, time.monotonic() + FILL_SCAN_SECONDS
+        )
+        if outbound is not None:
+            label, klass = outbound
+            if klass is None:
+                return _denial(
+                    rules,
+                    RULE_OUTBOUND_SECRETS,
+                    f"{label} could not be inspected (unreadable or oversized"
+                    " file, non-regular file, stdin or binary content);"
+                    " refusing to send a body that was not scanned for secrets",
+                )
+            return _denial(
+                rules, RULE_OUTBOUND_SECRETS, f"{label} carries a {klass}"
+            )
+
+    for segment, separator in _text_segments(text):
+        if separator is not None and separator not in SEQUENTIAL_SEPARATORS:
+            # A pipeline element or background job runs in a subshell, so a
+            # ``cd`` before it does not apply to it.
+            current = str(event.get("cwd") or "")
+        tokens = _tokens(segment.strip())
+        if not tokens:
+            continue
+        head = tokens[0]
+        if head == "cd" and len(tokens) > 1:
+            target = tokens[1]
+            current = (
+                target
+                if os.path.isabs(os.path.expanduser(target))
+                else os.path.join(current or ".", target)
+            )
+            continue
+        if head != "git" and not head.endswith("/git"):
+            if head != "gh" and not head.endswith("/gh"):
+                continue
+            if _deny_pr_merge(tokens, event, rules, current, segment):
+                return _denial(rules, RULE_PR_MERGE, _pr_merge_reason(event, rules))
+            if _deny_pr_self_review(tokens, rules):
+                return _denial(rules, RULE_PR_SELF_REVIEW, PR_SELF_REVIEW_REASON)
+            continue
+
+        args = tokens[1:]
+        git_dir, subcommand, rest = _git_target(args, current)
+        if not subcommand:
+            continue
+        if (
+            rules.get("deny_force_push", True)
+            and subcommand == "push"
+            and _force_push(rest)
+        ):
+            return _denial(
+                rules,
+                RULE_FORCE_PUSH,
+                "force-push is forbidden: it can rewrite a shared branch",
+            )
+        if subcommand in rules.get("deny_git_in_org_root", []) and _same_dir(git_dir, root):
+            return _denial(
+                rules,
+                RULE_GIT_IN_ORG_ROOT,
+                f"git {subcommand} is forbidden in the org root ({root});"
+                " create a private worktree with `./agentsctl worktree private` first",
+            )
+        if (
+            subcommand == "commit"
+            and rules.get("deny_outbound_secrets", True)
+        ):
+            klass = _secret_class(_commit_added_text(git_dir, rest))
+            if klass:
+                return _denial(
+                    rules,
+                    RULE_OUTBOUND_SECRETS,
+                    f"staged commit diff carries a {klass}",
+                )
+    if routed:
+        first = routed[0]
+        verbs_text = ", ".join(item["verb"] for item in routed)
+        reason = (
+            f"bash read verb {verbs_text} routed to the SI-171 per-verb cap"
+            f" ({first['cap']} bytes with a head/tail spill) instead of denying"
+        )
+        decision = {
+            "deny": False,
+            "rule": RULE_GUARD_ROUTED,
+            "routed": True,
+            "guard_routed": True,
+            "route": ROUTE_CAPPED,
+            "verb": first["verb"],
+            "cap": first["cap"],
+            "reason": reason,
+        }
+        if len(routed) > 1:
+            decision["verbs"] = [item["verb"] for item in routed]
+        return decision
+    return None
+
+
+def _at_file_text(token: str, cwd: str) -> str | None:
+    """Body text for an ``@file`` / ``name=@file`` token; ``None`` if unreadable."""
+    name, sep, value = token.partition("=")
+    if sep:
+        if value.startswith("@") and len(value) > 1:
+            body = _read_body_file(value[1:], cwd)
+            return None if body is None else name + "=" + body
+        return token
+    if token.startswith("@") and len(token) > 1:
+        return _read_body_file(token[1:], cwd)
+    return token
+
+
+def _gh_api_graphql(tokens: list[str]) -> bool:
+    """True for ``gh api ... graphql`` whatever method flag precedes it."""
+    if _gh_words(tokens)[:1] != ["api"]:
+        return False
+    return any(token == "graphql" for token in tokens[1:])
+
+
+def _gh_api_merge(tokens: list[str], cwd: str, segment: str = "") -> bool:
+    """True when a ``gh api`` call targets a pull-request merge.
+
+    Covers the REST route ``PUT /repos/{owner}/{repo}/pulls/{n}/merge`` and the
+    GraphQL ``mergePullRequest`` mutation. Field values and ``--input`` files are
+    read so ``-f query=@mutation.graphql``, ``--field=query=@mutation.graphql``
+    and ``--input payload.json`` are still visible. A body this process cannot
+    inspect (stdin, a shell expansion or an unreadable file) counts as a match so
+    the non-lead deny stays fail-closed.
+    """
+    if _gh_words(tokens)[:1] != ["api"]:
+        return False
+    if _gh_api_graphql(tokens) and SHELL_EXPANSION.search(segment):
+        return True
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        name, sep, inline = token.partition("=")
+        if name in GH_API_INPUT_OPTS:
+            if not sep:
+                inline = tokens[index] if index < len(tokens) else ""
+                index += 1
+            body = _read_body_file(inline, cwd)
+            if body is None:
+                return True
+            token = body
+        elif name in GH_API_FIELD_OPTS:
+            if not sep:
+                token = tokens[index] if index < len(tokens) else ""
+                index += 1
+            else:
+                token = inline
+            token = _at_file_text(token, cwd)
+            if token is None:
+                return True
+        else:
+            token = _at_file_text(token, cwd)
+            if token is None:
+                return True
+        if PULL_MERGE_PATH.search(token) or MERGE_MUTATION.search(token):
+            return True
+    return False
+
+
+def _deny_pr_merge(
+    tokens: list[str], event: dict, rules: dict, cwd: str, segment: str = ""
+) -> bool:
+    if not rules.get("deny_pr_merge_non_lead", True):
+        return False
+    if _gh_words(tokens)[:2] != ["pr", "merge"] and not _gh_api_merge(
+        tokens, cwd, segment
+    ):
+        return False
+    agent = str(event.get("agent") or "").strip()
+    return agent not in rules.get("lead_agents", [])
+
+
+# `gh pr review` boolean flags: -a/--approve and -r/--request-changes fail on a
+# self-authored PR; both accept `--flag=false` through pflag.
+PR_REVIEW_STATE_FLAGS = {"--approve", "--request-changes", "-a", "-r"}
+
+
+def _pr_self_review_flag(tokens: list[str]) -> bool:
+    """True when a ``gh pr review`` call asks for a formal approve/changes state."""
+    if _gh_words(tokens)[:2] != ["pr", "review"]:
+        return False
+    for token in tokens:
+        if not token.startswith("-") or token == "-":
+            continue
+        name, sep, value = token.partition("=")
+        if name in PR_REVIEW_STATE_FLAGS:
+            if sep and value.strip().lower() in {"false", "0", "no", "off"}:
+                continue
+            return True
+        if not token.startswith("--") and any(
+            short in token[1:] for short in ("a", "r")
+        ):
+            return True
+    return False
+
+
+def _deny_pr_self_review(tokens: list[str], rules: dict) -> bool:
+    return bool(rules.get("deny_pr_self_review", True)) and _pr_self_review_flag(tokens)
+
+
+def _pr_merge_reason(event: dict, rules: dict) -> str:
+    agent = str(event.get("agent") or "supervisor")
+    leads = ", ".join(rules.get("lead_agents", [])) or "the lead agent"
+    return (
+        f"agent {agent!r} may not merge a pull request (lead agents: {leads});"
+        " open the PR and hand it to the lead"
+    )
+
+
+def main() -> None:
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(event, dict):
+            return
+        decision = evaluate(event)
+        if decision is not None:
+            if decision.get("deny") and not decision.get("routed"):
+                rules = _load_rules()
+                approved = _consume_approval(event, decision, rules)
+                if approved is not None:
+                    print(json.dumps(approved, ensure_ascii=False))
+                    return
+                _write_pending(event, decision, rules)
+            print(json.dumps(decision, ensure_ascii=False))
+    except Exception:
+        return
+
+
+if __name__ == "__main__":
+    main()

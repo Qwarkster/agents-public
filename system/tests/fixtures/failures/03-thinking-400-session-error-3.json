@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "id": "thinking-400-session-error-3",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "session.error",
+    "run_id": "run_17970292943530cafcb",
+    "agent": "pm",
+    "message_id": "msg_17970292853657d9a9e",
+    "run_started_at": "2026-12-11T22:48:16Z",
+    "event_seq": 1013
+  },
+  "expected_class": "thinking_400",
+  "payload": {
+    "surface": "session.error",
+    "event": {
+      "type": "session.error",
+      "data": {
+        "errorType": "query",
+        "message": "400 The `content[].thinking` in the thinking mode must be passed back to the API. (request_id: 3eaf468f-9d30-4add-96bb-a98079720d76)",
+        "statusCode": 400,
+        "providerErrorType": "invalid_request_error",
+        "originatingMessageId": "e3efa706-eb9c-46b4-a0f5-900d72ec811d",
+        "turnId": "4"
+      },
+      "id": "f6214aff-6a3a-4606-81b0-bf3dfd84403a",
+      "timestamp": "2026-12-11T22:49:17.029Z",
+      "parentId": "a46b1026-f909-49fc-929b-9165d62edb05"
+    }
+  },
+  "payload_sha256": "4066745421411fa6a99eecb654f7aefa45b0c84e64d2e87b6e2caf3eb9dde3c5",
+  "note": "exact session.error event with statusCode 400 and providerErrorType invalid_request_error"
+}

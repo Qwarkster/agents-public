@@ -1,0 +1,7 @@
+[package]
+name = "{{slug}}-core"
+version.workspace = true
+edition.workspace = true
+description = "Pure, deterministic domain logic for {{slug}}"
+
+[dependencies]

@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "turn-budget-2",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1796691727369b1881c",
+    "agent": "generalist",
+    "message_id": "msg_17966917250807992c9",
+    "run_started_at": "2026-12-08T01:02:08Z",
+    "stop_cause": "turn_budget"
+  },
+  "expected_class": "turn_budget",
+  "payload": {
+    "surface": "runs.error",
+    "text": "turn budget reached (80 turns, limit 80) | model.call_failure: 503 Service is too busy. We advise users to temporarily switch to alternative LLM API service providers. (request_id: 0daac192-0b3c-43c0-8ab9-f143a5bdd5ef)"
+  },
+  "payload_sha256": "5d8f158253fd52b35f6aad3944149ec7ab37a9450c1ae50c9c7569b39acdcec7",
+  "note": "budget stop whose tail also carries a 503 provider failure"
+}

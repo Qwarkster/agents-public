@@ -1,0 +1,9 @@
+{
+  "status": "done",
+  "summary": "fixture: repo-work done result carrying a runnable verify command",
+  "artifacts": [],
+  "questions": [],
+  "next_actions": [],
+  "memories": [],
+  "verify": "python3 -c \"import sys; sys.exit(0)\""
+}

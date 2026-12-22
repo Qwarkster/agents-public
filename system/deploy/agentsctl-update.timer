@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly agentsctl update check
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=false
+Unit=agentsctl-update.service
+
+[Install]
+WantedBy=timers.target

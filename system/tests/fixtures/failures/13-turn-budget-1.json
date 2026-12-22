@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "turn-budget-1",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1797033073207416679",
+    "agent": "ops",
+    "message_id": "msg_1797032654051c98fd0",
+    "run_started_at": "2026-12-11T23:51:14Z",
+    "stop_cause": "turn_budget"
+  },
+  "expected_class": "turn_budget",
+  "payload": {
+    "surface": "runs.error",
+    "text": "turn budget reached (80 turns, limit 80)"
+  },
+  "payload_sha256": "a8a17f019956788cd9822e0b0e246ff2e7a81370d92a1740ecd7dcb7bd2f7a64",
+  "note": "bare budget stop at the configured 80-turn cap"
+}

@@ -1,0 +1,136 @@
+{
+  "schema": 1,
+  "source": "runtime/db/agents.sqlite",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "frozen": true,
+  "count": 20,
+  "classes": {
+    "thinking_400": 4,
+    "create_exists": 4,
+    "kill_pid": 4,
+    "turn_budget": 4,
+    "external_sigterm": 4
+  },
+  "payloads": [
+    {
+      "file": "01-thinking-400-run-error-1.json",
+      "id": "thinking-400-run-error-1",
+      "class": "thinking_400",
+      "sha256": "13a39eb7536bc44fd47b9d9b4f5e6ffe41854b4075dbb28b704c3a4c71c6464e"
+    },
+    {
+      "file": "02-thinking-400-run-error-2.json",
+      "id": "thinking-400-run-error-2",
+      "class": "thinking_400",
+      "sha256": "9a59c0c1e225c84b6f6b949dab9f7f66227889c095c7123fa2be14c385117e14"
+    },
+    {
+      "file": "03-thinking-400-session-error-3.json",
+      "id": "thinking-400-session-error-3",
+      "class": "thinking_400",
+      "sha256": "54e24d3f03a60b0a5b82cbc4c8eebec255f92ce98db7d1c1bb367865ea9c0f28"
+    },
+    {
+      "file": "04-thinking-400-session-error-4.json",
+      "id": "thinking-400-session-error-4",
+      "class": "thinking_400",
+      "sha256": "1002a3c96f9a82a21dcafcdf5a9fc2cde76bde15ab5d6f7fe0968f55b5c6a01e"
+    },
+    {
+      "file": "05-create-exists-1.json",
+      "id": "create-exists-1",
+      "class": "create_exists",
+      "sha256": "d913338d8183cdeab5985cc8df8bbecd37ae49502edc7e4f7920ff080bb9ad44"
+    },
+    {
+      "file": "06-create-exists-2.json",
+      "id": "create-exists-2",
+      "class": "create_exists",
+      "sha256": "ad4f8056515496c8e1fe012448104c961e0a14aceb3696812f719170650ffeeb"
+    },
+    {
+      "file": "07-create-exists-3.json",
+      "id": "create-exists-3",
+      "class": "create_exists",
+      "sha256": "15461b1b3fe8defc911a2246477d32aad5d2cd2a4a1383e65dea6f9562d0f016"
+    },
+    {
+      "file": "08-create-exists-4.json",
+      "id": "create-exists-4",
+      "class": "create_exists",
+      "sha256": "2698b36438beda183dbaddb1da2d7b6c47eae32d10b6ef51f1886034e9a8bbb8"
+    },
+    {
+      "file": "09-kill-pid-1.json",
+      "id": "kill-pid-1",
+      "class": "kill_pid",
+      "sha256": "7a9d9274d044cbb75e13dd7d70fd40900c69e78093f2e6d570969be21ee5a183"
+    },
+    {
+      "file": "10-kill-pid-2.json",
+      "id": "kill-pid-2",
+      "class": "kill_pid",
+      "sha256": "6b9e3676730bf9b09f4fbef9af0b97ee471beea0a3f221cb41ab1972aa8e8a16"
+    },
+    {
+      "file": "11-kill-pid-3.json",
+      "id": "kill-pid-3",
+      "class": "kill_pid",
+      "sha256": "302d76ece10f1376ff5d8b93f2847ccb4ff37a345708c971a6ac4370c56239bf"
+    },
+    {
+      "file": "12-kill-pid-4.json",
+      "id": "kill-pid-4",
+      "class": "kill_pid",
+      "sha256": "e86afb81c714a296573edbbad4b6825d50f6bed3cbe3059eeb23b269a2438e3b"
+    },
+    {
+      "file": "13-turn-budget-1.json",
+      "id": "turn-budget-1",
+      "class": "turn_budget",
+      "sha256": "3b1353873e2d9ac283c850b4d47431aa320aca5dd9f2965f2644f3f81483f7b9"
+    },
+    {
+      "file": "14-turn-budget-2.json",
+      "id": "turn-budget-2",
+      "class": "turn_budget",
+      "sha256": "df08bd9a97413ad62da397d4ef342dc1368cc06a3fb00ffc22293f1807440517"
+    },
+    {
+      "file": "15-turn-budget-3.json",
+      "id": "turn-budget-3",
+      "class": "turn_budget",
+      "sha256": "314b1455a7e5d94d85fcd7e670ef1bf7133960a43e6c39653ced94b8dae8da17"
+    },
+    {
+      "file": "16-turn-budget-4.json",
+      "id": "turn-budget-4",
+      "class": "turn_budget",
+      "sha256": "542743f9cbc7447fcf96b15a2bef18a079598d9be8e0e9f8896a9e34f4c0f746"
+    },
+    {
+      "file": "17-sigterm-1.json",
+      "id": "sigterm-1",
+      "class": "external_sigterm",
+      "sha256": "e023782f33fded981f8751120f1335af04336d86f35b06032cbaf766395fc9b2"
+    },
+    {
+      "file": "18-sigterm-2.json",
+      "id": "sigterm-2",
+      "class": "external_sigterm",
+      "sha256": "41dc2a2879629d1c3d800113780a15f459f01653dc2cb04160493509d278ca19"
+    },
+    {
+      "file": "19-sigterm-3.json",
+      "id": "sigterm-3",
+      "class": "external_sigterm",
+      "sha256": "b8af63b620a0eb4c849b218871634fcd7804f293dfc48248e0023693bc33b2ed"
+    },
+    {
+      "file": "20-sigterm-4.json",
+      "id": "sigterm-4",
+      "class": "external_sigterm",
+      "sha256": "d62e202f1374f4c99cc8474c65283824f4a485391d7086c67fc26008b3372530"
+    }
+  ]
+}

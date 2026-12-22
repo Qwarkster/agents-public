@@ -1,0 +1,12 @@
+# secrets
+.env
+*.pem
+
+# node (test runner only)
+node_modules/
+npm-debug.log*
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/

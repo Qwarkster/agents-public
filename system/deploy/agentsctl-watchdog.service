@@ -1,0 +1,20 @@
+[Unit]
+Description=agentsctl crash-loop watchdog (repair checkout drift or roll back a bad release)
+Documentation=file:/home/user/projects/agents/system/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Run from the shared checkout, not runtime/releases/current: the watchdog must
+# survive the release it is asked to judge. The checkout is fast-forwarded by
+# agentsctl-update.timer.
+WorkingDirectory=/home/user/projects/agents
+Environment=AGENTS_HOME=/home/user/projects/agents
+ExecStart=/home/user/projects/agents/agentsctl watchdog --json
+Nice=10
+UMask=0077
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

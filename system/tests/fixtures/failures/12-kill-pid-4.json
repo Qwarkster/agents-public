@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "kill-pid-4",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796945311176fabe1e",
+    "agent": "frontend",
+    "message_id": "msg_17969453099163a31ee",
+    "run_started_at": "2026-12-10T23:28:31Z",
+    "stop_cause": "turn_budget",
+    "tool_call_id": "call_00_2N3B48WmTJM3RD3F9Bao5558",
+    "tool": "bash"
+  },
+  "expected_class": "kill_pid",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "bash",
+    "tool_call_id": "call_00_2N3B48WmTJM3RD3F9Bao5558",
+    "request": {
+      "command": "cd /home/user/projects/agents/agents/frontend/worktrees/showcase-christmas/site && python3 -m http.server 8791 --bind 127.0.0.1 >/tmp/srv.log 2>&1 & SRV=$!; sleep 1; SHELL_BIN=/home/user/.cache/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell; $SHELL_BIN --no-sandbox --disable-gpu --disable-dev-shm-usage --no-proxy-server --user-data-dir=/tmp/xp1 --virtual-time-budget=4000 --dump-dom \"http://127.0.0.1:8791/#/christmas\" > /tmp/christmas-dom.html 2>/tmp/chrome.log; echo \"exit=$?\"; kill $SRV; wc -c /tmp/christmas-dom.html; echo doors=$(grep -o 'class=\"christmas-door\"' /tmp/christmas-dom.html | wc -l); echo orn=$(grep -o 'class=\"christmas-ornament\"' /tmp/christmas-dom.html | wc -l); grep -o '<span class=\"christmas-unit__value\" data-christmas-value=\"[a-z]*\">[0-9]*</span>' /tmp/christmas-dom.html; grep -c 'data-christmas-live' /tmp/christmas-dom.html; tail -5 /tmp/chrome.log"
+    },
+    "result": {
+      "success": false,
+      "content": "Command not executed. The 'kill' command must specify at least one numeric PID. Usage: kill <PID> or kill -9 <PID>"
+    }
+  },
+  "payload_sha256": "d8bc4d3cab88a924dd74ac5b1b54743579459b4a14d0d9709b0840e3d1355c0b",
+  "note": "kill $SRV: a background-job variable is not a numeric PID"
+}

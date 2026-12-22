@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Run the org supervisor CLI without needing an install step.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec env PYTHONPATH="$here/system${PYTHONPATH:+:$PYTHONPATH}" python3 -m agentsctl.cli "$@"

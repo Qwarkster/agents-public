@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "thinking-400-run-error-1",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1797031125387752a7c",
+    "agent": "reviewer",
+    "message_id": "msg_1797031123561877403",
+    "run_started_at": "2026-12-11T23:18:46Z"
+  },
+  "expected_class": "thinking_400",
+  "payload": {
+    "surface": "runs.error",
+    "text": "copilot exited with code 1: \":\"98b3a259-a8f2-49bf-8528-4d10148f8d04\"} {\"type\":\"assistant.idle\",\"data\":{},\"ephemeral\":true,\"id\":\"3227e1b7-67e8-489b-be3d-305ba43b7b4f\",\"timestamp\":\"2026-12-11T23:29:39.433Z\",\"parentId\":\"89aaa10e-c809-4c47-a2cb-ecfdde2461ee\"} {\"type\":\"result\",\"timestamp\":\"2026-12-11T23:29:39.455Z\",\"sessionId\":\"ea3f6ce7-f388-4819-b4ba-b78aa6040b8d\",\"exitCode\":1,\"usage\":{\"premiumRequests\":0,\"totalApiDurationMs\":128615,\"sessionDurationMs\":650543,\"codeChanges\":{\"linesAdded\":0,\"linesRemoved\":0,\"filesModified\":[]}}} | session.error: 400 The `content[].thinking` in the thinking mode must be passed back to the API. (request_id: 4e1074f8-fdd0-409e-abc0-c70dda4a4f0b)"
+  },
+  "payload_sha256": "38dd32a2efe7e76b683979dae4e2409a5921109aa0c240b908a18a3e9bd2047d",
+  "note": "run-level error tail; provider 400 survives the truncated stdout tail"
+}

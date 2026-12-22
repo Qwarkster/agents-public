@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "sigterm-3",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1797031319230b25d45",
+    "agent": "ops",
+    "message_id": "msg_1797031255607414e84",
+    "run_started_at": "2026-12-11T23:22:00Z",
+    "stop_cause": "external_sigterm"
+  },
+  "expected_class": "external_sigterm",
+  "payload": {
+    "surface": "runs.error",
+    "text": "copilot exited with code 143: 1-49ef-a489-15f0136089b5\"} {\"type\":\"assistant.idle\",\"data\":{\"aborted\":true},\"ephemeral\":true,\"id\":\"34e5521e-ba10-4626-b779-fae7681d3d4f\",\"timestamp\":\"2026-12-11T23:32:04.470Z\",\"parentId\":\"e1660d56-15e0-4db9-9c65-a0699c78a226\"} {\"type\":\"result\",\"timestamp\":\"2026-12-11T23:32:04.517Z\",\"sessionId\":\"91c618ca-b0d0-4eea-918c-d0bc10223720\",\"exitCode\":143,\"usage\":{\"premiumRequests\":0,\"totalApiDurationMs\":84696,\"sessionDurationMs\":600794,\"codeChanges\":{\"linesAdded\":0,\"linesRemoved\":0,\"filesModified\":[]}}}"
+  },
+  "payload_sha256": "00f28290c6094bbfec4a3b8da47ee711e4ae2aac5b1db0c1f2dc5f86e4becd6c",
+  "note": "shell-style 143 exit with an assistant.idle tail"
+}

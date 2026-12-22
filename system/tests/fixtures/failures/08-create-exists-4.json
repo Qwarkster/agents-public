@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "create-exists-4",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796792232034655415",
+    "agent": "frontend",
+    "message_id": "msg_1796791710822a0e2ed",
+    "run_started_at": "2026-12-09T04:57:13Z",
+    "tool_call_id": "call_00_EnmGOYTjJK6KvrZBejyS3184",
+    "tool": "create"
+  },
+  "expected_class": "create_exists",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "create",
+    "tool_call_id": "call_00_EnmGOYTjJK6KvrZBejyS3184",
+    "request": {
+      "path": "/tmp/frontend-verify/proxy.py",
+      "file_text_bytes": 2599
+    },
+    "result": {
+      "success": false,
+      "content": "Path /tmp/frontend-verify/proxy.py already exists as a file. Use `view` to check contents then edit it."
+    }
+  },
+  "payload_sha256": "891fc4c5ea3479a8f46db24e225fae84e70f82d4de2172a7720201b063019862",
+  "note": "create for a temp proxy script that already existed"
+}

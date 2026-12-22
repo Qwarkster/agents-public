@@ -1,0 +1,11 @@
+# rust build output
+/target/
+
+# secrets
+.env
+*.pem
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/

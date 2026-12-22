@@ -1,0 +1,12 @@
+[Unit]
+Description=Merge-triggered UpstreamApp nextdev deploy (Actions-free trigger)
+Documentation=file:///home/user/production/bin/README-deploy-poll.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/production/deploy-source
+Environment=UPSTREAM_PROD_ROOT=/home/user/production
+ExecStart=/home/user/production/bin/deploy-nextdev-poll.sh
+Nice=10

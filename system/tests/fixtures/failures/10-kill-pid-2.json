@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "id": "kill-pid-2",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_17967928966007306a1",
+    "agent": "ops",
+    "message_id": "msg_1796792895125fefe29",
+    "run_started_at": "2026-12-09T05:08:17Z",
+    "tool_call_id": "call_00_ET_4NsYf1xpsDzJZ5qWUgeC7660",
+    "tool": "bash"
+  },
+  "expected_class": "kill_pid",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "bash",
+    "tool_call_id": "call_00_ET_4NsYf1xpsDzJZ5qWUgeC7660",
+    "request": {
+      "command": "cd /tmp && (python3 -m http.server 8791 --bind 127.0.0.1 >/tmp/hs.log 2>&1 & echo $! > /tmp/hs.pid); sleep 1; curl -s --noproxy '*' -o /dev/null -w 'direct:%{http_code}\\n' http://127.0.0.1:8791/; curl -s -o /dev/null -w 'proxyenv:%{http_code}\\n' http://127.0.0.1:8791/; S=$(cat /tmp/hs.pid); kill \"$S\"; echo killed $S"
+    },
+    "result": {
+      "success": false,
+      "content": "Command not executed. The 'kill' command must specify at least one numeric PID. Usage: kill <PID> or kill -9 <PID>"
+    }
+  },
+  "payload_sha256": "d6996d05f541ee848bd0526f9d4ff45725f17d16304579fc2b89e4c1a4af7d7d",
+  "note": "kill \"$S\": a shell variable is not a numeric PID"
+}

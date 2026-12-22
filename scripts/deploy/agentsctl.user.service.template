@@ -1,0 +1,25 @@
+[Unit]
+Description=agentsctl supervisor (autonomous Copilot CLI agent org)
+Documentation=file:@ROOT@/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+EnvironmentFile=@ROOT@/copilot.env
+Environment=AGENTS_MAX_PARALLEL=4
+Environment=AGENTS_POLL_SECONDS=2
+# Runtime/data stay in the checkout; only code comes from the release snapshot.
+Environment=AGENTS_HOME=@ROOT@
+ExecStart=@ROOT@/runtime/releases/current/agentsctl daemon
+UMask=0077
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=120
+StandardOutput=append:@ROOT@/runtime/logs/supervisor.log
+StandardError=append:@ROOT@/runtime/logs/supervisor.log
+
+[Install]
+WantedBy=default.target

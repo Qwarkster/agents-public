@@ -1,0 +1,213 @@
+{
+  "version": 1,
+  "about": "Preferred compact command per recurring org task. Seed: org/WORKFLOWS.md, org/CAPABILITIES.md, shared memory 2026-11-22. Add recipes here; agentsctl tools index reads this file with no model run. `detect` lists ad-hoc command fragments the advisory lint flags. See SI-050 and SI-053.",
+  "recipes": [
+    {
+      "id": "digest",
+      "area": "orientation",
+      "when": "Start a run or report: one read-only snapshot of queue, PRs, backlog and schedules.",
+      "command": "./agentsctl digest --json",
+      "output": "one JSON object: prs, queue, backlog, schedules and caps",
+      "source": "org/WORKFLOWS.md#digest; shared memory SI-045",
+      "detect": ["gh issue list"]
+    },
+    {
+      "id": "waits",
+      "area": "orientation",
+      "when": "Check what the org is blocked on before picking or delegating work.",
+      "command": "./agentsctl waits --json",
+      "output": "one JSON object: queued/running counts, PR waits and stale items",
+      "source": "org/WORKFLOWS.md; org/CAPABILITIES.md",
+      "detect": ["ps aux | grep agentsctl", "pgrep -f agentsctl"]
+    },
+    {
+      "id": "pr-status",
+      "area": "delivery",
+      "when": "Confirm a project PR is ready, or resolve checks_source before handoff.",
+      "command": "./agentsctl pr status --project <slug> --json",
+      "output": "one JSON object per open PR: state, merge policy, checks_source",
+      "source": "org/WORKFLOWS.md#project-bootstrap step 6",
+      "detect": ["gh pr list", "gh pr view", "gh pr checks"]
+    },
+    {
+      "id": "pr-has-work",
+      "area": "delivery",
+      "when": "Cheap guard used by schedules and leads to tell whether a PR needs attention.",
+      "command": "./agentsctl pr has-work --lead pm",
+      "output": "exit 0 only when an open PR exists; no output on success",
+      "source": "org/WORKFLOWS.md#schedules-and-guards",
+      "detect": ["gh pr list --state open"]
+    },
+    {
+      "id": "pr-tests",
+      "area": "testing",
+      "when": "Pick the scoped test classes for a PR's changed files before running them.",
+      "command": "./agentsctl pr tests <number>",
+      "output": "the exact unittest command for the changed file classes",
+      "source": "org/WORKFLOWS.md#testing",
+      "detect": ["-m unittest", "-m pytest"]
+    },
+    {
+      "id": "test-request",
+      "area": "testing",
+      "when": "Queue the pre-merge full suite through the test lane instead of running it in your task.",
+      "command": "./agentsctl test request --parent <msg_id> --to reviewer --branch <branch> --pr <number> --commands \"python3 -m unittest discover -s system/tests -v\" --json",
+      "output": "one JSON acknowledgement; the parent run is parked",
+      "source": "org/WORKFLOWS.md#testing; org/CAPACITY-QUEUE-TESTING.md",
+      "detect": ["unittest discover -s system/tests", "system/tests/check_registry_canary.py"]
+    },
+    {
+      "id": "backlog-list",
+      "area": "planning",
+      "when": "Find a ready backlog row or verify the next free SI id.",
+      "command": "./agentsctl backlog list --status ready",
+      "output": "table of backlog rows (id, area, item, size, state)",
+      "source": "org/SELF-IMPROVEMENT.md; org/WORKFLOWS.md",
+      "detect": ["grep -n \"SI-\"", "grep -rn \"SI-\""]
+    },
+    {
+      "id": "backlog-doctor",
+      "area": "planning",
+      "when": "Before a planning tick: report open rows whose PR already merged.",
+      "command": "./agentsctl backlog doctor --json",
+      "output": "one JSON object: drift rows plus merged-PR evidence",
+      "source": "org/WORKFLOWS.md#backlog-doctor; shared memory sprint3",
+      "detect": ["grep -n \"SI-\" org/SELF-IMPROVEMENT.md", "grep -c \"| ready |\""]
+    },
+    {
+      "id": "metrics-tests",
+      "area": "metrics",
+      "when": "Read-only acceptance numbers for the test-runner review over a date window.",
+      "command": "./agentsctl metrics tests --since <YYYY-MM-DD> --format table",
+      "output": "table of PR/test-lane counts and durations",
+      "source": "org/WORKFLOWS.md#testing; shared memory sprint3 waves",
+      "detect": ["sqlite3 runtime", "psql ", "jq -r"]
+    },
+    {
+      "id": "metrics-thinking400",
+      "area": "metrics",
+      "when": "Measure the provider thinking-block 400 failure rate, or verify SI-113 recovery after a deploy.",
+      "command": "./agentsctl metrics thinking400 --days 7 --format table",
+      "output": "failed-run and 400 counts by agent plus audit run.thinking_recovery* counts",
+      "source": "SI-113; system/agentsctl/metrics.py thinking_400_report",
+      "detect": ["must be passed back", "content[].thinking"]
+    },
+    {
+      "id": "metrics",
+      "area": "metrics",
+      "when": "Token, run and failure metrics for the last week (optionally per schedule).",
+      "command": "./agentsctl metrics --days 7 --format json",
+      "output": "one JSON object of per-agent and per-model usage",
+      "source": "org/WORKFLOWS.md; shared memory token-efficiency-2026-11-22",
+      "detect": ["python3 -c", "python -c"]
+    },
+    {
+      "id": "outbox-loopback",
+      "area": "email",
+      "when": "Heartbeat a peer site through the outbox before relying on peer mail.",
+      "command": "./agentsctl outbox loopback --to <peer address>",
+      "output": "a queued loopback token with its message id",
+      "source": "org/WORKFLOWS.md#outbound-email",
+      "detect": ["ping -c", "openssl s_client"]
+    },
+    {
+      "id": "outbox-loopback-status",
+      "area": "email",
+      "when": "Check per-peer last-sent/last-received and stale loops without sending mail.",
+      "command": "./agentsctl outbox loopback status --json",
+      "output": "one JSON object: per-peer last sent/received and staleness",
+      "source": "org/WORKFLOWS.md#outbound-email",
+      "detect": ["grep -n \"loopback\" outbox"]
+    },
+    {
+      "id": "workspace-grant",
+      "area": "sandbox",
+      "when": "A message names a path the run cannot see: grant it before doing anything else.",
+      "command": "./agentsctl workspace add <path> --agent <agent> --message-id <msg_id>",
+      "output": "one JSON grant effective on the next run",
+      "source": "org/WORKFLOWS.md#sandbox-access",
+      "detect": ["mkdir -p /home/user/projects", "mount --bind"]
+    },
+    {
+      "id": "workspace-list",
+      "area": "sandbox",
+      "when": "Confirm every granted path resolves ok after a workspace add.",
+      "command": "./agentsctl workspace list",
+      "output": "table of granted paths with an ok status per row",
+      "source": "org/WORKFLOWS.md#sandbox-access",
+      "detect": ["cat system/config/org.json"]
+    },
+    {
+      "id": "work-has-work",
+      "area": "scheduling",
+      "when": "Cheap guard for a schedule or idle agent: is there queued, dead or failed work?",
+      "command": "./agentsctl work has-work --json",
+      "output": "JSON counts; exit 0 when work needs attention",
+      "source": "org/WORKFLOWS.md#schedules-and-guards",
+      "detect": ["agentsctl ls --state", "sqlite3 runtime/agents.db"]
+    },
+    {
+      "id": "queue-state",
+      "area": "scheduling",
+      "when": "Check for a duplicate task before delegating; list active and queued runs.",
+      "command": "./agentsctl ls --state queued,claimed,running",
+      "output": "one row per active message with state and age",
+      "source": "org/WORKFLOWS.md#dedupe-and-dispatch",
+      "detect": ["ps -ef | grep agentsctl", "ls runtime/runs"]
+    },
+    {
+      "id": "memory-search",
+      "area": "memory",
+      "when": "Find durable facts or decisions before re-litigating a question.",
+      "command": "./agentsctl memory search \"<query>\"",
+      "output": "ranked fact and journal hits with keys",
+      "source": "org/WORKFLOWS.md; agentsctl memory help",
+      "detect": ["grep -rn \"shared/memory\"", "rg \"shared/memory\""]
+    },
+    {
+      "id": "memory-write",
+      "area": "memory",
+      "when": "Record a durable convention or decision that a later run should recall.",
+      "command": "./agentsctl memory write --key <key> --value \"<fact>\" --scope shared",
+      "output": "one JSON confirmation with the stored key",
+      "source": "org/WORKFLOWS.md; agentsctl memory help",
+      "detect": ["cat >> shared/memory/facts.md", "echo >> shared/memory/facts.md"]
+    },
+    {
+      "id": "project-new",
+      "area": "projects",
+      "when": "Bootstrap a project: dry-run by default, then re-run with --apply.",
+      "command": "./agentsctl project new --slug <slug> --template <python|node|static|godot> --purpose \"<purpose>\"",
+      "output": "step table (skip/dry-run/apply) and the registered project",
+      "source": "org/WORKFLOWS.md#project-bootstrap",
+      "detect": ["gh repo create", "mkdir -p projects/"]
+    },
+    {
+      "id": "worktree-ensure",
+      "area": "projects",
+      "when": "Create the first task worktree and branch for a registered project.",
+      "command": "./agentsctl worktree ensure --project <slug>",
+      "output": "the worktree path and branch name",
+      "source": "org/WORKFLOWS.md#project-bootstrap step 6",
+      "detect": ["git worktree add", "git clone "]
+    },
+    {
+      "id": "report-pdf",
+      "area": "artifacts",
+      "when": "The human asks for a report or information: render Markdown to a styled PDF instead of plaintext.",
+      "command": "python3 recipes/report_pdf/generate.py --spec <spec.json> --out <dir>",
+      "output": "<name>.pdf plus the <name>.md source and recipe-report.json with both tool versions",
+      "source": "org/WORKFLOWS.md#report-and-information-requests-default-to-pdf; creators/recipes/report_pdf; shared policy.report-default-pdf-artifact",
+      "detect": ["--with reportlab", "pip install reportlab", "import reportlab"]
+    },
+    {
+      "id": "tools-index",
+      "area": "tooling",
+      "when": "Before writing a one-liner, check whether a compact recipe already exists.",
+      "command": "./agentsctl tools index",
+      "output": "one line per recipe: id, when-to-use and command",
+      "source": "this catalog; SI-050",
+      "detect": []
+    }
+  ]
+}

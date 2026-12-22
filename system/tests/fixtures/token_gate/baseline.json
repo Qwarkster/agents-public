@@ -1,0 +1,67 @@
+{
+  "scenarios": {
+    "generalist-task": {
+      "segments": {
+        "agent_prompt": 87,
+        "history": 69,
+        "memory": 122,
+        "message": 101,
+        "project": 103,
+        "result_contract": 58,
+        "system": 111
+      },
+      "total": 651
+    },
+    "handoff-child": {
+      "segments": {
+        "agent_prompt": 59,
+        "history": 83,
+        "memory": 69,
+        "message": 63,
+        "project": 64,
+        "result_contract": 42,
+        "system": 50
+      },
+      "total": 430
+    },
+    "implementer-feature": {
+      "segments": {
+        "agent_prompt": 66,
+        "history": 62,
+        "memory": 62,
+        "message": 59,
+        "project": 63,
+        "result_contract": 38,
+        "system": 70
+      },
+      "total": 420
+    },
+    "pm-digest-tick": {
+      "segments": {
+        "agent_prompt": 70,
+        "history": 44,
+        "memory": 53,
+        "message": 64,
+        "project": 48,
+        "result_contract": 40,
+        "system": 58
+      },
+      "total": 377
+    },
+    "reviewer-pull-request": {
+      "segments": {
+        "agent_prompt": 69,
+        "history": 56,
+        "memory": 54,
+        "message": 80,
+        "project": 43,
+        "result_contract": 35,
+        "system": 63
+      },
+      "total": 400
+    }
+  },
+  "tokenizer": "offline-bpe-approx-v1",
+  "tolerance": 0.1,
+  "version": 1
+}

@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "create-exists-2",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796494979909ff6c42",
+    "agent": "resources",
+    "message_id": "msg_1796494968840a02e20",
+    "run_started_at": "2026-12-05T18:23:01Z",
+    "tool_call_id": "call_00_LsqwBdxoJi4cVufnxqvv9925",
+    "tool": "create"
+  },
+  "expected_class": "create_exists",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "create",
+    "tool_call_id": "call_00_LsqwBdxoJi4cVufnxqvv9925",
+    "request": {
+      "path": "/home/user/projects/agents/agents/resources/worktrees/1148-evidence/local_test_1148_doc_evidence.py",
+      "file_text_bytes": 5642
+    },
+    "result": {
+      "success": false,
+      "content": "Path /home/user/projects/agents/agents/resources/worktrees/1148-evidence/local_test_1148_doc_evidence.py already exists as a file. Use `view` to check contents then edit it."
+    }
+  },
+  "payload_sha256": "1ad26b69781502c66f4ecf142b9cb8cd7ebd8b7be5af619364c9dd27c4066597",
+  "note": "create for a PR evidence script that already existed"
+}

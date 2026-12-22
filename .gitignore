@@ -1,0 +1,54 @@
+# secrets
+copilot.env
+copilot.env.*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+*.db
+credentials*
+providers.json
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+system/.venv/
+
+# runtime state (db, transcripts, mail spool, logs)
+runtime/
+
+# agent private state: memory, notes, artifacts and work outputs are per-host
+# and never belong in the repo (privacy scrub #1533; regression #1534).
+agents/*/memory/
+agents/*/notes/
+agents/*/artifacts/
+agents/*/work/
+shared/memory/
+shared/reports/
+
+# agent scratch worktrees: full repo copies, never committed. Leaving them
+# visible made tgrep index 118k throwaway files and grow a 3.9 GB cache.
+agents/*/worktrees/
+.worktrees/
+projects/*/worktrees/
+projects/*/worktree/
+/worktrees/
+
+# local overrides
+*.local.json
+!system/tests/fixtures/log-sources.local.json
+outbox/
+/inbox/
+
+# advisory lock used by config.update_json_atomic
+system/config/.*.lock
+
+# agent research scratch dropped in the shared checkout root
+/.cache_tmp/
+/cli-ref.md
+/fts5.html
+/fts5_aux.c

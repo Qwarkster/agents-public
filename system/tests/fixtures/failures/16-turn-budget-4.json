@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "turn-budget-4",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_1796871350747866756",
+    "agent": "implementer",
+    "message_id": "msg_179687057762361ce0d",
+    "run_started_at": "2026-12-10T02:55:51Z",
+    "stop_cause": "turn_budget"
+  },
+  "expected_class": "turn_budget",
+  "payload": {
+    "surface": "runs.error",
+    "text": "turn budget reached (80 turns, limit 80) | model.call_failure: \"error sending request for url (https://api.deepseek.com/anthropic/v1/messages): client error (SendRequest): connection error: Connection timed out (os error 110) [ETIMEDOUT]\""
+  },
+  "payload_sha256": "7ff6396cfda9683c97f3d536982f75436cfda20fe07b4f2aa978ce511e72c169",
+  "note": "budget stop whose tail also carries an ETIMEDOUT send failure"
+}

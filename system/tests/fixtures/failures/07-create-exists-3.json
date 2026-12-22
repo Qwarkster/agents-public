@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "id": "create-exists-3",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "tool.execution_complete",
+    "run_id": "run_1796610160715fce4f8",
+    "agent": "implementer",
+    "message_id": "msg_179661015963343836e",
+    "run_started_at": "2026-12-07T02:22:42Z",
+    "stop_cause": "turn_budget",
+    "tool_call_id": "call_01_8hKWDz6LIZYdVexNsjn92292",
+    "tool": "create"
+  },
+  "expected_class": "create_exists",
+  "payload": {
+    "surface": "tool.execution_complete",
+    "tool": "create",
+    "tool_call_id": "call_01_8hKWDz6LIZYdVexNsjn92292",
+    "request": {
+      "path": "/home/user/projects/labyrinth.worktrees/agent-implementer-labyrinth-phase01/labyrinth/__main__.py",
+      "file_text_bytes": 278
+    },
+    "result": {
+      "success": false,
+      "content": "Path /home/user/projects/labyrinth.worktrees/agent-implementer-labyrinth-phase01/labyrinth/__main__.py already exists as a file. Use `view` to check contents then edit it."
+    }
+  },
+  "payload_sha256": "883001821ae4c140f640e53dde86627ad91c90c7ac277cf8ace56e467ce24620",
+  "note": "create for a worktree file that already existed"
+}

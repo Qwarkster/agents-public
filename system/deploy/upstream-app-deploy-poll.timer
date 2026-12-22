@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll nextdev for merges that still need a deploy
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

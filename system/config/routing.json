@@ -1,0 +1,62 @@
+{
+  "_comment": "P5 (warn-only): machine-checkable owner routing derived from org/ROLES.md rules 1-16 and the org/WORKFLOWS.md request table. A next_action whose detected category is not in the recipient's allowed list is recorded with reason=routing in the run summary and audit log, but is still dispatched. execute:false forbids the execution categories (implement/test/deploy) outright, so an entry that lists one of those must not set it: pm owns deploy (it queues ops) and reviewer owns test (independent lanes), so neither carries execute:false; their allowed lists still exclude the work they must not do. main never executes: no repo edits, branches, PRs, builds or tests (ROLES.md). info/ack messages classify as report this release, so `info` is reserved. The table judges the recipient only, so it cannot tell a pm-queued deploy from a contributor-queued one; rule 11 still forbids contributor deploy tasks to ops.",
+  "version": 2,
+  "default_category": "other",
+  "categories": [
+    "implement",
+    "review",
+    "research",
+    "report",
+    "triage",
+    "roles",
+    "deploy",
+    "scout",
+    "info",
+    "test",
+    "other"
+  ],
+  "recipients": {
+    "main": {
+      "execute": false,
+      "allowed": ["triage", "report", "info", "other"]
+    },
+    "pm": {
+      "allowed": ["triage", "report", "review", "deploy", "info", "other"]
+    },
+    "implementer": {
+      "allowed": ["implement", "test", "report", "info", "other"]
+    },
+    "ops": {
+      "allowed": ["implement", "test", "deploy", "report", "info", "other"]
+    },
+    "frontend": {
+      "allowed": ["implement", "report", "info", "other"]
+    },
+    "reviewer": {
+      "allowed": ["review", "test", "report", "info", "other"]
+    },
+    "researcher": {
+      "execute": false,
+      "allowed": ["research", "report", "info", "other"]
+    },
+    "generalist": {
+      "allowed": ["implement", "test", "research", "report", "info", "other"]
+    },
+    "triage": {
+      "execute": false,
+      "allowed": ["triage", "report", "info", "other"]
+    },
+    "clerk": {
+      "execute": false,
+      "allowed": ["triage", "info", "report", "other"]
+    },
+    "resources": {
+      "execute": false,
+      "allowed": ["roles", "report", "info", "other"]
+    },
+    "scout": {
+      "execute": false,
+      "allowed": ["scout", "report", "info", "other"]
+    }
+  }
+}

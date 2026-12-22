@@ -1,0 +1,15 @@
+# secrets
+.env
+*.pem
+
+# node
+node_modules/
+npm-debug.log*
+coverage/
+dist/
+build/
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/

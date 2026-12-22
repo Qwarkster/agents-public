@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "sigterm-2",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "runs.error",
+    "run_id": "run_179566374095207414e",
+    "agent": "ops",
+    "message_id": "msg_1795663166869254920",
+    "run_started_at": "2026-11-26T03:29:02Z",
+    "stop_cause": "external_sigterm"
+  },
+  "expected_class": "external_sigterm",
+  "payload": {
+    "surface": "runs.error",
+    "text": "copilot exited with code -15: cdef-5614-497c-b377-61489aa42977\"} {\"type\":\"assistant.idle\",\"data\":{\"aborted\":true},\"ephemeral\":true,\"id\":\"08061683-0168-4ec3-b923-09cc3f26e3f2\",\"timestamp\":\"2026-11-26T03:29:15.723Z\",\"parentId\":\"a8f4cdef-5614-497c-b377-61489aa42977\"} {\"type\":\"result\",\"timestamp\":\"2026-11-26T03:29:15.745Z\",\"sessionId\":\"bd1036b2-cf8f-4889-a8b2-4eab7542a723\",\"exitCode\":0,\"usage\":{\"premiumRequests\":0,\"totalApiDurationMs\":0,\"sessionDurationMs\":4015,\"codeChanges\":{\"linesAdded\":0,\"linesRemoved\":0,\"filesModified\":[]}}}"
+  },
+  "payload_sha256": "1dcc40055691138dcfccda97b2d6dac0e05aea20ae1d869fa81d1ca57d481588",
+  "note": "negative-signal exit with a truncated stdout tail"
+}

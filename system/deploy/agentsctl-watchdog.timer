@@ -1,0 +1,11 @@
+[Unit]
+Description=Check agentsctl.service for a crash loop every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=agentsctl-watchdog.service
+
+[Install]
+WantedBy=timers.target

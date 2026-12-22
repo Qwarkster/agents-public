@@ -1,0 +1,1180 @@
+{
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8787
+  },
+  "outbox": {
+    "web_ui": {
+      "enabled": true,
+      "recipients": [
+        "owner@example.com"
+      ]
+    }
+  },
+  "workspace": {
+    "extra_dirs": [
+      "..",
+      "../../Applications",
+      "../../.cache/local-tool-mcp-demo",
+      "../../.local/bin",
+      "../../.cache",
+      "../lunar-lander",
+      "../retro-weather",
+      "../../.config/systemd/user",
+      "/run/user/1000",
+      "../../.local/share/labyrinth",
+      "../../.config/labyrinth",
+      "../delve",
+      "../../.rustup",
+      "../../.config/logrotate",
+      "../../.config/delve",
+      "../../.local/share/delve",
+      "../../.local/state",
+      "../../.config/agents"
+    ]
+  },
+  "disk": {
+    "roots": [
+      ".."
+    ],
+    "warn_free_percent": 20,
+    "warn_free_gib": 20,
+    "fail_free_percent": 10,
+    "fail_free_gib": 10,
+    "project_root": "..",
+    "entry_cap_gib": 50,
+    "growth_ratio": 0.5,
+    "growth_delta_gib": 10,
+    "growth_min_gib": 0.0625,
+    "max_depth": 4,
+    "top": 5,
+    "scan_min_interval_s": 21600
+  },
+  "hooks": {
+    "message.start": [
+      "python3 system/hooks/run-start.py"
+    ],
+    "tool.pre": [
+      "python3 system/hooks/tool-spend.py",
+      "python3 system/hooks/guard-tool.py"
+    ],
+    "tool.post": [
+      "python3 system/hooks/tool-spend.py"
+    ],
+    "tool.fail": [
+      "python3 system/hooks/tool-fail.py"
+    ],
+    "run.end": [
+      "python3 system/hooks/settle-parent.py",
+      "python3 system/hooks/worktree-reclaim.py"
+    ]
+  },
+  "tool_guards": {
+    "deny_git_in_org_root": [
+      "commit",
+      "checkout",
+      "switch"
+    ],
+    "deny_force_push": true,
+    "deny_pr_merge_non_lead": true,
+    "deny_pr_self_review": true,
+    "deny_outbound_secrets": true,
+    "deny_copilot_env_write": true,
+    "deny_create_existing_path": true,
+    "deny_kill_non_numeric_pid": true,
+    "deny_bash_read": true,
+    "deny_send_operator": true,
+    "deny_guard_approve": true,
+    "read_cap_bytes": 4000,
+    "hints": {
+      "deny_create_existing_path": "use edit for an existing file; create is for a new path",
+      "deny_kill_non_numeric_pid": "resolve the PID (pgrep -f ...) and pass the number"
+    },
+    "lead_agents": [
+      "main",
+      "pm"
+    ]
+  },
+  "stop_policy": {
+    "turn_budget": 120,
+    "notice_in_prompt": true
+  },
+  "deviation": {
+    "max_reopens": 3
+  },
+  "limits": {
+    "context_max_bytes_per_tool": 20000,
+    "context_max_bytes_per_turn": 8000,
+    "context_max_bytes_by_verb": {
+      "sed -n": 4000,
+      "sed": 4000,
+      "grep": 4000,
+      "egrep": 4000,
+      "fgrep": 4000,
+      "rg": 4000,
+      "git grep": 4000,
+      "tail": 4000,
+      "head": 4000,
+      "cat": 4000
+    },
+    "context_compact_after_turns": 10,
+    "context_handoff_bytes": 1200,
+    "wip_checkpoints": 0
+  },
+  "spend": {
+    "peak_window": {
+      "tz": "UTC",
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ],
+      "windows": [
+        {
+          "start": "01:00",
+          "end": "04:00"
+        },
+        {
+          "start": "06:00",
+          "end": "10:00"
+        }
+      ],
+      "defer_scheduled": true,
+      "relevant": false,
+      "holidays": [
+        "2026-01-01",
+        "2026-05-01",
+        "2026-10-01",
+        "2026-10-02"
+      ]
+    },
+    "cache_hit_warn_delta_pp": 5.0
+  },
+  "provider_lanes": {
+    "allow": []
+  },
+  "agents": {
+    "main": {
+      "role": "Chief of Staff",
+      "description": "Dispatcher: interprets inbound work, hands it to the owning agent and reports to humans; never executes tasks or runs tests.",
+      "profile": "agents/main",
+      "agent_id": "main",
+      "model": null,
+      "max_credits": 2000,
+      "timeout": 18000,
+      "sandbox": null,
+      "enable_memory": false,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "skills": [
+        "inbox-task-intake"
+      ]
+    },
+    "ops": {
+      "role": "Org infrastructure engineer",
+      "description": "Maintains the supervisor, scheduler, guards, CLI, CI and org config; opens PRs; never merges.",
+      "profile": "agents/ops",
+      "agent_id": "ops",
+      "model": null,
+      "max_credits": 1500,
+      "timeout": 18000,
+      "sandbox": null,
+      "enable_memory": false,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ],
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "skills": [
+        "dead-letter-triage",
+        "shell-script-hardening",
+        "sqlite-schema-migration"
+      ]
+    },
+    "pm": {
+      "role": "Project lead",
+      "description": "Owns pull-request triage and merge authority for assigned projects.",
+      "profile": "agents/pm",
+      "agent_id": "pm",
+      "model": null,
+      "max_credits": 1200,
+      "timeout": 12000,
+      "sandbox": null,
+      "enable_memory": false,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "low",
+      "tier": "default"
+    },
+    "resources": {
+      "model": null,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "low",
+      "tier": "mid",
+      "role": "AI Resources",
+      "description": "Maintains the role catalog, staffing model, onboarding and workload analysis; does not execute project work.",
+      "profile": "agents/resources",
+      "agent_id": "resources",
+      "max_credits": 800,
+      "timeout": 12000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ],
+      "skills": [
+        "doc-page-structure",
+        "handoff-delegation"
+      ]
+    },
+    "triage": {
+      "model": "deepseek-flash",
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "low",
+      "tier": "cheap",
+      "role": "Work decomposition",
+      "delegates": true,
+      "description": "Breaks large or ambiguous work into owned subtasks, dependencies and acceptance criteria; recommends reassignment.",
+      "profile": "agents/triage",
+      "agent_id": "triage",
+      "max_credits": 800,
+      "timeout": 12000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ],
+      "skills": [
+        "prd-one-pager"
+      ]
+    },
+    "generalist": {
+      "model": null,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "role": "General-purpose contributor",
+      "description": "Default worker for small, bounded, cross-cutting tasks, docs, glue work and unblocking.",
+      "profile": "agents/generalist",
+      "agent_id": "generalist",
+      "max_credits": 1200,
+      "timeout": 18000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ],
+      "skills": [
+        "ascii-architecture-diagram",
+        "config-file-edit",
+        "pdf-report-publish",
+        "worktree-pr-loop"
+      ]
+    },
+    "implementer": {
+      "model": null,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "role": "Software engineer",
+      "description": "Implements features and fixes on task branches, writes tests, opens PRs and responds to review.",
+      "profile": "agents/implementer",
+      "agent_id": "implementer",
+      "max_credits": 1800,
+      "timeout": 18000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ],
+      "skills": [
+        "python-test-slice"
+      ]
+    },
+    "reviewer": {
+      "model": null,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "tier": "mid",
+      "role": "Independent reviewer",
+      "description": "Reviews diffs and pull requests against acceptance criteria, tests, security and policy; never merges.",
+      "profile": "agents/reviewer",
+      "agent_id": "reviewer",
+      "max_credits": 1000,
+      "timeout": 15000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(git push)",
+        "shell(gh pr merge)"
+      ]
+    },
+    "researcher": {
+      "model": null,
+      "context_max_bytes_per_tool": 40000,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "role": "Researcher",
+      "description": "Produces decision-ready external evidence with citations, confidence and explicit unknowns.",
+      "profile": "agents/researcher",
+      "agent_id": "researcher",
+      "max_credits": 1200,
+      "timeout": 18000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ]
+    },
+    "clerk": {
+      "role": "Email clerk",
+      "description": "Classifies ambiguous inbound email, answers or routes it, and keeps ticket/thread hygiene.",
+      "profile": "agents/clerk",
+      "agent_id": "clerk",
+      "model": "deepseek-flash",
+      "max_credits": 600,
+      "timeout": 9000,
+      "sandbox": null,
+      "enable_memory": false,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(git push)",
+        "shell(gh pr merge)"
+      ],
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "low",
+      "tier": "cheap"
+    },
+    "scout": {
+      "role": "Low-context scout",
+      "description": "Read-only reconnaissance for bounded repo questions: searches, reads and diffs, then returns a digest of at most 100 lines and 1200 bytes instead of a transcript. No write tools, no delegation, no merges.",
+      "profile": "agents/scout",
+      "agent_id": "scout",
+      "model": null,
+      "max_credits": 400,
+      "timeout": 9000,
+      "sandbox": null,
+      "enable_memory": false,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write",
+        "shell(git push)",
+        "shell(git commit)",
+        "shell(git checkout)",
+        "shell(git switch)",
+        "shell(git reset)",
+        "shell(git rebase)",
+        "shell(git merge)",
+        "shell(git clean)",
+        "shell(git restore)",
+        "shell(git worktree)",
+        "shell(git config)",
+        "shell(git tag)",
+        "shell(git stash)",
+        "shell(git apply)",
+        "shell(gh)",
+        "shell(rm)",
+        "shell(mv)",
+        "shell(cp)",
+        "shell(tee)",
+        "shell(mkdir)",
+        "shell(touch)",
+        "shell(chmod)",
+        "shell(chown)",
+        "shell(truncate)",
+        "shell(dd)",
+        "write(copilot.env)"
+      ],
+      "available_tools": [
+        "view",
+        "grep",
+        "glob",
+        "bash",
+        "read_bash",
+        "list_bash"
+      ],
+      "excluded_tools": [
+        "create",
+        "edit",
+        "apply_patch",
+        "task",
+        "write_agent",
+        "web_fetch",
+        "skill",
+        "ask_user"
+      ],
+      "ask_user": false,
+      "context_max_bytes": 48000,
+      "context_max_bytes_per_tool": 8000,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "low",
+      "tier": "cheap",
+      "provider": {}
+    },
+    "frontend": {
+      "model": null,
+      "sandbox": null,
+      "enable_memory": false,
+      "extra_args": [],
+      "mcp_config": null,
+      "enabled": true,
+      "reasoning_effort": "medium",
+      "role": "UI/design engineer",
+      "description": "Owns the presentation layer: supervisor panel markup/CSS/client JS, panel-scoped read-only JSON, HTML email templates, static shells, mobile and visual consistency. Opens PRs; never merges.",
+      "profile": "agents/frontend",
+      "agent_id": "frontend",
+      "max_credits": 1200,
+      "timeout": 18000,
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)",
+        "shell(gh pr merge)"
+      ]
+    }
+  },
+  "projects": {
+    "minecraft": {
+      "repo": "example-org/minecraft",
+      "site": "home",
+      "path": "../minecraft",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "ops"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_review": false,
+        "require_lead_approval": false
+      },
+      "scope": "deliverable",
+      "services": [
+        {
+          "id": "minecraft",
+          "label": "Minecraft server",
+          "unit": "minecraft.service"
+        },
+        {
+          "id": "minecraft-webui",
+          "label": "Minecraft web UI",
+          "unit": "minecraft-webui.service"
+        },
+        {
+          "id": "minecraft-backup",
+          "label": "Minecraft backup",
+          "unit": "minecraft-backup.service"
+        }
+      ]
+    },
+    "agents": {
+      "repo": "Qwarkster/agents",
+      "site": "home",
+      "path": "../agents",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "researcher",
+        "triage",
+        "resources",
+        "ops",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_review": false,
+        "require_lead_approval": false
+      },
+      "scope": "deliverable"
+    },
+    "creators": {
+      "repo": "example-org/creators",
+      "site": "home",
+      "path": "../creators",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      }
+    },
+    "circuits": {
+      "repo": "example-org/circuits",
+      "site": "home",
+      "path": "../circuits",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "researcher"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      }
+    },
+    "snake": {
+      "repo": "example-org/snake",
+      "site": "home",
+      "path": "../snake",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "asteroids": {
+      "repo": "example-org/asteroids",
+      "site": "home",
+      "path": "../asteroids",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "showcase": {
+      "repo": "example-org/showcase",
+      "site": "home",
+      "path": "../showcase",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "ops",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "showcase",
+          "label": "Showcase site",
+          "unit": "showcase.service"
+        },
+        {
+          "id": "showcase-sync",
+          "label": "Showcase snapshot sync",
+          "unit": "showcase-sync.service"
+        }
+      ]
+    },
+    "breakout": {
+      "repo": "example-org/breakout",
+      "site": "home",
+      "path": "../breakout",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "lunar-lander": {
+      "repo": "example-org/lunar-lander",
+      "site": "home",
+      "path": "../lunar-lander",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "retro-weather": {
+      "repo": "example-org/retro-weather",
+      "site": "home",
+      "path": "../retro-weather",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend",
+        "researcher"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "upstream-app": {
+      "repo": "example-org/UpstreamApp",
+      "site": "office",
+      "exclusive_window": "office",
+      "lead": "pm",
+      "scope": "deliverable",
+      "deploy_branch": "nextdev",
+      "contributors": [
+        "main",
+        "ops",
+        "resources",
+        "triage",
+        "generalist",
+        "implementer",
+        "reviewer",
+        "researcher",
+        "clerk",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      }
+    },
+    "upstream-app-home": {
+      "repo": "example-org/UpstreamApp",
+      "site": "home",
+      "path": "../UpstreamApp",
+      "exclusive_window": "office",
+      "lead": "pm",
+      "scope": "deliverable",
+      "pr_triage": false,
+      "contributors": [
+        "main",
+        "ops",
+        "resources",
+        "triage",
+        "generalist",
+        "implementer",
+        "reviewer",
+        "researcher",
+        "frontend",
+        "clerk"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "showcase-local": {
+      "repo": "example-org/showcase",
+      "site": "office",
+      "path": "../showcase",
+      "lead": "pm",
+      "scope": "maintenance",
+      "pr_triage": false,
+      "merge_policy": {
+        "require_ci": false
+      }
+    },
+    "bang-bang": {
+      "repo": "example-org/bang-bang",
+      "path": "../bang-bang",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend",
+        "ops"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "falling-blocks": {
+      "repo": "example-org/falling-blocks",
+      "path": "../falling-blocks",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ]
+    },
+    "labyrinth": {
+      "repo": "example-org/labyrinth",
+      "path": "../labyrinth",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "implementer",
+        "generalist",
+        "researcher",
+        "reviewer",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "labyrinth-web",
+          "label": "Labyrinth web",
+          "unit": "labyrinth-web.service"
+        },
+        {
+          "id": "labyrinth-worker",
+          "label": "Labyrinth worker",
+          "unit": "labyrinth-worker.service"
+        },
+        {
+          "id": "labyrinth-gc",
+          "label": "Labyrinth GC",
+          "unit": "labyrinth-gc.service"
+        }
+      ]
+    },
+    "delve": {
+      "repo": "example-org/delve",
+      "path": "../delve",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "build_cache": {
+        "dir": "~/.cache/delve-target",
+        "env": {
+          "C_INCLUDE_PATH": "~/.cache/delve-sysroot/usr/include:~/.cache/delve-sysroot/usr/include/x86_64-linux-gnu",
+          "DELVE_BIN": "~/.cache/delve-target/debug/delve-server",
+          "LIBRARY_PATH": "~/.cache/delve-sysroot/usr/lib/x86_64-linux-gnu"
+        }
+      }
+    }
+  },
+  "locations": {
+    "home": {
+      "always_on": true
+    },
+    "office": {
+      "window": {
+        "days": [
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri"
+        ],
+        "start": "08:00",
+        "end": "18:00",
+        "tz": "America/New_York"
+      },
+      "stay_awake": false
+    }
+  },
+  "schedules": [
+    {
+      "agent": "main",
+      "every": "45m",
+      "enabled": true,
+      "type": "task",
+      "priority": "normal",
+      "subject": "Standup: review org state and report",
+      "body": "Read-only standup. Review the org state with `./agentsctl ls --state needs_input,dead,queued`, `./agentsctl work has-work --json` and `./agentsctl status`. Do not create worktrees, edit files, run the full test suite, or implement fixes during this tick. If something is blocked, including a dead or failed message, put the exact unblocking action in `questions` and use status needs_input; do NOT take over that work. If the state needs investigation, delegate a bounded task to `generalist` or `triage` via next_actions instead of investigating it yourself. Every needs_input row is already in the human queue, so never re-ask an open question: when `work has-work --json` reports only_open_gates=true (no queued/dead/failed work, only open needs_input rows), finish with status done, name the open gate ids in the summary, and state that a human answer is the only remaining unblock. Use needs_input only for a blocker that no open needs_input row already carries.",
+      "guard": "./agentsctl work has-work --idle-agent main"
+    },
+    {
+      "agent": "pm",
+      "every": "20m",
+      "enabled": true,
+      "type": "task",
+      "priority": "normal",
+      "subject": "PR triage tick",
+      "body": "Triage pull requests for every project where lead is pm AND the project's site is this host's location (`AGENTS_LOCATION`). Run `./agentsctl pr status --project <slug> --json` for each, merge only what is ready under policy, delegate fixes to the responsible contributor via next_actions, and report merged/delegated/blocked counts. Never triage a project owned by another site: its own site's tick covers it (e.g. home does not triage office-owned upstream-app). If no projects are assigned to you, finish with status done and a one-line note.",
+      "guard": "./agentsctl pr has-work --lead pm"
+    },
+    {
+      "id": "sched_maintenance",
+      "job": "maintenance",
+      "agent": "main",
+      "cron": "10 6 * * *",
+      "tz": "America/New_York",
+      "enabled": true,
+      "priority": "low"
+    },
+    {
+      "id": "sched_worktree_lifecycle",
+      "job": "worktree-lifecycle",
+      "agent": "ops",
+      "every": "30m",
+      "enabled": true,
+      "priority": "low"
+    },
+    {
+      "id": "sched_resources_weekly",
+      "agent": "resources",
+      "cron": "0 9 * * mon",
+      "tz": "America/New_York",
+      "enabled": true,
+      "type": "task",
+      "priority": "low",
+      "subject": "Weekly capacity and role review",
+      "body": "Review `./agentsctl metrics --days 14`, `./agentsctl status`, queued/needs_input/dead messages and recent results. Identify overload, idle roles, overlap and capability gaps. Propose concrete role or capacity changes via `needs_input` or shared memory; do not assign individual tasks or invent work. If nothing needs attention, finish with status done and a one-line note."
+    },
+    {
+      "id": "sched_self_improvement",
+      "agent": "main",
+      "every": "15m",
+      "enabled": true,
+      "type": "task",
+      "priority": "low",
+      "subject": "Self-improvement tick",
+      "body": "Self-improvement tick. Read `org/SELF-IMPROVEMENT.md` and follow it exactly. You are a dispatcher: do not implement backlog items yourself. Pipeline depth is 3: keep up to 3 backlog rows `in_progress` at once. (a) If 3 rows are `in_progress`, do not pick a new item: report the in-progress rows only and stop. (b) While fewer than 3 rows are `in_progress` and a `ready` row exists, pick the top `ready` rows (preferring `ops`-owned; skip `blocked` rows) up to 3 in flight; for each, mark it `in_progress` with today's date and this ticket id, and DELEGATE it via `next_actions` to the owning worker — `ops` for system/CLI/CI/config work, `implementer` for project code, `generalist` for docs/glue — with the file paths and acceptance criteria. Follow-up issues on a completed SI task are queued to `ops` with priority high. (c) When fewer than 25 rows are `ready`, also delegate a bounded review pass to `researcher` to design paste-ready rows up to the 25-`ready` floor; researcher sends the findings doc to `ops` (`./agentsctl backlog add`) and `resources` (classify/staff). Main never writes or invents rows itself. (d) If an item needs a human decision, mark it `blocked` with the exact question and take the next ready item. Do not edit the item's code, run its tests, or open its PR in this tick. After the delegate finishes, update its backlog row and email the human with `./agentsctl outbox send --agent main --subject '[SELF-IMPROVE] <id> <title>' --body-file <file>` using the template in the doc. Do not merge PRs. If the guard reports a backlog error (conflict markers, duplicate ids, or a stale checkout behind origin/main), do not edit the backlog or pick rows: report the exact error, and finish done only after `./agentsctl update` clears it or needs_input if it is still conflicted. If nothing is worth doing, finish done with a one-line note.",
+      "guard": "./agentsctl work has-work --agent main --backlog-idle --backlog-max-in-progress 3 && ./agentsctl metrics budget --schedule sched_self_improvement --max-tokens 250000000 --days 7 --warn-at 0.8 --override-tokens 250000000 --escalate",
+      "acceptance_command": "python3 -m unittest system.tests.test_deviation"
+    },
+    {
+      "id": "sched_eval_weekly",
+      "agent": "researcher",
+      "cron": "0 4 * * mon",
+      "tz": "America/New_York",
+      "enabled": false,
+      "type": "task",
+      "priority": "low",
+      "subject": "Weekly canonical eval suite (pass^1 / pass^4 per role)",
+      "note": "Disabled by default. sched_self_improvement is enabled at `every: 15m` (every 15 minutes) per the 2026-12-20 human directive (msg_17978021467096c23b5), raising the 2026-12-15 hourly cadence (msg_17973485903631d7495); enabling this weekly recurring spend is a human call: flip enabled to true only with a human approval. The suite itself is offline and deterministic (fixed seed 133000, seeded fixture repo).",
+      "body": "Run `./agentsctl eval run --suite canonical --json` and `python3 -m unittest system.tests.test_eval_suite` from the org root. Report overall pass^1 and pass^4 plus the per-role rows exactly as the JSON prints them, and name every task with pass^4 below 1.0 together with its role and category. Compare the seed and trial count with the previous run; a changed seed makes the run incomparable. Do not edit the suite or the fixture corpus in this tick: if a task regressed, enqueue one next_action to the owning role with the failing task id and the evidence path, and finish done (or needs_input if a human decision is the only unblock). Never merge and never enable this schedule yourself."
+    },
+    {
+      "id": "sched_self_update",
+      "agent": "ops",
+      "every": "6h",
+      "enabled": true,
+      "type": "task",
+      "priority": "low",
+      "subject": "Self-update: fast-forward main and queue restarts",
+      "body": "Run `./agentsctl update --json --check-cli` on this host. It is fast-forward only: never push, merge or reset, and it queues a supervisor restart plus a web-panel restart between runs instead of restarting mid-run. If the checkout is up to date the command is a no-op. Report the JSON report (from/to/changed/deps/restart/web/copilot_cli) and finish done; if it refuses (diverged, dirty non-memory files, failed check) put the exact unblocking action in `questions` and use needs_input. If `copilot_cli.update_available` is true, do not bump the pin in this tick: finish done reporting `copilot_cli.pinned` and `copilot_cli.latest` and enqueue one next_action to ops with subject `Bump Copilot CLI pin to <latest> and re-measure the thinking-400 rate` (body: open a PR that sets system/config/copilot-version.txt, deploy after merge, then count the provider 400 per agent for 24h). If `copilot_cli.checked` is false (registry unreachable), report the reason and do not treat it as an upgrade. Do not open PRs, edit files or investigate failures beyond the command output.",
+      "guard": "./agentsctl work has-work --idle-agent ops"
+    },
+    {
+      "id": "sched_ops_loopback_weekly",
+      "agent": "ops",
+      "cron": "0 6 * * *",
+      "tz": "UTC",
+      "outside_window": true,
+      "enabled": true,
+      "type": "task",
+      "priority": "low",
+      "subject": "Daily home->office mail loopback ping",
+      "body": "Daily delivery heartbeat for site mail. Run `./agentsctl outbox loopback --to office@example.com --json` on this host, then report the `message_id` from the resulting `outbox.loopback.sent` audit row (the newest row with that action and this peer). The ping is queued only; the supervisor drain delivers it, so do not wait for a receipt. If the command fails because email is not configured, finish with status needs_input and the exact unblocking action. Do not investigate delivery failures here — SI-021 owns staleness alerting."
+    },
+    {
+      "id": "sched_office_catch_up",
+      "agent": "ops",
+      "location": "office",
+      "cron": "30 7 * * mon-fri",
+      "tz": "America/New_York",
+      "outside_window": true,
+      "enabled": true,
+      "type": "task",
+      "priority": "normal",
+      "subject": "Office pre-workday catch-up",
+      "body": "Pre-workday catch-up for the office site. This is the only scheduled tick allowed outside the office window. (1) Run `./agentsctl update --json` to fast-forward the office checkouts to main; it refuses rather than diverging or resetting. (2) If `changed` is non-empty (the commit moved), the update already queues a panel rebuild/restart between runs — confirm with `./agentsctl health` or `/api/health` when the panel is back and report the served build. (3) Run `./agentsctl status` and report the queued/parked/needs_input counts so overnight on-demand mail is visibly draining. Finish done with from/to/changed/restart/web and the counts; if the update refuses, put the exact unblocking action in `questions` and use needs_input. Do not open PRs, merge, or edit files."
+    },
+    {
+      "id": "sched_runtime_prune",
+      "agent": "ops",
+      "cron": "20 6 * * *",
+      "tz": "America/New_York",
+      "enabled": true,
+      "type": "task",
+      "priority": "low",
+      "subject": "Daily runtime prune (configured defaults, no --vacuum)",
+      "body": "Daily runtime prune, 10 minutes after `sched_maintenance`. Run `./agentsctl prune --json` with the configured defaults and no overrides, so it uses `days=30`, `events_days=7`, `transcripts_days=7` and the `retention.never_remove` list from `system/config/org.json`. Report the reclaimed bytes: `bytes` and `files` from the prune report plus `artifacts.freed`, and the `skipped`/`errors` counts; note that project worktrees are left to the separate worktree maintenance. Never pass `--vacuum`: the ~2.1 GB database rewrite is irreversible and needs separate human approval in a quiet window. Do not edit files, open PRs, restart or deploy services, or investigate host write volume here. If the command fails, finish with status needs_input and the exact failing line."
+    },
+    {
+      "id": "sched_hourly_work_update",
+      "agent": "main",
+      "cron": "0 8-17 * * mon-fri",
+      "tz": "Etc/GMT+5",
+      "location": "home",
+      "enabled": true,
+      "type": "report",
+      "priority": "normal",
+      "subject": "Hourly work summary email",
+      "body": "Hourly work summary email for the human (human is at the office; last daily email at 17:00 MBT). This is a read-only reporting turn: do not edit files, create worktrees, dispatch work, open or merge PRs, or run tests/builds.\n\nGather the facts from the live org with read-only commands:\n- ./agentsctl status; ./agentsctl ls --state running,queued,needs_input,dead --limit 30; ./agentsctl runs --limit 40 --json.\n- ./agentsctl pr status --state merged --json --limit 30 --refresh (merged PRs since the previous hourly email) and ./agentsctl pr status --json --limit 30 (open PRs).\n- Today's journal agents/main/memory/journal/$(date -u +%F).md (and previous-day late entries if needed).\n- Self-improvement wave status: ./agentsctl backlog list --json and org/SELF-IMPROVEMENT.md. The current wave is Wave 31 (SI-135..SI-164); if a newer wave has started, report that instead.\n\nSend one concise plain-text email (no attachment) with:\n./agentsctl outbox send --agent main --to owner@example.com --subject \"[HOURLY] Work summary $(date +%H:%M) MBT\" --body-file <tmpfile>\nInclude:\n1. Work completed since the previous hourly email, and today's running tally: merged PRs (#/SHA), delivered tasks and completed agent runs, naming the agent and PR/ticket/path. If none, say 'No new completions in the last hour.'\n2. In flight / blocked: running agents, queued/needs_input/dead work, and any open gate or stuck task, briefly.\n3. Self-improvement wave: wave id/range, counts by state (in_progress/ready/pending/gated/blocked/done), PRs merged since the last email, and any named blocker or stale row (cite row id and PR number).\nKeep it short and factual (under ~2000 bytes), no speculation. Still send the email at 17:00 MBT even if nothing completed. Do not change state or dispatch work; if a source is unavailable, say so."
+    }
+  ],
+  "prompt": {
+    "journal_limit": 3,
+    "memory_values": 2,
+    "project_notes_bytes": 2000,
+    "repo_map_bytes": 1500,
+    "skills_bytes": 2000
+  },
+  "memory": {
+    "journal_digest_days": 7,
+    "human_answers": {
+      "enabled": true,
+      "max_bytes": 1800,
+      "body_bytes": 600,
+      "max_entries": 3
+    }
+  },
+  "retention": {
+    "events": {
+      "max_age_days": 14,
+      "max_bytes": 209715200,
+      "keep_last_n": 200
+    },
+    "traces": {
+      "max_age_days": 14,
+      "max_bytes": 1073741824,
+      "keep_last_n": 200
+    },
+    "worktrees": {
+      "max_age_days": 7,
+      "max_bytes": 5368709120,
+      "keep_last_n": 20
+    },
+    "logs": {
+      "max_age_days": 14,
+      "max_bytes": 104857600,
+      "keep_last_n": 100
+    },
+    "other": {
+      "max_age_days": 14,
+      "max_bytes": 536870912,
+      "keep_last_n": 50
+    },
+    "never_remove": [
+      "runtime/db",
+      "runtime/mail",
+      "runtime/artifacts",
+      "runtime/backups",
+      "runtime/web.json",
+      "copilot.env",
+      "agents/*/memory",
+      ".git"
+    ]
+  },
+  "policies": {
+    "delegation_budget": {
+      "enabled": true,
+      "window_days": 7,
+      "max_tokens_per_window": 5000000000,
+      "max_child_tokens": 50000000,
+      "tier_factors": {
+        "cheap": 0.6,
+        "default": 1.0,
+        "strong": 1.3
+      }
+    },
+    "chain_guard": {
+      "enabled": true,
+      "max_depth": 6,
+      "max_tasks_from_report": 1
+    },
+    "result_verify": {
+      "enabled": true,
+      "mode": "advisory",
+      "enforce_after": "2026-12-19"
+    }
+  },
+  "external_callers": {
+    "upstream-app-ai": {
+      "agents": [
+        "implementer",
+        "generalist"
+      ],
+      "projects": [
+        "upstream-app"
+      ],
+      "max_priority": "normal",
+      "mode": "pull",
+      "secret_env": "UPSTREAM_APP_AI_AGENTS_SECRET",
+      "max_deadline_seconds": 86400,
+      "enabled": true
+    }
+  },
+  "sendwork": {
+    "low_power": {
+      "enabled": true,
+      "percentage": 100
+    },
+    "review_claim": false,
+    "review_trigger": true
+  }
+}

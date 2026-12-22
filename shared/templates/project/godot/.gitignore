@@ -1,0 +1,17 @@
+# godot
+.godot/
+build/
+export_credentials.cfg
+*.translation
+
+# scratch
+*.tmp
+
+# secrets
+.env
+*.pem
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/

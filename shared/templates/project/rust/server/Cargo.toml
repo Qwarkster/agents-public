@@ -1,0 +1,8 @@
+[package]
+name = "{{slug}}-server"
+version.workspace = true
+edition.workspace = true
+description = "HTTP entry point for {{slug}}"
+
+[dependencies]
+{{slug}}-core = { path = "../core" }

@@ -1,0 +1,23 @@
+{
+  "sources": [
+    {
+      "id": "upstream-app-prod",
+      "label": "Office UpstreamApp prod",
+      "site": "office",
+      "scope": "site",
+      "transport": "pull",
+      "endpoint": "http://192.0.2.28:8787/api/logs/stream?source=upstream-app-prod",
+      "fallback": {
+        "transport": "http-tail",
+        "endpoint": "http://192.0.2.28:8787/api/logs/tail?source=upstream-app-prod&last=200"
+      },
+      "format": "text",
+      "auth": { "scheme": "header", "header": "X-Agents-Token", "token_ref": "AGENTS_WEB_TOKEN" },
+      "poll_ms": 1000,
+      "timeout_ms": 4000,
+      "backlog_lines": 500,
+      "max_lines": 5000,
+      "backoff_ms": [500, 1000, 2000, 5000]
+    }
+  ]
+}

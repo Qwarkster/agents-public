@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "id": "thinking-400-session-error-4",
+  "captured_at": "2026-12-12T03:30:00Z",
+  "source": {
+    "kind": "session.error",
+    "run_id": "run_179702879522463da3d",
+    "agent": "main",
+    "message_id": "msg_179702806694913b240",
+    "run_started_at": "2026-12-11T22:39:58Z",
+    "event_seq": 17084
+  },
+  "expected_class": "thinking_400",
+  "payload": {
+    "surface": "session.error",
+    "event": {
+      "type": "session.error",
+      "data": {
+        "errorType": "query",
+        "message": "400 The `content[].thinking` in the thinking mode must be passed back to the API. (request_id: 8ec98467-f304-4a60-bd70-4f718763954d)",
+        "statusCode": 400,
+        "providerErrorType": "invalid_request_error",
+        "originatingMessageId": "c13553d8-7020-4d35-b021-2c6f7424bd02",
+        "turnId": "15"
+      },
+      "id": "56d224ce-a872-49a8-930d-68f3352b66cc",
+      "timestamp": "2026-12-11T22:45:42.254Z",
+      "parentId": "c45d44d0-7b7f-446b-b1ef-511eff43d2b5"
+    }
+  },
+  "payload_sha256": "545234916e901a020a9d884170d5bfbf09d1ca953b34715b752e0038bb5305f5",
+  "note": "exact session.error event with statusCode 400 and providerErrorType invalid_request_error"
+}

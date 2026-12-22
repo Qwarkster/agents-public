@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# agents-update-tick — hourly host-side check that fast-forwards this install to
+# origin/main, rebuilds+activates the release so the supervisor runs it, and raises
+# exactly one alert when it cannot.
+#
+# Installed as a systemd --user timer (system/deploy/agentsctl-update.timer) so
+# detection costs no agent run. The update itself is delegated to the in-repo
+# updater (`./agentsctl update`, fast-forward only, never push/merge/reset); this
+# script only adds the cheap idle path, independent post-apply verification, and
+# deduplicated failure alerting.
+#
+# Exit codes: 0 idle / applied / suppressed duplicate, 1 a new failure was
+# reported (or the tick itself could not run).
+#
+# Env: AGENTS_HOME (default /home/user/projects/agents),
+#      AGENTS_TICK_STATE (default ~/.local/state/agents-update),
+#      AGENTS_TICK_ALERT_TO (default ops).
+set -uo pipefail
+
+ORG_ROOT="${AGENTS_HOME:-/home/user/projects/agents}"
+STATE_DIR="${AGENTS_TICK_STATE:-$HOME/.local/state/agents-update}"
+ALERT_TO="${AGENTS_TICK_ALERT_TO:-ops}"
+WEB_UNIT="agentsctl-web.service"
+SUP_UNIT="agentsctl.service"
+LOG="$STATE_DIR/tick.log"
+FP_FILE="$STATE_DIR/failure.fingerprint"
+PENDING_FILE="$STATE_DIR/pending-restart"
+MAX_LOG_BYTES=262144
+STALE_RESTART_GRACE=5400
+# A missed first alert must not silence the failure forever: re-alert after
+# this long even when the fingerprint has not changed.
+REALERT_S="${AGENTS_TICK_REALERT_S:-21600}"
+
+mkdir -p "$STATE_DIR" || exit 1
+exec 9>"$STATE_DIR/tick.lock" || exit 1
+flock -n 9 || exit 0
+
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt "$MAX_LOG_BYTES" ]; then
+  mv -f "$LOG" "$LOG.1"
+fi
+
+log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; }
+
+# True when this fingerprint is new or the last successful alert is older than
+# REALERT_S. The stored line is "<fp> <epoch>"; an old fp-only file re-alerts once.
+alert_due() {
+  local fp="$1" prev_fp="" prev_at=""
+  [ -f "$FP_FILE" ] || return 0
+  read -r prev_fp prev_at <"$FP_FILE" || true
+  [ "$prev_fp" = "$fp" ] || return 0
+  case "${prev_at:-}" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$(( $(date +%s) - prev_at ))" -ge "$REALERT_S" ]
+}
+
+# Enqueue one task to ops. The sender must be explicit: this script is not the
+# human at the keyboard, and an implicit "human" sender makes `agentsctl send`
+# refuse ("sending as 'human' needs --operator"), which silently disabled every
+# update alert before 2026-12-13. Only a delivered alert records the fingerprint,
+# so a failed enqueue retries on the next hourly tick instead of going quiet.
+enqueue_alert() {
+  local fp="$1" subject="$2" body="$3" priority="$4" reason="$5"
+  if ./agentsctl send --to "$ALERT_TO" --from scheduler --type task --priority "$priority" \
+      --subject "$subject" --idempotency-key "update-fail-$fp" --body-file "$body" >>"$LOG" 2>&1; then
+    printf '%s %s\n' "$fp" "$(date +%s)" >"$FP_FILE"
+    log "alert-enqueued to=$ALERT_TO fp=$fp reason=$reason"
+    return 0
+  fi
+  rm -f "$FP_FILE"
+  log "FAIL could not enqueue alert to=$ALERT_TO fp=$fp reason=$reason"
+  return 1
+}
+
+cd "$ORG_ROOT" 2>/dev/null || { log "FAIL no org root at $ORG_ROOT"; exit 1; }
+[ -x ./agentsctl ] || { log "FAIL no ./agentsctl in $ORG_ROOT"; exit 1; }
+
+web_state() {
+  systemctl --user show "$WEB_UNIT" -p MainPID -p ActiveEnterTimestamp 2>/dev/null | tr '\n' ' '
+}
+
+head_sha="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
+# One updater call covers both the cheap check (it fetches, then returns
+# changed=0 without touching the tree) and the apply path.
+out="$("./agentsctl" update --json 2>&1)"
+rc=$?
+report="$(printf '%s\n' "$out" | tail -1)"
+
+json_field() {
+  printf '%s' "$report" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1],""))' "$1" 2>/dev/null
+}
+
+if [ "$rc" -ne 0 ]; then
+  reason="$(printf '%s\n' "$out" | grep -Ei 'refus|diverg|failed|cannot|error' | tail -1 | cut -c1-200)"
+  [ -n "$reason" ] || reason="$(printf '%s\n' "$out" | tail -1 | cut -c1-200)"
+  fp="$(printf '%s' "$reason" | sha256sum | cut -c1-16)"
+  if ! alert_due "$fp"; then
+    log "idle-suppressed same-failure fp=$fp reason=$reason"
+    exit 0
+  fi
+  body="$(mktemp)"
+  {
+    echo "Hourly update tick on $(hostname) could not apply origin/main."
+    echo
+    echo "Org root: $ORG_ROOT"
+    echo "HEAD:     $head_sha"
+    echo "Reason:   $reason"
+    echo "Log:      $LOG"
+    echo
+    echo "Captured output:"
+    echo '```'
+    printf '%s\n' "$out"
+    echo '```'
+    echo
+    echo "Nothing was pushed, merged or reset: agentsctl update is fast-forward only."
+    echo "Fix on the host (divergence, dirty tracked files outside agent memory,"
+    echo "failed init/doctor, missing remote access), then the next tick clears this."
+    echo "While the failure persists the tick re-alerts every ${REALERT_S}s; a failed"
+    echo "enqueue is retried on the next hourly tick."
+  } >"$body"
+  enqueue_alert "$fp" "[UPDATE] $(hostname) agents-update failed: ${reason:0:80}" \
+    "$body" high "$reason"
+  rm -f "$body"
+  exit 1
+fi
+
+from="$(json_field from)"
+to="$(json_field to)"
+changed="$(json_field changed)"
+web="$(json_field web)"
+restart="$(json_field restart)"
+
+if [ "${changed:-0}" = "0" ]; then
+  rm -f "$FP_FILE"
+  # A queued restart is applied by the supervisor between runs; only complain
+  # when it was neither applied nor still queued after the grace window.
+  head_now="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  marker="$(grep -o 'build=[0-9a-f]\{7,40\}' runtime/logs/supervisor.log 2>/dev/null | tail -1 | cut -d= -f2)"
+  if [ -n "$marker" ] && [ "$marker" != "$head_now" ]; then
+    if [ -f "$PENDING_FILE" ]; then
+      since="$(cut -d' ' -f1 "$PENDING_FILE")"
+      target="$(cut -d' ' -f2 "$PENDING_FILE")"
+      should_alert=0
+      if [ "$target" = "$head_now" ] && [ "$(( $(date +%s) - since ))" -ge "$STALE_RESTART_GRACE" ]; then
+        requested="$(./agentsctl restart status 2>/dev/null | awk '$1=="requested"{print $2}')"
+        [ "$requested" = "True" ] || should_alert=1
+      fi
+      if [ "$should_alert" -eq 1 ]; then
+        reason="queued restart not observed: supervisor on $marker, HEAD $head_now"
+        fp="$(printf '%s' "$reason" | sha256sum | cut -c1-16)"
+        if alert_due "$fp"; then
+          body="$(mktemp)"
+          {
+            echo "Hourly update tick on $(hostname): the checkout is at origin/main"
+            echo "($head_now) but the supervisor is still running build $marker, and no"
+            echo "restart request is queued."
+            echo
+            echo "Org root: $ORG_ROOT"
+            echo "Supervisor: $(systemctl --user show "$SUP_UNIT" -p MainPID -p ActiveEnterTimestamp 2>/dev/null | tr '\n' ' ')"
+            echo "Web:        $(web_state)"
+            echo "Log:        $LOG"
+            echo
+            echo "Unblock: run \`./agentsctl restart request --reason 'stale build'\` on the"
+            echo "host (or restart $SUP_UNIT between runs)."
+          } >"$body"
+          enqueue_alert "$fp" \
+            "[UPDATE] $(hostname) agents-update failed: queued restart not observed" \
+            "$body" normal "$reason"
+          rm -f "$body"
+        fi
+        exit 1
+      fi
+    fi
+  elif [ -n "$marker" ]; then
+    [ -f "$PENDING_FILE" ] && { rm -f "$PENDING_FILE"; log "restart-observed build=$marker"; }
+  fi
+  log "idle head=$head_now branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown) origin/main=$(json_field to) restart=$restart"
+  exit 0
+fi
+
+rm -f "$FP_FILE"
+printf '%s %s\n' "$(date +%s)" "$(git rev-parse --short HEAD)" >"$PENDING_FILE"
+web_unit="$(web_state)"
+sup_unit="$(systemctl --user show "$SUP_UNIT" -p MainPID -p ActiveEnterTimestamp 2>/dev/null | tr '\n' ' ')"
+log "applied $from -> $to changed=$changed restart=$restart web=$web web_unit=[$web_unit] supervisor=[$sup_unit]"
+
+# agentsctl update reports a web failure when the panel it restarted came back
+# on the same pid. The unit's own state is the tie-breaker: an active panel with
+# a live MainPID is not a failure, and a queued restart lands between runs.
+case "$web" in
+  failed:*)
+    if ! systemctl --user is-active --quiet "$WEB_UNIT"; then
+      reason="web unit inactive after update: $web"
+      fp="$(printf '%s' "$reason" | sha256sum | cut -c1-16)"
+      if ! alert_due "$fp"; then
+        log "idle-suppressed same-failure fp=$fp reason=$reason"
+        exit 1
+      fi
+      body="$(mktemp)"
+      {
+        echo "Hourly update tick on $(hostname) fast-forwarded $from -> $to but"
+        echo "$WEB_UNIT is not active."
+        echo
+        echo "Update reported: $web"
+        echo "Unit state:      $web_unit"
+        echo "Log:             $LOG"
+        echo
+        echo "Unblock: \`systemctl --user status $WEB_UNIT\` on the host, then"
+        echo "\`systemctl --user restart $WEB_UNIT\`."
+      } >"$body"
+      enqueue_alert "$fp" \
+        "[UPDATE] $(hostname) agents-update failed: web unit inactive" \
+        "$body" normal "$reason"
+      rm -f "$body"
+      exit 1
+    fi
+    log "web-false-negative-ignored update=$web unit=[$web_unit]"
+    ;;
+esac
+exit 0
