@@ -43,6 +43,38 @@ exits 1 at 3 or more; bare `--backlog-idle` without the flag keeps single-flight
 Follow-up issues found on a completed SI task are queued to `ops` with priority high,
 so a newly found problem does not wait behind row closure.
 
+**Rewrite-phase freeze (2026-12-22, option C).** The human accepted option C
+(`msg_17979008016207e7298`) as an incremental rebuild behind a behaviour contract.
+The SI pause is a deliberate rewrite-phase freeze, not a runaway correction: the loop
+fired as required and the cadence was human-requested (2026-12-15 hourly
+`msg_17973485903631d7495`; 2026-12-20 15m/min 25 ready `msg_17978021467096c23b5`;
+2026-12-21 depth-3 `msg_17978143078637ed1b0`). The recorded decision is the shared
+memory fact `rewrite.option-c-scope-and-freeze-2026-12-22`; the machine-readable
+state fact `rewrite.freeze` (`active=true|false; decision=...; since=...;
+mode=rewrite-slices; resume=Track 4`) overrides it so Track 4 lifts the pause with
+`active=false` instead of deleting the decision.
+
+- **The tick reads the decision**: `./agentsctl memory page --key rewrite.freeze`
+  (and the decision key), and `./agentsctl work has-work --agent main --backlog-idle
+  --backlog-max-in-progress 3 --json` reports `rewrite_freeze` (plus
+  `rewrite_freeze_mode`, `rewrite_freeze_decision`, `rewrite_freeze_resume`). While
+  it is active the tick does not pick `ready` rows, does not refill the 25-`ready`
+  floor, and does not add or invent SI rows: the 3 `in_progress` rows finish under
+  their owners and the tick dispatches exactly one rewrite slice (Track 1-3 of the
+  option C plan, naming the contract section and acceptance check) instead of a
+  feature row. The triage rows are parked `pending` (`ready=0`), not new features.
+- **The guard lets the rewrite tick run**: while the freeze is active, `work has-work
+  --agent main --backlog-idle --backlog-max-in-progress 3` exits 0 even with 3
+  `in_progress` rows, so the 15-minute tick is not blocked by the SI pipeline depth
+  (pipeline depth 3 still applies to SI picks when not frozen). It still exits 2 on a
+  backlog conflict/stale checkout (`backlog_error`) or a malformed `rewrite.freeze`
+  state fact (`freeze_error`).
+- **New rows and keys stay paused**: `./agentsctl backlog add` refuses new rows while
+  frozen (exit 1) unless `--allow-during-freeze` names an explicit human Track 3
+  slice; `./agentsctl config` exits 1 on any unclassified top-level `org.json` key.
+  Lifting the pause is Track 4: record `rewrite.freeze` with `active=false`; the loop
+  then resumes normal SI picking at the human-requested 15m/depth-3 cadence.
+
 **Backlog hygiene (2026-12-21 incident).** A leftover git autostash conflict on this file
 left `UU org/SELF-IMPROVEMENT.md` with conflict markers in the home checkout; the parser
 read both sides as rows, duplicated SI-216/SI-217 and reported stale `in_progress`
@@ -423,7 +455,7 @@ One table row per item. Keep it short; detail belongs in the PR or the ticket.
 | SI-246 | comms | Optional human review on any task: a task message may set refs.requires_review: true so a successful done lands in user_review until agentsctl acknowledge (or panel Done), with the existing no-reply REVIEW mail; absent keeps the current type rule where only report and question park in user_review | S | dropped | dropped 2026-12-22: superseded by the rewrite message-lifecycle contract (optional review state would re-add the review gate retired 2026-12-05; no new review path during the freeze); rewrite-phase triage 2026-12-22 (option C freeze, msg_17979008016207e7298): closed as superseded. Existing notes: owner generalist; review pass 2026-12-21; source agents/researcher/notes/review-pass-2026-12-21.md sec 5 (RP-08); ticket msg_17978188903614f98f5 |
 | SI-247 | tooling | Prompt/memory shadow stage report: a policy stage can run in shadow (e.g. `policies.shadow_stages.<stage>`), computing the proposed prompt/memory selection without changing delivered bytes, logging only keys/counts and a hashed control to trace/metrics, and `agentsctl metrics shadow --stage <name> [--since 14d] [--json]` reports sessions, would-change, later-recall/re-teach miss rate vs control and a wait/pass/fail verdict; enforce only after the window; absent keeps current bytes | M | done 2026-12-21 | done 2026-12-21: PR #1525 (agent/ops/si-247-prompt-shadow-stage, head 3ab0d52) squash-merged 2026-12-21T22:21:50Z as 3f021c6; verify python3 -m unittest system.tests.test_prompt_shadow_stage -v (OK 5); first slice S memory_value_ranking shadow stage + keys-only log runtime/usage/shadow/memory_value_ranking.jsonl + agentsctl metrics shadow report; no org.json policy changed; remaining report slice not included (ops to add new backlog row); owner ops; cross-ref SI-237, SI-145, SI-229; not SI-236; code/off-by-default only - flipping a shared policies.shadow_stages stage to enforce needs human sign-off; source agents/researcher/notes/kirocrew-2026-12-21.md sec KC-01; ticket msg_179786800428528b5f9 |
 | SI-248 | tooling | Shadowed-program gate: tool.pre guard resolves bare shell program names against the run's PATH and denies (rule deny_shadowed_program) a program resolving inside a writable tree (checkout, .venv/bin, node_modules/.bin, ~/.local/bin) or outside trusted system directories unless listed in tool_guards.witnessed_programs (file identity pinned); explicit relative/absolute paths and non-enumerable forms keep existing rules; default off keeps current allow; trace records rule and resolved path, never env values | S | done 2026-12-21 | done 2026-12-21: PR #1524 (agent/ops/si-248-shadowed-program, head cb8f413) squash-merged 2026-12-21T21:53:13Z as commit 433d059; tests system.tests.test_guard_shadowed_program 15 OK, related guard/metrics 193, MergeGuardTests 49; owner ops; default off, warning-audit first; explicit paths and non-enumerable forms keep existing rules; cross-ref SI-245 (one-shot approval of a denied call), SI-186/172 (bash read guards), SI-165 (hook fail-closed), SI-226/227/228 (secret scanning), SI-104 (operator marker); code/off-by-default only - enabling tool_guards rules in system/config/org.json is an org config/policy change needing human sign-off (do not change org.json here); source agents/researcher/notes/kirocrew-2026-12-21.md sec KC-03; ticket msg_179786800428528b5f9 |
-| SI-249 | tooling | Remaining SI-247 prompt/memory shadow report slice after PR #1525: wire shadow mode for the remaining prompt/memory selection stages (SI-237 repo-map relevance order, SI-145 injection attribution, SI-229 verify-feedback selection) and count later recall/re-teach of would-drop keys from memory_search and next-session traces in addition to later shadow rows and memory DB updates; logs and report stay keys/counts/hashed-control only, prompt bytes unchanged, and no shared policies.shadow_stages stage flipped to enforce | S | in_progress | rewrite-phase: Track 3 phase 3 (prompt/memory selection stages; SI-237/SI-229 shadow slices); SI already in_progress under owner ops (ticket msg_179790033040969fe0c) and finishes under its own owner. Existing notes: in_progress 2026-12-21 ticket msg_179790033040969fe0c; owner ops; first slice PR #1525 (merged 3f021c6) delivered memory_value_ranking shadow stage, keys-only log runtime/usage/shadow/memory_value_ranking.jsonl and agentsctl metrics shadow report; remaining scope named in Item; no enforce or org.json config flip (needs human sign-off); cross-ref SI-247, SI-237, SI-145, SI-229; not SI-236; source agents/researcher/notes/kirocrew-2026-12-21.md sec KC-01; ticket msg_179786800428528b5f9 |
+| SI-249 | tooling | Remaining SI-247 prompt/memory shadow report slice after PR #1525: wire shadow mode for the remaining prompt/memory selection stages (SI-237 repo-map relevance order, SI-145 injection attribution, SI-229 verify-feedback selection) and count later recall/re-teach of would-drop keys from memory_search and next-session traces in addition to later shadow rows and memory DB updates; logs and report stay keys/counts/hashed-control only, prompt bytes unchanged, and no shared policies.shadow_stages stage flipped to enforce | S | done 2026-12-22 | done 2026-12-22: first slice PR #1525 (agent/ops/si-249-shadow-stage, head 3ab0d52) squash-merged as 3f021c6; remaining slices PR #1537 (agent/ops/si-249-shadow-stages, head 50a0967) squash-merged 2026-12-22T05:38:09Z as f68f5be; no policies.shadow_stages stage flipped to enforce and no org.json config change; owner ops; cross-ref SI-247, SI-237, SI-145, SI-229; not SI-236; source agents/researcher/notes/kirocrew-2026-12-21.md sec KC-01; ticket msg_179786800428528b5f9 |
 
 Status values: `ready` (next to pick), `pending` (parked: the tick never picks it — move it back to `ready` when it becomes actionable), `in_progress`, `gated`, `blocked`, `done`, `dropped`. A backlog with no `ready` row is valid — e.g. every open item is `in_progress` or parked — and `./agentsctl backlog` then reports no next ready item (`next_ready` is `null` in `--format json`); promote a successor to `ready` when the tick needs work. Update a row in place with `./agentsctl backlog set-status [--file PATH] --id SI-00N --state <pending|in_progress|done|blocked> [--note TEXT]`. The command writes bare `pending`/`in_progress`/`blocked` and `done YYYY-MM-DD`; `--note` replaces the Notes cell, so put the date and ticket id there.
 

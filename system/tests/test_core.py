@@ -3786,6 +3786,43 @@ class RetentionTests(OrgTestCase):
             self.conn.execute("SELECT id FROM audit WHERE action = 'old.event'").fetchone()
         )
 
+    def test_prune_removes_dispatch_aliases_for_messages(self) -> None:
+        message_id, *_ = self.make_finished()
+        self.conn.execute(
+            "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES (?, ?, ?)",
+            ("scope:old", message_id, self.old()),
+        )
+
+        report = retention.prune(self.conn, self.settings, days=30)
+
+        self.assertEqual(report["messages"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
+        )
+
+    def test_prune_clears_dispatch_aliases_without_cascade_schema(self) -> None:
+        message_id, *_ = self.make_finished()
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        self.conn.execute("DROP TABLE dispatch_aliases")
+        self.conn.execute(
+            "CREATE TABLE dispatch_aliases ("
+            "key TEXT PRIMARY KEY, "
+            "message_id TEXT NOT NULL REFERENCES messages(id), "
+            "created_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES (?, ?, ?)",
+            ("scope:old", message_id, self.old()),
+        )
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
+        report = retention.prune(self.conn, self.settings, days=30)
+
+        self.assertEqual(report["messages"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
+        )
+
     def test_prune_dry_run_changes_nothing(self) -> None:
         message_id, run_id, transcript, out_dir, log_path = self.make_finished()
 
@@ -11458,6 +11495,52 @@ class IntentClaimsMigrationTests(unittest.TestCase):
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
             }
             self.assertIn("idx_intent_claims_fingerprint", indexes)
+            self.assertEqual(
+                db.SCHEMA_VERSION, conn.execute("PRAGMA user_version").fetchone()[0]
+            )
+            conn.close()
+
+    def test_migrate_rebuilds_dispatch_aliases_with_cascade(self) -> None:
+        """Old databases kept dispatch_aliases without ON DELETE CASCADE."""
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = db.connect(Path(tmp) / "old.sqlite")
+            db.init_db(conn)
+            now = db.iso()
+            conn.execute(
+                "INSERT INTO messages(id, root_id, sender, recipient, type, subject, created_at, updated_at) "
+                "VALUES ('msg_old', 'msg_old', 'human', 'main', 'task', 'old', ?, ?)",
+                (now, now),
+            )
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("DROP TABLE dispatch_aliases")
+            conn.execute(
+                "CREATE TABLE dispatch_aliases ("
+                "key TEXT PRIMARY KEY, "
+                "message_id TEXT NOT NULL REFERENCES messages(id), "
+                "created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES ('scope:old', 'msg_old', ?)",
+                (now,),
+            )
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA user_version = 10")
+
+            db.init_db(conn, fast=True)
+
+            fks = conn.execute("PRAGMA foreign_key_list(dispatch_aliases)").fetchall()
+            self.assertEqual(
+                [(row["table"], row["from"], row["on_delete"]) for row in fks],
+                [("messages", "message_id", "CASCADE")],
+            )
+            self.assertEqual(
+                conn.execute("SELECT key FROM dispatch_aliases").fetchall()[0]["key"],
+                "scope:old",
+            )
+            conn.execute("DELETE FROM messages WHERE id = 'msg_old'")
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
+            )
             self.assertEqual(
                 db.SCHEMA_VERSION, conn.execute("PRAGMA user_version").fetchone()[0]
             )

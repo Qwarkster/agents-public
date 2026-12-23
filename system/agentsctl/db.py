@@ -14,7 +14,7 @@ from typing import Iterator
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Bump when schema.sql or _migrate adds something an existing database needs.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Streamed reasoning/tool deltas are useful in the transcript but not in the
 # events table: they are ~90% of all rows and turn every long run into a write
@@ -343,6 +343,35 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE outbox ADD COLUMN sending_at TEXT")
     if "attachments" not in outbox_columns:
         conn.execute("ALTER TABLE outbox ADD COLUMN attachments TEXT")
+    # dispatch_aliases is created without ON DELETE CASCADE on older databases:
+    # CREATE TABLE IF NOT EXISTS never rewrote it, so deleting a message failed
+    # with FOREIGN KEY constraint failed during retention. Rebuild the table once
+    # in place (preserving rows) so its FK cascades like a fresh database's.
+    alias_fks = conn.execute("PRAGMA foreign_key_list(dispatch_aliases)").fetchall()
+    has_cascade = any(
+        row["table"] == "messages"
+        and row["from"] == "message_id"
+        and str(row["on_delete"]).upper() == "CASCADE"
+        for row in alias_fks
+    )
+    if not has_cascade:
+        _executescript_atomically(
+            conn,
+            """
+            DROP TABLE IF EXISTS dispatch_aliases_new;
+            CREATE TABLE dispatch_aliases_new (
+                key        TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO dispatch_aliases_new(key, message_id, created_at)
+                SELECT key, message_id, created_at FROM dispatch_aliases;
+            DROP TABLE dispatch_aliases;
+            ALTER TABLE dispatch_aliases_new RENAME TO dispatch_aliases;
+            CREATE INDEX IF NOT EXISTS idx_dispatch_aliases_message
+                ON dispatch_aliases(message_id);
+            """,
+        )
     # R6: the memories ordering index. schema.sql also creates it, but an
     # existing DB stamped at version 9 skips that script under init_db(fast=True).
     conn.execute(

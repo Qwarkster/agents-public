@@ -192,9 +192,11 @@ def prune(
                 conn.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", run_ids)
             if message_ids:
                 placeholders = ", ".join("?" for _ in message_ids)
-                # SI-049 claims reference the message; drop them with it so
-                # FK enforcement does not block retention.
+                # SI-049 claims and dispatch dedupe aliases reference the
+                # message; drop them with it so FK enforcement does not block
+                # retention on databases whose table predates ON DELETE CASCADE.
                 conn.execute(f"DELETE FROM intent_claims WHERE message_id IN ({placeholders})", message_ids)
+                conn.execute(f"DELETE FROM dispatch_aliases WHERE message_id IN ({placeholders})", message_ids)
                 conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", message_ids)
             conn.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM email_messages WHERE created_at < ?", (cutoff,))

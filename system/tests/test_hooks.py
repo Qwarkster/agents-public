@@ -477,7 +477,7 @@ class ProjectScopedHookConfigTests(unittest.TestCase):
                             "run.end": [],
                         },
                     },
-                    "delve": {"repo": "example-org/delve"},
+                    "delve": {"repo": "Qwarkster/delve"},
                 },
             }
         )
@@ -630,7 +630,7 @@ class ProjectScopedHookRunTests(unittest.TestCase):
         tagged_results = tagged.fire("message.start", {"agent": "main"})
         tagged_entries = self._trace_entries()
         untagged = self._runner(
-            hooks_raw, ProjectConfig(slug="delve", repo="example-org/delve")
+            hooks_raw, ProjectConfig(slug="delve", repo="Qwarkster/delve")
         )
         untagged_results = untagged.fire("message.start", {"agent": "main"})
         untagged_entries = self._trace_entries()
