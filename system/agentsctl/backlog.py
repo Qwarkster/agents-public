@@ -780,6 +780,104 @@ def add_item(
     return "".join(lines)
 
 
+# Track 0 org.json usage audit (option C, msg_17979008016207e7298):
+# every top-level key of system/config/org.json is classified as ``read`` (a
+# code path consumes it, with the files that name it), ``unread`` (no consumer:
+# delete in Track 1) or ``local_override`` (a host-local AGENTS_ORG_CONFIG
+# value replaces or disables it; documented, not deleted). The audit is static
+# and read-only: it never edits org.json.
+ORG_CONFIG_CALLERS = {
+    "web": "agentsctl web (deploy.web_bind, Systemd unit template) + restart against the panel",
+    "outbox": "outbox.web_ui_recipients (outbox.py:121) — recipients for `--to web`",
+    "workspace": "workspace.extra_dirs grants (runner.resolve_extra_dirs, checkout_guard.py:274)",
+    "disk": "diskmon.load_config (diskmon.py:105) + `agentsctl disk` thresholds",
+    "hooks": "agentsctl hook runner (hooks.py:984 HookRunner fires message.start/tool.pre/tool.post/tool.fail/run.end)",
+    "tool_guards": "system/hooks/guard-tool.py:392 `_load_rules` (every tool.pre decision)",
+    "stop_policy": "stop_policy.config_for (stop_policy.py:111, supervisor.py:115, turn_budget_preflight.py:128)",
+    "deviation": "config.py:1828-1840 + deviation.py:2215 (deviation workflow max_reopens)",
+    "limits": "context budget, per-verb caps, WIP checkpoints, prompt limits (prompts.py, runner.py, selfcheck.py, task_budget.py)",
+    "spend": "metrics.configure_peak_window / peak-window deferral (cli.py:8742, cli.py:8969, metrics.py:222) + cache_hit_warn_delta_pp",
+    "provider_lanes": "Org.load consent allowlist (config.py:1420-1449); providers.py names it",
+    "agents": "Org.load AgentConfig map (config.py:1339-1388) — every run, prompt, guard uses agents.<name>",
+    "projects": "Org.load ProjectConfig map + project-scoped inbox/dispatch (config.py:1600-1625, project.py)",
+    "locations": "location.load + scheduler site windows (scheduler.py:224, routing.py, supervisor.py:472, config.py:1918)",
+    "schedules": "scheduler.seed/fire_due (scheduler.py:295, 417) + `agentsctl schedules` + web backlog",
+    "prompt": "prompts.build_prompt memory/journal/notes/skills/repo-map budgets (prompts.py:114-280)",
+    "memory": "memory.py human_answers/journals + prompts.py:3067 + supervisor.py:709 (journal_digest_days)",
+    "retention": "gc.load_policy (gc.py:66-85)",
+    "policies": "result_guard.verify_policy (result_guard.py:112), delegation_budget.py:54, chain_guard.py:65",
+    "external_callers": "ingress.validate_registry (ingress.py:129) + external ingress auth",
+    "sendwork": "preflight.review_claim/review_trigger (preflight.py:305,323) + low_power (low_power.py:51)",
+}
+
+ORG_CONFIG_CONSUMERS = dict(ORG_CONFIG_CALLERS)
+
+# Keys whose values a host-local ``AGENTS_ORG_CONFIG`` file replaces or turns
+# off instead of using the shipped value (system/config/README.md "Site registry
+# override"); the audit reports them as ``local_override`` so the rewrite does
+# not delete a shipped default that a site overrides.
+ORG_CONFIG_LOCAL_OVERRIDES = {
+    "schedules": "office sets sched_self_improvement.enabled=false in ~/.config/agents/org.office.json; the file replaces the whole schedules list",
+    "projects": "office replaces the project list in ~/.config/agents/org.office.json (agents-local, upstream-app, showcase-local), no merge",
+    "agents": "office overlay replaces the agents block (org/ROSTER.md:36)",
+}
+
+
+def org_config_audit(config: dict, *, consumers: dict | None = None, overrides: dict | None = None) -> dict:
+    """Classify every top-level ``org.json`` key as read / unread / local_override.
+
+    Zero unclassified keys is the Track 0 acceptance measure. Unknown keys are
+    reported as ``unread`` (no consumer) so a new key added during the rewrite
+    fails the audit visibly instead of slipping through: the audit is a guard on
+    the freeze, not a report of intent.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("org.json must be a JSON object")
+    consumers = ORG_CONFIG_CONSUMERS if consumers is None else consumers
+    overrides = ORG_CONFIG_LOCAL_OVERRIDES if overrides is None else overrides
+    rows: list[dict] = []
+    for key in config:
+        if key in overrides:
+            rows.append(
+                {
+                    "key": key,
+                    "class": "local_override",
+                    "caller": overrides[key],
+                }
+            )
+        elif key in consumers:
+            rows.append(
+                {
+                    "key": key,
+                    "class": "read",
+                    "caller": consumers[key],
+                }
+            )
+        else:
+            rows.append({"key": key, "class": "unread", "caller": "no consumer: delete in Track 1"})
+    counts = {"read": 0, "unread": 0, "local_override": 0}
+    for row in rows:
+        counts[row["class"]] += 1
+    return {
+        "ok": counts["unread"] == 0,
+        "counts": counts,
+        "keys": rows,
+        "total": len(rows),
+    }
+
+
+def render_org_config_audit(report: dict) -> str:
+    lines = []
+    for row in report["keys"]:
+        lines.append(f"{row['key']:18} {row['class']:14} {row['caller']}")
+    lines.append("")
+    lines.append(
+        f"read={report['counts']['read']} unread={report['counts']['unread']} "
+        f"local_override={report['counts']['local_override']}"
+    )
+    return "\n".join(lines)
+
+
 def _concise_notes(notes: str, limit: int = 40) -> str:
     """Clip notes but always keep cited PR refs: they are how an agent acts."""
     clipped = concise.short(notes, limit)

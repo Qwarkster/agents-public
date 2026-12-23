@@ -33,6 +33,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/copilot"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Run unit tests
+        env:
+          AGENTS_PUBLIC_MIRROR: "1"
         run: python3 system/tests/run_public_suite.py -v
       - name: Registry isolation canary
         run: python3 system/tests/check_registry_canary.py

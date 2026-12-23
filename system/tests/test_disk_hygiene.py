@@ -65,6 +65,7 @@ class ScanTest(unittest.TestCase):
     def test_env_roots_apply_unless_explicit_roots_given(self) -> None:
         first = self.root / "one"
         second = self.root / "two"
+        self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)
         os.environ[diskhygiene.ROOTS_ENV] = f"{first}{os.pathsep}{second}"
         self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)
 
@@ -143,6 +144,7 @@ class PruneTest(unittest.TestCase):
         _write(self.index / "repo-a" / ".retired" / "g1" / "index.bin", 4096, self.old)
         _write(self.index / "repo-a" / "index.bin", 4096, self.old)
         previous = os.environ.get("COPILOT_CACHE_HOME")
+        self.addCleanup(os.environ.pop, "COPILOT_CACHE_HOME", None)
         os.environ["COPILOT_CACHE_HOME"] = str(self.cache)
         self.addCleanup(
             lambda: os.environ.pop("COPILOT_CACHE_HOME", None)
@@ -170,6 +172,7 @@ class MaintenanceReportTest(unittest.TestCase):
         self.cache = self.home / "copilot-cache"
         self.scan_root = self.home / "scan-root"
         self.scan_root.mkdir()
+        self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)
         os.environ[diskhygiene.ROOTS_ENV] = str(self.scan_root)
         os.environ["COPILOT_CACHE_HOME"] = str(self.cache)
         self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)

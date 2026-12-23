@@ -39,6 +39,12 @@ config and markdown. Charter: [`org/ORG.md`](org/ORG.md). Roster:
 `./agentsctl init` is idempotent; a second run is a no-op. Cheap read-only briefings:
 `waits`, `digest`, `report status|thread|pr|--project <slug>`, `claims`, `brief get <key>`.
 
+**Windows laptop / second host:** install and configure the runtime inside WSL2 Ubuntu
+following [`docs/windows-laptop-install.md`](docs/windows-laptop-install.md); rollout plan
+in [`docs/laptop-tailscale-plan.md`](docs/laptop-tailscale-plan.md), tailnet operations in
+[`docs/tailscale-runbook.md`](docs/tailscale-runbook.md) and the proposed tailnet message
+transport in [`docs/tailscale-transport.md`](docs/tailscale-transport.md).
+
 ### Start the service
 
 ```bash

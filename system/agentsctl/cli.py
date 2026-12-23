@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, body_trim, chain_guard, ctx as ctx_store, branches as branch_store, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, notifier, org_cap, outbox, overlap, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tools as tools_store, trace as trace_store, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
+from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, ctx as ctx_store, branches as branch_store, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, notifier, org_cap, outbox, overlap, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tools as tools_store, trace as trace_store, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
 from .config import ConfigError, LEAD_ROLE_MARKER, Org, Settings, office_registry_drift, profile_frontmatter_issue, skill_frontmatter_issues, update_json_atomic
 from .inbox import Mailbox
 from .models import MESSAGE_TYPES, PRIORITIES, Envelope, ValidationError
@@ -239,6 +239,35 @@ def _skill_body_check(org: Org, home: Path) -> tuple[bool, str]:
     if len(oversized) > len(labels):
         detail += f" (+{len(oversized) - len(labels)} more)"
     return False, detail
+
+
+def cmd_config(args) -> int:
+    settings = _settings(args)
+    path = Path(args.file) if getattr(args, "file", None) else settings.org_config_path
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print(f"no org config at {path}", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as exc:
+        print(f"error: {path}: invalid JSON: {exc}", file=sys.stderr)
+        return 2
+    report = backlog_store.org_config_audit(data)
+    report["path"] = str(path)
+    try:
+        freeze_info = freeze_store.read(settings.home)
+    except freeze_store.FreezeError as exc:
+        print(f"error: freeze: {exc}", file=sys.stderr)
+        return 2
+    report["freeze"] = freeze_info["active"]
+    report["freeze_source"] = freeze_info["source"]
+    report["freeze_resume"] = freeze_info["resume"]
+    if getattr(args, "json", False) or getattr(args, "format", None) == "json":
+        _json_out(report)
+    else:
+        print(f"{path}\n")
+        print(backlog_store.render_org_config_audit(report))
+    return 0 if report["ok"] else 1
 
 
 def cmd_doctor(args) -> int:
@@ -6572,6 +6601,7 @@ def cmd_work(args) -> int:
             backlog_idle = None
             backlog_in_progress: list[str] = []
             backlog_max = None
+            freeze_info: dict | None = None
             backlog_max_in_progress = getattr(args, "backlog_max_in_progress", None)
             if backlog_max_in_progress is not None and backlog_max_in_progress < 1:
                 raise ConfigError("--backlog-max-in-progress must be at least 1")
@@ -6612,7 +6642,32 @@ def cmd_work(args) -> int:
                     item["id"] for item in items if item["state"] == "in_progress"
                 ]
                 backlog_idle = len(backlog_in_progress) < backlog_max
-                work = work and backlog_idle
+                freeze_error: str | None = None
+                try:
+                    freeze_info = freeze_store.read(_settings_obj.home)
+                except freeze_store.FreezeError as exc:
+                    freeze_error = str(exc)
+                    freeze_info = None
+                if freeze_error is not None:
+                    # A malformed freeze state must fail visibly: a quiet
+                    # inactive read would resume SI feature picking during the
+                    # deliberate rewrite-phase pause.
+                    message = f"freeze: {freeze_error}"
+                    print(f"error: {message}", file=sys.stderr)
+                    if args.json:
+                        _json_out(
+                            {
+                                "work": False,
+                                "error": message,
+                                "freeze_error": freeze_error,
+                            }
+                        )
+                    return 2
+                freeze_active = bool(freeze_info and freeze_info["active"])
+                # During the freeze the tick dispatches a rewrite slice, not an
+                # SI feature row: the pipeline depth cap applies to SI picks
+                # only, so 3 finishing rows must not park the rewrite tick.
+                work = work and (backlog_idle or freeze_active)
             if args.json:
                 payload = {
                     "work": work,
@@ -6636,6 +6691,22 @@ def cmd_work(args) -> int:
                             "backlog_max_in_progress": backlog_max,
                         }
                     )
+                if freeze_info is not None:
+                    payload.update(
+                        {
+                            "rewrite_freeze": freeze_active,
+                            "rewrite_freeze_mode": freeze_info["mode"],
+                            "rewrite_freeze_decision": freeze_info["decision"],
+                            "rewrite_freeze_resume": freeze_info["resume"],
+                            "rewrite_freeze_since": freeze_info["since"],
+                            "rewrite_freeze_source": freeze_info["source"],
+                        }
+                    )
+                    if freeze_active:
+                        payload["rewrite_freeze_next"] = (
+                            "dispatch a rewrite slice from the parked pending rows "
+                            "(Track 3) or the Track 3 map instead of a feature row"
+                        )
                 _json_out(payload)
             else:
                 line = "work: " + ", ".join(f"{key}={value}" for key, value in selected.items())
@@ -6655,6 +6726,14 @@ def cmd_work(args) -> int:
                     )
                     if backlog_in_progress:
                         line += f" (in_progress: {', '.join(backlog_in_progress)})"
+                if freeze_info is not None:
+                    line += f", rewrite_freeze={str(freeze_active).lower()}"
+                    if freeze_active:
+                        line += (
+                            f" (mode={freeze_info['mode']},"
+                            f" decision={freeze_info['decision']},"
+                            f" resume={freeze_info['resume']})"
+                        )
                 print(line)
             return 0 if work else 1
         if args.work_command == "doctor":
@@ -9129,6 +9208,17 @@ def cmd_backlog_set_status(args) -> int:
 
 def cmd_backlog_add(args) -> int:
     path = _backlog_path(args)
+    settings = _settings(args)
+    try:
+        refusal = freeze_store.backlog_add_refusal(
+            settings.home, allow=bool(getattr(args, "allow_during_freeze", False))
+        )
+    except freeze_store.FreezeError as exc:
+        print(f"error: freeze: {exc}", file=sys.stderr)
+        return 2
+    if refusal:
+        print(f"error: {refusal}", file=sys.stderr)
+        return 1
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -10134,6 +10224,14 @@ def build_parser() -> argparse.ArgumentParser:
     restart.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the old daemon to exit")
     restart.set_defaults(func=cmd_restart, restart_command=None)
 
+    config_parser = sub.add_parser("config", help="inspect org.json usage (read-only audit)")
+    config_parser.add_argument("--file", help="org.json path (default: configured org config)")
+    config_parser.add_argument(
+        "--format", choices=["table", "json"], default="table", help="output format"
+    )
+    config_parser.add_argument("--json", action="store_true", help="shorthand for --format json")
+    config_parser.set_defaults(func=cmd_config)
+
     health = sub.add_parser(
         "health",
         aliases=["selfcheck"],
@@ -10789,6 +10887,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--gate", metavar="YYYY-MM-DD", help="write 'gated DATE' instead of 'ready'"
     )
     backlog_add.add_argument("--note", help="Notes cell (default: empty)")
+    backlog_add.add_argument(
+        "--allow-during-freeze",
+        dest="allow_during_freeze",
+        action="store_true",
+        help="append a row while the rewrite-phase freeze is active (explicit human Track 3 slice)",
+    )
     backlog_add.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="print the new row as JSON"
     )

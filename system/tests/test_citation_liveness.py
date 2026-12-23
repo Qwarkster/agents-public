@@ -57,6 +57,7 @@ def _triggers(findings) -> list[str]:
 
 class CitationLivenessTest(unittest.TestCase):
     def evaluate(self, artifacts, **kwargs):
+        kwargs.setdefault("branch_checker", lambda *_args: False)
         return deviation.evaluate(
             Result(artifacts=artifacts), kwargs.pop("message", message()), **kwargs
         )
