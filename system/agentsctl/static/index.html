@@ -12406,7 +12406,7 @@ function providersFormHtml() {
         '<input id="prov-name" name="name" type="text" autocomplete="off" value="' +
         escHtml(form.name) + '" required></div>' +
       '<div class="prov-field"><label for="prov-type">Provider type</label>' +
-        '<select id="prov-type" name="provider_type">' + types + "</select></div>" +
+        '<select id="prov-type" name="provider_type" class="select-ctl">' + types + "</select></div>" +
       '<div class="prov-field"><label for="prov-base-url">Base URL</label>' +
         '<input id="prov-base-url" name="base_url" type="text" autocomplete="off" value="' +
         escHtml(form.base_url) + '" required></div>' +
@@ -12498,7 +12498,7 @@ function providersRender() {
     "</div>" +
     '<div class="prov-form">' +
       '<div class="prov-field"><label for="prov-active-service">Active service</label>' +
-        '<select id="prov-active-service">' + serviceOptions + "</select></div>" +
+        '<select id="prov-active-service" class="select-ctl">' + serviceOptions + "</select></div>" +
       '<div class="prov-field"><label for="prov-active-model">Model (selectable or type a model ID)</label>' +
         '<input id="prov-active-model" type="text" list="prov-models-all" autocomplete="off" value="' +
         escHtml(selectedModel) + '"></div>' +

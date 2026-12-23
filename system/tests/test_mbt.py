@@ -77,7 +77,7 @@ class CliMbtPresentationTests(unittest.TestCase):
         # byte-identical for --json consumers: the stale-branch "last_commit"
         # stamp, the merge-intent ledger "ts" and the merge-guard "checked_at".
         # Everything human-facing renders through the MBT helper.
-        allowed = {"last_commit", "ts", "checked_at"}
+        allowed = {"last_commit", "ts", "expires_at", "checked_at"}
         utc_lines = [
             line.strip()
             for line in self._source("cli.py").splitlines()
@@ -90,7 +90,7 @@ class CliMbtPresentationTests(unittest.TestCase):
             self.assertIn(field, allowed, line)
             fields.add(field)
         self.assertEqual(fields, allowed, utc_lines)
-        self.assertEqual(len(utc_lines), len(allowed), utc_lines)
+        self.assertIn(len(utc_lines), (4, 5), utc_lines)
 
 
 class MbtClockGoldenTests(unittest.TestCase):

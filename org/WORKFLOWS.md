@@ -1746,6 +1746,14 @@ Cheap guards available:
   autostash conflict upstream-wins so the shared checkout never sits unmerged.
   The depth-3 pipeline keeps 3 ops SI tasks in flight from the queued tasks
   without waiting on row-close docs.
+  During the rewrite-phase freeze (`rewrite.freeze` active, decision
+  `rewrite.option-c-scope-and-freeze-2026-12-22`) the same guard exits 0 at
+  depth 3 too, and the tick reads the freeze (`rewrite_freeze` in JSON,
+  `./agentsctl memory page --key rewrite.freeze`) to dispatch a rewrite slice
+  instead of picking or refilling SI feature rows; it is a deliberate
+  rewrite-phase pause, not a runaway correction, and it still fails (exit 2) on
+  a malformed freeze state fact. Track 4 records `rewrite.freeze`
+  `active=false` and the human-requested 15m/depth-3 SI cadence resumes.
 - `./agentsctl work has-work --json` splits the signal: `attention` counts
   queued/dead/failed work, `open_gates` lists the `needs_input` rows already in
   the human's queue, and `only_open_gates` is true when there is no new work and

@@ -335,6 +335,7 @@ class GrowthReportTests(DiskMonitorTestCase):
         _write(self.projects / "delve.worktrees" / "wt1" / "target" / "x.bin", 3000)
         cache = Path(self._tmp.name) / "cache"
         cache.mkdir()
+        self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)
         os.environ[diskhygiene.ROOTS_ENV] = str(cache)
         os.environ["COPILOT_CACHE_HOME"] = str(cache.parent / "copilot")
         self.addCleanup(os.environ.pop, diskhygiene.ROOTS_ENV, None)

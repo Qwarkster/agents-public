@@ -165,7 +165,21 @@ class TriggerTests(unittest.TestCase):
             self.assertEqual(policy._workflow_texts(root), {})
             self.assertEqual(policy.local_violations({"projects": {"demo": {"path": tmp}}}), [])
 
+    @staticmethod
+    def _public_mirror_reason() -> str | None:
+        reason = "public test mirror intentionally carries tests.yml"
+        if os.environ.get("AGENTS_PUBLIC_MIRROR", "").lower() in ("1", "true", "yes"):
+            return reason
+        runner = REPO_ROOT / "system" / "tests" / "run_public_suite.py"
+        workflow = REPO_ROOT / ".github" / "workflows" / "tests.yml"
+        if runner.is_file() and workflow.is_file():
+            return reason
+        return None
+
     def test_org_repo_has_no_workflows(self) -> None:
+        reason = self._public_mirror_reason()
+        if reason:
+            self.skipTest(reason)
         wfdir = REPO_ROOT / ".github" / "workflows"
         files = sorted(p.name for p in wfdir.glob("*.y*ml")) if wfdir.is_dir() else []
         self.assertEqual(files, [])

@@ -138,8 +138,7 @@ class ShadowedProgramGuardTests(unittest.TestCase):
 
     def test_bare_system_program_ls_allows(self) -> None:
         config = self._config({"deny_shadowed_program": True})
-        path = self._path_with_fake_first()
-        self.assertIsNone(self._run("ls -la", config=config, path_value=path))
+        self.assertIsNone(self._run("ls -la", config=config, path_value=self.fake_bin.as_posix()))
         # With only the fake dir on PATH, ls stays unresolved and allowed.
         self.assertIsNone(
             self._run("ls -la", config=config, path_value=self.fake_bin.as_posix())

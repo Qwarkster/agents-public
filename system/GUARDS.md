@@ -26,6 +26,22 @@ until the next slot. Guards are trusted org commands and run on the host.
   conflicted or stale backlog: a hard error skips the tick visibly instead of
   hiding queued `ops` work. `/api/backlog` and `./agentsctl backlog doctor`
   surface the same error.
+- While the rewrite-phase freeze is active (the shared fact `rewrite.freeze`
+  says `active=true`, or it is absent and the decision fact
+  `rewrite.option-c-scope-and-freeze-2026-12-22` is recorded), the same
+  `--backlog-idle --backlog-max-in-progress 3` guard exits 0 even when 3 rows
+  are `in_progress`, so the tick reads the freeze and dispatches a rewrite
+  slice instead of an SI feature row. JSON adds `rewrite_freeze`,
+  `rewrite_freeze_mode`, `rewrite_freeze_decision`, `rewrite_freeze_resume`,
+  `rewrite_freeze_since`, `rewrite_freeze_source` and, while active,
+  `rewrite_freeze_next`; the text line adds `rewrite_freeze=true`. This is a
+  deliberate rewrite-phase pause, not a runaway correction; Track 4 lifts it by
+  recording `rewrite.freeze` with `active=false` and the human-requested
+  15m/depth-3 cadence resumes. A malformed `rewrite.freeze` state fact fails
+  loudly (exit 2, `error: freeze: ...`, JSON adds `freeze_error`).
+  `./agentsctl config` audits top-level `org.json` keys (exit 1 with an
+  unclassified key) and `./agentsctl backlog add` refuses new rows during the
+  freeze unless `--allow-during-freeze` names an explicit Track 3 slice.
 - `./agentsctl update --autostash` resolves a leftover autostash conflict on a
   bookkeeping path upstream-wins (local edits stay in the stash) before and
   after the fast-forward, so the shared checkout is never left with unmerged
