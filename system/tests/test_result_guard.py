@@ -73,6 +73,19 @@ class ValidateResultTests(unittest.TestCase):
         self.assertIn("memories[0] must be an object (dropped)", warnings)
         self.assertIn("questions[0] must be a string (dropped)", warnings)
 
+    def test_status_and_oversize_memories_warn_and_drop(self) -> None:
+        data = valid_result(
+            memories=[
+                {"key": "standup.2026-12-23", "value": "all healthy", "scope": "agent"},
+                {"key": "k", "value": "x" * 5000, "scope": "agent"},
+                {"key": "decision.keep", "value": "durable", "scope": "shared"},
+            ]
+        )
+        self.assertEqual(result_guard.validate_result(data), [])
+        warnings = result_guard.shape_warnings(data)
+        self.assertTrue(any("run-status" in warning for warning in warnings), warnings)
+        self.assertTrue(any("capped at" in warning for warning in warnings), warnings)
+
     def test_next_actions_need_to_and_type_warns_not_fails(self) -> None:
         data = valid_result(
             next_actions=[{"subject": "s"}, {"to": "pm", "type": ""}]
@@ -962,6 +975,7 @@ class DeployAskRunTests(OrgTestCase):
                     repo="example-org/UpstreamApp",
                     lead="main",
                     deploy_branch="nextdev",
+                    path=str(self.home),
                 )
             },
             schedules=[],

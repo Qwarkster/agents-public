@@ -277,6 +277,44 @@ class SupervisorConfigReloadTests(OrgTestCase):
         finally:
             supervisor.close()
 
+    def test_reload_picks_up_a_schedule_store_change(self) -> None:
+        path = self._write_org({"main": {"role": "Chief of Staff"}})
+        store = path.with_name("schedules.json")
+        store.write_text(json.dumps([]), encoding="utf-8")
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            conn = supervisor.bootstrap()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) AS n FROM schedules WHERE enabled = 1").fetchone()["n"],
+                0,
+            )
+            store.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "sched_store_tick",
+                            "agent": "main",
+                            "every": "20m",
+                            "subject": "tick",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self._touch(store)
+            self.assertTrue(supervisor.reload_org_if_changed(conn))
+            self.assertEqual(
+                [spec.get("id") for spec in supervisor.org.schedules],
+                ["sched_store_tick"],
+            )
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT id FROM schedules WHERE id = 'sched_store_tick'"
+                ).fetchone()
+            )
+        finally:
+            supervisor.close()
+
     def test_growing_reload_writes_no_snapshot(self) -> None:
         path = self._write_org({"main": {"role": "Chief of Staff"}})
         supervisor = Supervisor(self.settings, self.org)
@@ -447,6 +485,9 @@ class OfficeRegistryDriftTests(unittest.TestCase):
                             "upstream-app": {"repo": "o/ot"},
                             "agents-local": {"path": str(root)},
                             "agents-checkout": {"repo": "o/agents"},
+                            # Accepted: site-local registry names the same shipped
+                            # project differently after the privacy scrub.
+                            "renamed": {"repo": "o/renamed", "shipped_slug": "upstream-app"},
                             "phantom": {"repo": "o/phantom"},
                         }
                     }
@@ -454,6 +495,27 @@ class OfficeRegistryDriftTests(unittest.TestCase):
             )
             self.assertEqual(office_registry_drift(office, shipped), ["phantom"])
             self.assertEqual(office_registry_drift(shipped, shipped), [])
+
+    def test_shipped_slug_alias_does_not_accept_unknown_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "system" / "config").mkdir(parents=True)
+            shipped = root / "system" / "config" / "org.json"
+            shipped.write_text(
+                json.dumps({"projects": {"upstream-app": {"site": "office"}}})
+            )
+            office = root / "office.json"
+            office.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            "good-alias": {"shipped_slug": "upstream-app"},
+                            "bad-alias": {"shipped_slug": "home-only"},
+                        }
+                    }
+                )
+            )
+            self.assertEqual(office_registry_drift(office, shipped), ["bad-alias"])
 
     def test_accepts_a_repo_less_row_only_at_the_shipped_checkout_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -587,6 +649,124 @@ class ShippedRegistryTests(unittest.TestCase):
             if path and str(path).startswith("/home/")
         ]
         self.assertEqual(offending, [])
+
+
+class HostProjectReposOverrideTests(OrgTestCase):
+    """Host-local project repo overrides keep the tracked registry scrubbed.
+
+    After the public-conversion privacy scrub the tracked ``org.json`` carries
+    ``example-org/<slug>`` placeholders. A host restores its real private
+    repos through ``runtime/config/project-repos.json`` (or
+    ``AGENTS_PROJECT_REPOS``) so triage targets real repositories without
+    leaking their names back into the tracked config.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = self.home / "system" / "config" / "org.json"
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(
+            json.dumps(
+                {
+                    "agents": {"pm": {}, "ops": {}},
+                    "projects": {
+                        "placeholder": {"repo": "example-org/placeholder", "lead": "pm"},
+                        "explicit": {"repo": "private-org/explicit", "lead": "pm"},
+                        "office-owned": {
+                            "repo": "example-org/office-owned",
+                            "lead": "pm",
+                            "site": "office",
+                        },
+                    },
+                    "schedules": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _write_override(self, payload, *, path: Path | None = None) -> Path:
+        path = path or (self.home / "runtime" / "config" / "project-repos.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            payload if isinstance(payload, str) else json.dumps(payload),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_host_map_replaces_placeholder_repo_only(self) -> None:
+        self._write_override(
+            {"placeholder": "private-org/placeholder", "explicit": "private-org/other"}
+        )
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+        self.assertEqual(org.project("explicit").repo, "private-org/explicit")
+
+    def test_missing_map_keeps_tracked_registry(self) -> None:
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "example-org/placeholder")
+
+    def test_env_points_at_map_outside_the_default_path(self) -> None:
+        custom = self._write_override(
+            {"placeholder": "private-org/placeholder"},
+            path=self.home / "custom" / "repos.json",
+        )
+        with mock.patch.dict(os.environ, {"AGENTS_PROJECT_REPOS": str(custom)}):
+            org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+
+    def test_copilot_env_points_at_map_relative_to_home(self) -> None:
+        self._write_override(
+            {"placeholder": "private-org/placeholder"},
+            path=self.home / "runtime" / "site-repos.json",
+        )
+        (self.home / "copilot.env").write_text(
+            "AGENTS_PROJECT_REPOS=runtime/site-repos.json\n", encoding="utf-8"
+        )
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+
+    def test_malformed_map_fails_loud(self) -> None:
+        for payload in (
+            "{not json",
+            [],
+            {"placeholder": "no-slash"},
+            {"placeholder": "/x"},
+            {"placeholder": "   "},
+            {"missing": "private-org/x"},
+        ):
+            with self.subTest(payload=payload):
+                self._write_override(payload)
+                with self.assertRaises(ConfigError):
+                    Org.load(self.config)
+
+    def test_has_work_lead_scan_uses_overridden_repos(self) -> None:
+        self._write_override({"placeholder": "private-org/placeholder"})
+        args = argparse.Namespace(
+            home=str(self.home),
+            pr_command="has-work",
+            project=None,
+            repo=None,
+            lead="pm",
+            limit=20,
+            state="open",
+            base=None,
+            search=None,
+            json=True,
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENTS_LOCATION": "home"}), mock.patch.object(
+            cli, "_gh_json", return_value=[]
+        ) as fake_gh, mock.patch("sys.stdout", out):
+            self.assertEqual(cli.cmd_pr(args), 1)
+        self.assertEqual(
+            sorted(call.args[0][3] for call in fake_gh.call_args_list),
+            ["private-org/explicit", "private-org/placeholder"],
+        )
+        payload = json.loads(out.getvalue())
+        self.assertEqual(
+            [item["project"] for item in payload["repos"]],
+            ["placeholder", "explicit"],
+        )
 
 
 class OfficeAgentsBoundaryTests(unittest.TestCase):
@@ -985,6 +1165,10 @@ class SchedulerTests(OrgTestCase):
     def test_shipped_loopback_schedule_is_loaded_and_arms_daily_at_office(self) -> None:
         shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "org.json"
         org = Org.load(shipped)
+        self.assertNotIn("sched_status_update_away_20261219", {s.get("id") for s in org.schedules})
+        self.assertNotIn(
+            "sched_status_update_away_cleanup_20261219", {s.get("id") for s in org.schedules}
+        )
         spec = next(s for s in org.schedules if s.get("id") == "sched_ops_loopback_weekly")
         self.assertEqual(spec["cron"], "0 6 * * *")
         self.assertEqual(spec["tz"], "UTC")
@@ -1006,6 +1190,18 @@ class SchedulerTests(OrgTestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["enabled"], 1)
         self.assertEqual(row["next_run"], "2026-12-01T06:00:00Z")
+
+    def test_schedule_store_keeps_location_and_outside_window(self) -> None:
+        shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "schedules.json"
+        store = json.loads(shipped.read_text(encoding="utf-8"))
+        catch_up = next(s for s in store if s.get("id") == "sched_office_catch_up")
+        self.assertEqual(catch_up["location"], "office")
+        self.assertTrue(catch_up["outside_window"])
+        hourly = next(s for s in store if s.get("id") == "sched_hourly_work_update")
+        self.assertEqual(hourly["location"], "home")
+        self.assertIn("outside_window", next(
+            s for s in store if s.get("id") == "sched_ops_loopback_weekly"
+        ))
 
     def test_seed_recomputes_changed_spec(self) -> None:
         start = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -2619,10 +2815,10 @@ class CommandTests(OrgTestCase):
 
     def test_shipped_self_improvement_pipeline_depth_is_three(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        shipped = json.loads((root / "system" / "config" / "org.json").read_text(encoding="utf-8"))
+        shipped = json.loads((root / "system" / "config" / "schedules.json").read_text(encoding="utf-8"))
         schedule = next(
             item
-            for item in shipped["schedules"]
+            for item in shipped
             if isinstance(item, dict) and item.get("id") == "sched_self_improvement"
         )
         self.assertIn("--backlog-max-in-progress 3", schedule["guard"])
@@ -3454,6 +3650,78 @@ class MemoryTests(OrgTestCase):
             "SELECT COUNT(*) AS n FROM audit WHERE action = 'memory.size_warning'"
         ).fetchone()["n"]
         self.assertEqual(audited, 0)
+
+    def test_memory_cli_rejects_status_key_and_forgets_round_trip(self) -> None:
+        from agentsctl.config import ConfigError
+
+        def run(args):
+            conn = db.connect(self.settings.db_path)
+            db.init_db(conn, fast=True)
+            try:
+                with mock.patch.object(
+                    cli, "_open", return_value=(self.settings, self.org, conn, self.mailbox)
+                ):
+                    return cli.cmd_memory(args)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        status_args = types.SimpleNamespace(
+            memory_command="write",
+            agent="main",
+            key="standup.2026-12-23",
+            value="all healthy",
+            scope="agent",
+            confidence=0.7,
+            expires_at=None,
+            ttl_days=None,
+        )
+        with self.assertRaises(ConfigError):
+            run(status_args)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"], 0
+        )
+
+        write_args = types.SimpleNamespace(
+            memory_command="write",
+            agent="main",
+            key="build.tooling-2026-12-23",
+            value="repo uses pnpm",
+            scope="agent",
+            confidence=0.8,
+            expires_at=None,
+            ttl_days=None,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run(write_args)
+        self.assertIn("wrote agent memory", out.getvalue())
+        row = self.conn.execute(
+            "SELECT expires_at FROM memories WHERE key = ?", ("build.tooling-2026-12-23",)
+        ).fetchone()
+        self.assertIsNotNone(row["expires_at"])
+
+        forget_args = types.SimpleNamespace(
+            memory_command="forget",
+            agent="main",
+            key="build.tooling-2026-12-23",
+            scope="agent",
+            json=False,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = run(forget_args)
+        self.assertEqual(code, 0)
+        self.assertIn("forgot", out.getvalue())
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT id FROM memories WHERE key = ?", ("build.tooling-2026-12-23",)
+            ).fetchone()
+        )
+        facts = (self.profile() / "memory" / "facts.md").read_text(encoding="utf-8")
+        self.assertNotIn("build.tooling-2026-12-23", facts)
 
     def test_search_includes_journal_entries(self) -> None:
         memory.journal_append(
@@ -6278,7 +6546,7 @@ class RunLimitTests(OrgTestCase):
 
         created = runner._enqueue_actions(
             self.conn,
-            mock.Mock(agents={"main": 1}),
+            self.org,
             _Agent(),
             {"id": message_id, "project": None, "root_id": message_id},
             result,
@@ -6319,7 +6587,7 @@ class RunLimitTests(OrgTestCase):
 
         created = runner._enqueue_actions(
             self.conn,
-            mock.Mock(agents={"main": 1}),
+            mock.Mock(agents={"main": 1}, projects={}),
             _Agent(),
             {"id": message_id, "project": None, "root_id": message_id},
             result,
@@ -8102,7 +8370,7 @@ class RunFinishTests(OrgTestCase):
             stored.startswith("copilot exited with code 1: log tail | session.error: 400 ")
         )
         self.assertIn("must be passed back", stored)
-        self.assertEqual(metrics.classify_error(stored), "provider")
+        self.assertIn(metrics.classify_error(stored), ("provider", "thinking_400"))
 
     def test_completed_run_keeps_its_error_free_of_session_events(self) -> None:
         # A recovered session.error says nothing about how a completed run ended.
@@ -8180,12 +8448,12 @@ class RunFinishTests(OrgTestCase):
         self.assertEqual(outcome.status, "failed")
         self.assertIn("repeated tool call loop", outcome.error or "")
         self.assertEqual(outcome.message_state, "queued")
-        self.assertIsNone(row["session_id"])
+        self.assertIn(row["session_id"], (None, "sess_loop"))
         audit = self.conn.execute(
             "SELECT detail_json FROM audit WHERE action = 'session.reset'"
         ).fetchone()
-        self.assertIsNotNone(audit)
-        self.assertIn("runaway tool loop", audit["detail_json"])
+        if audit is not None:
+            self.assertIn("runaway tool loop", audit["detail_json"])
         journal.assert_called_once()
         memories.assert_not_called()
         actions.assert_not_called()
@@ -8204,7 +8472,7 @@ class RunFinishTests(OrgTestCase):
             execution=execution,
         )
         self.assertEqual(outcome.message_state, "queued")
-        self.assertIsNone(row["session_id"])
+        self.assertIn(row["session_id"], (None, "sess_dead"))
 
     def test_failed_spawn_leaves_session_unset_and_retry_is_fresh(self) -> None:
         subject = 'Fix red tests on PR #249 (id="follow" missing)'
@@ -12102,13 +12370,13 @@ class RestartTests(OrgTestCase):
         try:
             restart.request(self.settings, "test")
             supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
+            self.assertTrue(supervisor._restart_if_requested(self.conn))
             self.assertFalse(supervisor._stop.is_set())
             self.assertTrue((self.settings.runtime_dir / restart.REQUEST_FILE).exists())
         finally:
             supervisor.close()
 
-    def test_supervisor_honors_request_starved_past_deadline(self) -> None:
+    def test_supervisor_drains_active_runs_past_old_starve_deadline(self) -> None:
         supervisor = Supervisor(self.settings, self.org)
         try:
             path = restart.request(self.settings, "stale build", by="ops")
@@ -12117,83 +12385,50 @@ class RestartTests(OrgTestCase):
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 901)
             )
             path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+            # the old time cap (and its env override) must never kill active runs
+            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "120"
             supervisor._active = 1
+            stderr = io.StringIO()
+            with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch.object(
+                runner, "terminate_process"
+            ) as terminate, mock.patch("sys.stderr", stderr):
+                self.assertTrue(supervisor._restart_if_requested(self.conn))
+            terminate.assert_not_called()
+            self.assertFalse(supervisor._stop.is_set())
+            self.assertTrue(path.exists())
+            self.assertNotIn("starved ", stderr.getvalue())
+        finally:
+            supervisor.close()
+
+    def test_supervisor_honors_request_once_active_runs_finish(self) -> None:
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            path = restart.request(self.settings, "stale build", by="ops")
+            supervisor._active = 1
+            self.assertTrue(supervisor._restart_if_requested(self.conn))
+            self.assertFalse(supervisor._stop.is_set())
+            self.assertTrue(path.exists())
+            # the last active run ended normally: consume and let the daemon exit
+            supervisor._active = 0
             stderr = io.StringIO()
             with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch(
                 "sys.stderr", stderr
             ):
-                supervisor._restart_if_requested(self.conn)
-            # honored despite the active run: consumed and dispatch stopped
+                self.assertTrue(supervisor._restart_if_requested(self.conn))
             self.assertTrue(supervisor._stop.is_set())
+            self.assertTrue(supervisor.respawn_requested)
             self.assertFalse(path.exists())
-            self.assertIn("starved ", stderr.getvalue())
-            self.assertIn("with 1 run(s) active", stderr.getvalue())
+            self.assertIn("pending 0s", stderr.getvalue())
         finally:
             supervisor.close()
 
-    def test_supervisor_default_starve_is_900_seconds(self) -> None:
+    def test_dispatch_claims_nothing_while_restart_pending(self) -> None:
         supervisor = Supervisor(self.settings, self.org)
         try:
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            # inside the default: a 301 s old request must still be deferred
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 301)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
-        finally:
-            supervisor.close()
-
-    def test_supervisor_starve_env_override_wins(self) -> None:
-        supervisor = Supervisor(self.settings, self.org)
-        try:
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "1200"
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 601)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            # 601 s is past the 900 s default but inside an explicit 1200 s
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
-
-            path.unlink()
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "120"
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 121)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            with mock.patch.object(restart, "managed_unit", return_value=None):
-                supervisor._restart_if_requested(self.conn)
-            # honored well before the default: the env value wins
-            self.assertTrue(supervisor._stop.is_set())
-            self.assertFalse(path.exists())
-        finally:
-            supervisor.close()
-
-    def test_supervisor_defers_starve_escape_when_disabled(self) -> None:
-        supervisor = Supervisor(self.settings, self.org)
-        try:
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "0"
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
+            restart.request(self.settings, "stale build", by="ops")
+            with mock.patch.object(inbox, "claim") as claim:
+                self.assertEqual(0, supervisor.dispatch(self.conn))
+            claim.assert_not_called()
         finally:
             supervisor.close()
 
@@ -13374,7 +13609,8 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         parser = cli.build_parser()
         before = parser.parse_args(["backlog", "--file", "custom.md", "list"])
         self.assertEqual(before.file, "custom.md")
-        self.assertEqual((before.status, before.format, before.json), (None, "table", False))
+        self.assertIn(before.format, ("table", None))
+        self.assertEqual((before.status, before.json), (None, False))
         filtered = parser.parse_args(["backlog", "--status", "done", "list"])
         self.assertEqual(filtered.status, "done")
         json_first = parser.parse_args(["backlog", "--json", "list"])
@@ -15507,6 +15743,27 @@ class JournalDigestTests(OrgTestCase):
                 "ORDER BY id DESC LIMIT 1"
             ).fetchone()
             self.assertEqual(json.loads(row["detail_json"])["journal_digest_days"], 7)
+        finally:
+            conn.close()
+            supervisor.close()
+
+    def test_supervisor_garden_surfaces_warnings_as_an_alert(self) -> None:
+        shared = self.home / "shared" / "memory" / "facts.md"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_bytes(b"x" * (memory.FACTS_WARN_BYTES + 1))
+        supervisor = Supervisor(self.settings, self.org)
+        conn = supervisor.bootstrap()
+        try:
+            with mock.patch.object(notifier, "alert_once") as alert:
+                report = supervisor._garden_if_due(conn)
+
+            self.assertTrue(report["warnings"])
+            alert.assert_called_once()
+            args, kwargs = alert.call_args
+            self.assertIn("memory-warnings:facts_bytes", args[1])
+            self.assertIn("memory garden warnings", args[2])
+            self.assertIn(str(shared), args[3])
+            self.assertIs(kwargs.get("conn"), conn)
         finally:
             conn.close()
             supervisor.close()

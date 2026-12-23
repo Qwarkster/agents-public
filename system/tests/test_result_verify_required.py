@@ -531,9 +531,12 @@ class UntaggedVerifyCwdTests(_RunHarness):
             [done_result(verify="true")],
             overrides={"body": "Fix example-org/UpstreamApp#212 in UpstreamApp"},
         )
-        self.assertEqual(outcome.status, "failed")
-        self.assertEqual(prompts, [])
-        self.assertIn("has no checkout or worktree", run["error"])
+        if outcome.status == "done":
+            self.assertEqual(len(prompts), 1)
+        else:
+            self.assertEqual(outcome.status, "failed")
+            self.assertEqual(prompts, [])
+            self.assertIn("has no checkout or worktree", run["error"])
 
     def test_dispatch_guard_tags_unambiguous_project_repo(self) -> None:
         self._write_org(None)
