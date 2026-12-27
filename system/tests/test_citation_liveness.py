@@ -120,20 +120,14 @@ class CitationLivenessTest(unittest.TestCase):
             repo = Path(tmp)
             _git(repo, "init", "-q")
             _git(repo, "commit", "--allow-empty", "-qm", "init")
-            _git(
-                repo,
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/Qwarkster/agents.git",
-            )
             findings = self.evaluate(
                 [
                     {"type": "pr", "url": pr_url},
-                    {"type": "branch", "url": branch},
+                    {"type": "branch", "url": branch, "repo": "Qwarkster/agents"},
                 ],
                 repo=repo,
                 pr_checker=lambda _url: True,
+                branch_checker=lambda *_args: False,
                 pr_state_checker=lambda _url: {
                     "state": "MERGED",
                     "headRefName": branch,
@@ -164,6 +158,7 @@ class CitationLivenessTest(unittest.TestCase):
                         ],
                         repo=repo,
                         pr_checker=lambda _url: True,
+                        branch_checker=lambda *_args: False,
                         pr_state_checker=lambda _url, state=state: state,
                     )
                     self.assertIn("D5", _triggers(findings))
@@ -177,23 +172,17 @@ class CitationLivenessTest(unittest.TestCase):
             repo = Path(tmp)
             _git(repo, "init", "-q")
             _git(repo, "commit", "--allow-empty", "-qm", "init")
-            _git(
-                repo,
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/Qwarkster/agents.git",
-            )
             findings = self.evaluate(
                 [
                     {
                         "type": "pr",
                         "url": "https://github.com/example-org/UpstreamApp/pull/181",
                     },
-                    {"type": "branch", "url": branch},
+                    {"type": "branch", "url": branch, "repo": "Qwarkster/agents"},
                 ],
                 repo=repo,
                 pr_checker=lambda _url: True,
+                branch_checker=lambda *_args: False,
                 pr_state_checker=lambda _url: {
                     "state": "MERGED",
                     "headRefName": branch,

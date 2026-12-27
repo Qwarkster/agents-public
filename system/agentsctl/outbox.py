@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import db, email_html, location
 from .config import ConfigError, Settings
-from .notifier import EmailConfig, load_email_config
+from .notifier import EmailConfig, load_email_config, parse_report
 
 # Bounded so an SMTP regression fails fast instead of holding a worker slot.
 NETWORK_TIMEOUT = 10.0
@@ -83,6 +83,8 @@ class OutboxItem:
     created_at: str
     sent_at: str | None
     attachments: list[str]
+    transport: str = "email"
+    next_attempt_at: str | None = None
 
 
 def _row_to_item(row) -> OutboxItem:
@@ -105,6 +107,10 @@ def _row_to_item(row) -> OutboxItem:
         created_at=row["created_at"],
         sent_at=row["sent_at"],
         attachments=[item for item in (row["attachments"] or "").split(",") if item],
+        transport=((row["transport"] if "transport" in row.keys() else None) or "email"),
+        next_attempt_at=(
+            row["next_attempt_at"] if "next_attempt_at" in row.keys() else None
+        ),
     )
 
 
@@ -222,25 +228,44 @@ def enqueue(
     references: list[str] | None = None,
     idempotency_key: str | None = None,
     attachments: list[str] | None = None,
+    transport: str = "email",
 ) -> OutboxItem | None:
     """Queue one outbound message. Returns None when email is not configured.
 
     ``idempotency_key`` makes repeated calls (e.g. a retried run) a no-op.
+    ``transport`` is ``email`` (default) or ``tailscale``; a tailscale row is
+    queued without SMTP/IMAP configuration and carries the peer name(s).
     """
-    config = load_email_config(settings)
-    if config is None:
-        return None
+    transport = (transport or "email").strip().lower()
+    if transport not in ("email", "tailscale"):
+        raise ConfigError(f"unknown outbox transport: {transport!r}")
     if idempotency_key:
         existing = conn.execute(
             "SELECT * FROM outbox WHERE idempotency_key = ?", (idempotency_key,)
         ).fetchone()
         if existing is not None:
             return _row_to_item(existing)
-    recipients = _recipients(settings, config, to)
-    if not recipients:
-        return None
-    domain = config.sender.split("@")[-1] if "@" in config.sender else "agents.local"
-    message_id = make_msgid(domain=domain)
+    send_config = None
+    sender = ""
+    message_id = ""
+    if transport == "tailscale":
+        from . import tailscale as tailscale_mod
+
+        peers = tailscale_mod.resolve_targets(settings, to)
+        recipients = [peer.name for peer in peers]
+        site = tailscale_mod.location.load(settings).name
+        sender = f"peer:{site}"
+        message_id = make_msgid(domain="agents.tailscale")
+    else:
+        send_config = load_email_config(settings)
+        if send_config is None:
+            return None
+        recipients = _recipients(settings, send_config, to)
+        if not recipients:
+            return None
+        sender = send_config.sender
+        domain = sender.split("@")[-1] if "@" in sender else "agents.local"
+        message_id = make_msgid(domain=domain)
     item_id = db.new_id("out")
     now = db.iso()
     staged = _stage_attachments(settings, item_id, attachments)
@@ -250,14 +275,14 @@ def enqueue(
             INSERT INTO outbox(
                 id, kind, agent, sender, recipients, subject, body, message_id, root_id,
                 agent_message_id, in_reply_to, refs, status, attempts, error,
-                idempotency_key, created_at, sent_at, attachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, ?, ?, NULL, ?)
+                idempotency_key, created_at, sent_at, attachments, transport
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, ?, ?, NULL, ?, ?)
             """,
             (
                 item_id,
                 kind,
                 agent,
-                config.sender,
+                sender,
                 ", ".join(recipients),
                 subject,
                 body,
@@ -269,11 +294,12 @@ def enqueue(
                 idempotency_key,
                 now,
                 ",".join(staged),
+                transport,
             ),
         )
         # Record the thread mapping up front so a reply that arrives before the
         # send completes still resolves to the right agent message.
-        if agent_message_id:
+        if agent_message_id and transport == "email":
             conn.execute(
                 "INSERT OR REPLACE INTO email_messages("
                 "message_id, thread_root_id, reply_to, agent_message_id, sender, recipient, "
@@ -283,7 +309,7 @@ def enqueue(
                     message_id,
                     root_id or agent_message_id,
                     agent_message_id,
-                    config.sender,
+                    sender,
                     ", ".join(recipients),
                     subject,
                     now,
@@ -300,6 +326,7 @@ def enqueue(
                 "agent": agent,
                 "message": agent_message_id,
                 "to": recipients,
+                "transport": transport,
                 "attachments": [Path(path).name for path in staged],
                 "subject_lint": lint_subject(subject),
             },
@@ -313,23 +340,12 @@ _TAG_RE = re.compile(r"^\s*(?:\[agents\]\s*)?(?:\[[A-Za-z0-9_-]+\]\s*)*", re.IGN
 # peer cannot tell a ping from ordinary mail (SI-013 round trip).
 _LOOPBACK_TAG_RE = re.compile(r"^\s*\[loopback\]\s*", re.IGNORECASE)
 _REPORT_STATUS_RE = re.compile(r"^status:\s*([A-Za-z_]+)\s*$", re.MULTILINE)
-_REPORT_HEAD_RE = re.compile(r"^(?:agent|status|subject|project|ticket|when):")
 
 
 def _report_status(body: str) -> str | None:
     """The event badge for a queued notification (``run_report`` carries it)."""
     match = _REPORT_STATUS_RE.search(body or "")
     return match.group(1) if match else None
-
-
-def _report_summary(body: str) -> str:
-    """Drop the ``run_report`` header so HTML does not repeat agent/status/subject."""
-    head, sep, rest = (body or "").partition("\n\n")
-    if sep and head.startswith("agent: ") and all(
-        _REPORT_HEAD_RE.match(line) for line in head.splitlines() if line.strip()
-    ):
-        return rest
-    return body or ""
 
 
 def _build(item: OutboxItem, config: EmailConfig, site: str | None = None) -> EmailMessage:
@@ -362,11 +378,16 @@ def _build(item: OutboxItem, config: EmailConfig, site: str | None = None) -> Em
         references.append(item.in_reply_to)
     if references:
         message["References"] = " ".join(references)
+    report = parse_report(item.body)
     text, html = email_html.render(
         agent=item.agent,
         status=_report_status(item.body) or item.kind,
         subject=item.subject,
-        summary=_report_summary(item.body),
+        summary=report["summary"],
+        questions=report["questions"],
+        recommendation=report["recommendation"],
+        artifacts=report["artifacts"],
+        action=report["action"],
         message_id=item.agent_message_id,
         created_at=item.created_at,
     )
@@ -468,7 +489,8 @@ def recover_stale(conn, *, max_age_seconds: int = 300) -> dict:
         status = "failed" if int(row["attempts"] or 0) >= MAX_ATTEMPTS else "queued"
         error = "interrupted while sending (supervisor restart)"
         conn.execute(
-            "UPDATE outbox SET status = ?, error = ?, sending_at = NULL WHERE id = ?",
+            "UPDATE outbox SET status = ?, error = ?, sending_at = NULL, "
+            "next_attempt_at = NULL WHERE id = ?",
             (status, error, row["id"]),
         )
         if row["agent_message_id"]:
@@ -483,21 +505,42 @@ def recover_stale(conn, *, max_age_seconds: int = 300) -> dict:
 
 
 def drain(conn, settings: Settings, *, limit: int = 20) -> dict:
-    """Send every queued item. Called by the supervisor each loop."""
+    """Send every due queued item. Called by the supervisor each loop."""
+    from . import tailscale as tailscale_mod
+
     config = load_email_config(settings)
-    if config is None:
+    tailscale_on = tailscale_mod.enabled(settings)
+    if config is None and not tailscale_on:
         return {"configured": False, "sent": 0, "failed": 0, "items": []}
     rows = conn.execute(
-        "SELECT * FROM outbox WHERE status = 'queued' ORDER BY created_at LIMIT ?", (max(1, limit),)
+        "SELECT * FROM outbox WHERE status = 'queued' AND"
+        " (next_attempt_at IS NULL OR next_attempt_at <= ?)"
+        " ORDER BY created_at LIMIT ?",
+        (db.iso(), max(1, limit)),
     ).fetchall()
     sent = failed = 0
     items = []
     for row in rows:
         item = _row_to_item(row)
-        ok = deliver(conn, settings, item, config=config)
+        if item.transport == "tailscale":
+            if not tailscale_on:
+                continue
+            ok = tailscale_mod.deliver(conn, settings, item)
+        else:
+            if config is None:
+                continue
+            ok = deliver(conn, settings, item, config=config)
         sent += 1 if ok else 0
         failed += 0 if ok else 1
-        items.append({"id": item.id, "kind": item.kind, "subject": item.subject, "sent": ok})
+        items.append(
+            {
+                "id": item.id,
+                "kind": item.kind,
+                "subject": item.subject,
+                "transport": item.transport,
+                "sent": ok,
+            }
+        )
     return {"configured": True, "sent": sent, "failed": failed, "items": items}
 
 
@@ -506,7 +549,7 @@ def retry(conn, settings: Settings, item_id: str) -> OutboxItem | None:
     if row is None:
         return None
     conn.execute(
-        "UPDATE outbox SET status = 'queued', attempts = 0, error = NULL, sending_at = NULL WHERE id = ?",
+        "UPDATE outbox SET status = 'queued', attempts = 0, error = NULL, sending_at = NULL, next_attempt_at = NULL WHERE id = ?",
         (row["id"],),
     )
     if row["agent_message_id"]:
@@ -533,13 +576,21 @@ def cancel(conn, item_id: str) -> bool:
     return True
 
 
-def list_items(conn, *, status: str | None = None, limit: int = 50) -> list[OutboxItem]:
+def list_items(
+    conn, *, status: str | None = None, transport: str | None = None, limit: int = 50
+) -> list[OutboxItem]:
     query = "SELECT * FROM outbox"
     params: list = []
+    clauses: list[str] = []
     if status:
         states = [state.strip() for state in status.split(",") if state.strip()]
-        query += f" WHERE status IN ({','.join('?' for _ in states)})"
+        clauses.append(f"status IN ({','.join('?' for _ in states)})")
         params.extend(states)
+    if transport:
+        clauses.append("transport = ?")
+        params.append(transport.strip().lower())
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY created_at DESC LIMIT ?"
     params.append(limit)
     return [_row_to_item(row) for row in conn.execute(query, params).fetchall()]
@@ -547,9 +598,17 @@ def list_items(conn, *, status: str | None = None, limit: int = 50) -> list[Outb
 
 def describe(settings: Settings) -> dict:
     config = load_email_config(settings)
+    try:
+        from . import tailscale as tailscale_mod
+
+        tailscale_on = tailscale_mod.enabled(settings)
+    except Exception:
+        tailscale_on = False
     return {
-        "configured": config is not None,
+        "configured": config is not None or tailscale_on,
         "sender": config.sender if config else None,
         "default_recipients": list(config.recipients) if config else [],
         "max_attempts": MAX_ATTEMPTS,
+        "email_configured": config is not None,
+        "tailscale_enabled": tailscale_on,
     }

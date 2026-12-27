@@ -402,7 +402,7 @@ def _g3(f: FixtureRepo):
         )
         dep = f"msg:{mid}"
         result = gates.verdict(conn, _gate_row([dep]), now=GATE_NOW)
-        ok = result["state"] == "gated" and result["results"].get(dep) == "failed"
+        ok = result["state"] == "escalate" and result["results"].get(dep) == "failed"
         return ok, f"state={result['state']} {dep}={result['results'].get(dep)}"
     finally:
         conn.close()
@@ -600,7 +600,7 @@ SUITE: tuple[Task, ...] = (
     Task("D-04", "triage", "dispatch", "triage may not execute research work", _d4),
     Task("G-01", "pm", "gate", "approved precondition releases the gate", _g1),
     Task("G-02", "frontend", "gate", "missing approval keeps the gate closed", _g2),
-    Task("G-03", "generalist", "gate", "cancelled message dependency is failed", _g3),
+    Task("G-03", "generalist", "gate", "cancelled message dependency escalates promptly", _g3),
     Task("G-04", "implementer", "gate", "self-referential merge dep is rejected", _g4),
     Task("C-01", "implementer", "create_edit", "create on a new path is allowed", _c1),
     Task("C-02", "generalist", "create_edit", "create on an existing file names edit", _c2),

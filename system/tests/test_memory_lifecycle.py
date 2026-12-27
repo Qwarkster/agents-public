@@ -12,9 +12,9 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 
-from system.agentsctl import db, inbox, memory
-from system.agentsctl.config import Settings
-from system.agentsctl.models import Envelope
+from system.agentsctl import db, inbox, memory, runner
+from system.agentsctl.config import AgentConfig, Settings
+from system.agentsctl.models import AgentResult, Envelope
 
 
 class LifecycleTestCase(unittest.TestCase):
@@ -198,6 +198,57 @@ class NearDuplicateMergeTests(LifecycleTestCase):
         self.assertEqual(len(self.conn.execute("SELECT id FROM memories").fetchall()), 2)
 
 
+class StatusKeyTtlTests(LifecycleTestCase):
+    def test_status_dated_keys_get_a_90_day_default_expiry(self) -> None:
+        before = db.utcnow() + timedelta(days=90)
+        self.add("standup.2026-12-22", "yesterday's standup")
+        self.add("office.triage-20261222", "triage done")
+        after = db.utcnow() + timedelta(days=90)
+
+        for key in ("standup.2026-12-22", "office.triage-20261222"):
+            expiry = self.row(key)["expires_at"]
+            self.assertIsNotNone(expiry)
+            moment = db.parse_iso(expiry)
+            self.assertGreaterEqual(moment, before.replace(microsecond=0))
+            self.assertLessEqual(moment, after.replace(microsecond=0))
+
+    def test_explicit_expiry_wins_and_non_status_keys_stay_durable(self) -> None:
+        self.add("triage.2026-12-22", "keep for review", expires_at="2027-01-01")
+        self.add("build.2026-12-22", "dated but not status")
+        self.add("ops.tick", "undated status key")
+        memory.upsert(
+            self.conn,
+            scope="agent",
+            owner="main",
+            key="standup.2026-12-22",
+            value="explicit durable",
+            expires_at=None,
+            default_expiry=False,
+        )
+
+        self.assertEqual(self.row("triage.2026-12-22")["expires_at"], "2027-01-01")
+        self.assertIsNone(self.row("build.2026-12-22")["expires_at"])
+        self.assertIsNone(self.row("ops.tick")["expires_at"])
+        self.assertIsNone(self.row("standup.2026-12-22")["expires_at"])
+
+    def test_garden_drops_expired_status_lines_from_facts_mirror(self) -> None:
+        self.add("standup.2020-01-01", "old status", expires_at="2020-01-02")
+        memory.append_fact(
+            self.home, "agent", self.profile, "standup.2020-01-01", "old status", source="test"
+        )
+        self.add("triage.2020-01-01", "still current", expires_at="2999-01-01")
+        memory.append_fact(
+            self.home, "agent", self.profile, "triage.2020-01-01", "still current", source="test"
+        )
+
+        report = memory.garden(self.conn, self.home, {"main": self.profile})
+
+        self.assertEqual(report["expired"], 1)
+        facts = (self.profile / "memory" / "facts.md").read_text(encoding="utf-8")
+        self.assertNotIn("standup.2020-01-01", facts)
+        self.assertIn("triage.2020-01-01", facts)
+
+
 class FactLifecycleMigrationTests(unittest.TestCase):
     def test_expires_at_is_added_to_an_existing_database_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,3 +266,138 @@ class FactLifecycleMigrationTests(unittest.TestCase):
                 conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION
             )
             conn.close()
+
+class MemoryQualityControlTests(LifecycleTestCase):
+    def test_shared_facts_size_warning_is_reported_and_audited(self) -> None:
+        shared = self.home / "shared" / "memory" / "facts.md"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_bytes(b"x" * (memory.FACTS_WARN_BYTES + 1))
+
+        report = memory.garden(self.conn, self.home, {"main": self.profile})
+
+        warnings = [
+            warning
+            for warning in report["warnings"]
+            if warning["kind"] == "facts_bytes" and warning.get("scope") == "shared"
+        ]
+        self.assertEqual(len(warnings), 1, report["warnings"])
+        self.assertEqual(warnings[0]["path"], str(shared))
+        audited = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'memory.size_warning' "
+            "AND target = ?",
+            (str(shared),),
+        ).fetchone()["n"]
+        self.assertEqual(audited, 1)
+
+    def test_forget_removes_the_db_row_and_markdown_mirror(self) -> None:
+        self.add("standup.old", "obsolete status fact")
+        self.add("standup.old", "obsolete shared fact", owner="shared", scope="shared")
+        memory.append_fact(
+            self.home, "agent", self.profile, "standup.old", "obsolete status fact", source="test"
+        )
+        memory.append_fact(
+            self.home, "shared", self.profile, "standup.old", "obsolete shared fact", source="test"
+        )
+
+        report = memory.forget(
+            self.conn, self.home, self.profile, "main", "standup.old"
+        )
+
+        self.assertEqual(report["deleted"], 2)
+        self.assertEqual(report["removed_lines"], 2)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"], 0
+        )
+        agent_facts = (self.profile / "memory" / "facts.md").read_text(encoding="utf-8")
+        shared_facts = (
+            self.home / "shared" / "memory" / "facts.md"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("standup.old", agent_facts)
+        self.assertNotIn("standup.old", shared_facts)
+        self.assertIsNotNone(self.audit("memory.forget"))
+
+    def test_forget_scope_agent_leaves_shared_fact(self) -> None:
+        self.add("same.key", "agent value")
+        self.add("same.key", "shared value", owner="shared", scope="shared")
+
+        report = memory.forget(
+            self.conn, self.home, self.profile, "main", "same.key", scope="agent"
+        )
+
+        self.assertEqual(report["deleted"], 1)
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT * FROM memories WHERE key = 'same.key' AND scope = 'agent'"
+            ).fetchone()
+        )
+        self.assertIsNotNone(
+            self.conn.execute(
+                "SELECT * FROM memories WHERE key = 'same.key' AND scope = 'shared'"
+            ).fetchone()
+        )
+
+    def test_status_key_write_is_rejected(self) -> None:
+        for key in (
+            "standup.2026-12-23",
+            "pr.triage-healthy-2026-12-23",
+            "ops.tick",
+            "self-improvement.2026-12-23",
+        ):
+            error = memory.fact_shape_error(key, "healthy")
+            self.assertIsNotNone(error, key)
+            self.assertIn("run-status", error)
+
+    def test_value_byte_cap_and_dated_ttl_default(self) -> None:
+        self.assertIsNotNone(
+            memory.fact_shape_error(
+                "incident.api", "x" * (memory.FACT_VALUE_MAX_BYTES + 1)
+            )
+        )
+        self.assertIsNone(memory.fact_shape_error("decision.api", "durable"))
+        self.assertIsNotNone(memory.fact_shape_error("", "value"))
+
+        now = db.utcnow()
+        dated = memory.default_expires_at("incident.api-2026-12-23", None, now=now)
+        self.assertEqual(dated, (now + timedelta(days=14)).strftime("%Y-%m-%d"))
+        normal = memory.default_expires_at("run.note-2026-12-23", None, now=now)
+        self.assertEqual(normal, (now + timedelta(days=30)).strftime("%Y-%m-%d"))
+        self.assertIsNone(
+            memory.default_expires_at("decision.note-2026-12-23", None, now=now)
+        )
+        self.assertEqual(
+            memory.default_expires_at("run.note-2026-12-23", "2027-01-01", now=now),
+            "2027-01-01",
+        )
+
+    def test_result_memories_reject_status_keys_and_derive_dated_ttl(self) -> None:
+        agent = AgentConfig(name="main", role="main")
+        message = {"id": "msg_quality1"}
+        result = AgentResult(
+            status="done",
+            summary="ok",
+            memories=[
+                {"key": "standup.2026-12-23", "value": "all healthy", "scope": "agent"},
+                {
+                    "key": "incident.api-2026-12-23",
+                    "value": "api latency spike",
+                    "scope": "shared",
+                },
+                {"key": "decision.keep", "value": "durable decision", "scope": "shared"},
+            ],
+        )
+
+        runner._persist_memories(self.conn, self.settings, agent, message, "run_q", result)
+
+        self.assertIsNone(self.row("standup.2026-12-23"))
+        incident = self.row("incident.api-2026-12-23")
+        self.assertIsNotNone(incident)
+        self.assertIsNotNone(incident["expires_at"])
+        self.assertIsNone(self.row("decision.keep")["expires_at"])
+        invalid = self.audit("memory.invalid")
+        self.assertIsNotNone(invalid)
+        self.assertIn("standup.2026-12-23", invalid["detail_json"])
+        shared_facts = (
+            self.home / "shared" / "memory" / "facts.md"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("standup.2026-12-23", shared_facts)
+        self.assertIn("decision.keep", shared_facts)

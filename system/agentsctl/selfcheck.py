@@ -14,9 +14,11 @@ Checks:
 ``checkout``     expected branch, no detached HEAD, no merge conflicts, no code drift
 ``backlog``      dead/failed messages and the queued depth stay under thresholds
 ``actions-policy`` no project workflow carries a non-release GitHub Actions trigger
-``doc-drift``    documented budget caps and schedule cadence match ``org.json``
+``doc-drift``    documented budget caps and schedule cadence match the schedule store
 ``routing-warn`` report the 7d ``action.routing_warn`` count and top pairs
                  (warn-only; nonzero is shown with a ``WARN`` prefix)
+``memory-warnings`` latest ``memory.garden`` size warnings (warn-only; shown
+                 with a ``WARN`` prefix so they do not stay audit-only)
 ``liveness``     (``selfcheck --liveness``) each prompt-enrichment knob has a
                  nonzero count in the recent prompt assemblies, so a silently
                  disabled or inert knob fails instead of reporting zero quietly
@@ -51,6 +53,7 @@ from . import (
     notifier,
     panel_drift,
     restart as restart_mod,
+    schedule_store,
     stop_policy,
     trace as trace_store,
     version_pin,
@@ -432,7 +435,7 @@ def _check_office_registry(settings: Settings) -> dict:
 
 
 SELF_IMPROVEMENT_DOC = Path("org") / "SELF-IMPROVEMENT.md"
-SELF_IMPROVEMENT_SCHEDULE = "sched_self_improvement"
+SELF_IMPROVEMENT_SCHEDULE = schedule_store.SELF_IMPROVEMENT_SCHEDULE
 
 # The doc states the tick cadence as `every: 4h` in code and "every 4 hours" in
 # prose, and the budget cap as the `--max-tokens`/`--override-tokens` flags of
@@ -457,14 +460,9 @@ def _human_minutes(minutes: int) -> str:
 
 
 def _live_schedule(settings: Settings) -> dict | None:
-    try:
-        data = json.loads(Path(settings.org_config_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    for schedule in data.get("schedules") or []:
-        if isinstance(schedule, dict) and schedule.get("id") == SELF_IMPROVEMENT_SCHEDULE:
-            return schedule
-    return None
+    return schedule_store.find_raw_schedule(
+        settings.org_config_path, SELF_IMPROVEMENT_SCHEDULE
+    )
 
 
 def _check_doc_drift(settings: Settings) -> dict:
@@ -491,11 +489,18 @@ def _check_doc_drift(settings: Settings) -> dict:
         )
 
     live_every = _as_minutes(str(schedule.get("every") or ""))
+    required_every = schedule_store.SELF_IMPROVEMENT_EVERY_MINUTES
     live_caps: dict[str, int] = {}
     for kind, value in _DOC_CAP_FLAG.findall(str(schedule.get("guard") or "")):
         live_caps[kind] = int(value.replace("_", ""))
 
     problems: list[str] = []
+    if live_every != required_every:
+        actual = f"every {_human_minutes(live_every)}" if live_every is not None else "no every cadence"
+        problems.append(
+            f"registry {actual} != required every {schedule_store.SELF_IMPROVEMENT_EVERY} "
+            "(human directive msg_17978021467096c23b5)"
+        )
     for number, line in enumerate(lines, start=1):
         for match in _DOC_EVERY_CODE.finditer(line):
             raw = f"{match.group(1)}{match.group(2)}"
@@ -527,7 +532,12 @@ def _check_doc_drift(settings: Settings) -> dict:
                 )
 
     if problems:
-        return _check("doc-drift", False, "; ".join(problems))
+        detail = "; ".join(problems)
+        if live_caps:
+            detail += " (registry: " + ", ".join(
+                f"--{kind}-tokens {value}" for kind, value in sorted(live_caps.items())
+            ) + ")"
+        return _check("doc-drift", False, detail)
     if live_every is None and not live_caps:
         return _check("doc-drift", None, "skipped: registry has no cadence or cap to compare")
     compared = [f"every {_human_minutes(live_every)}"] if live_every else []
@@ -653,6 +663,38 @@ def routing_warn_report(
     finally:
         if own_conn and conn is not None:
             conn.close()
+
+
+def _check_memory_warnings(settings: Settings, conn) -> dict:
+    """Surface the latest garden size warnings outside the audit row (warn-only)."""
+    if conn is None:
+        return _check("memory-warnings", None, "skipped: no database")
+    try:
+        row = conn.execute(
+            "SELECT detail_json FROM audit WHERE action = 'memory.garden' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    except Exception as exc:  # a broken audit read must not fail health
+        return _check("memory-warnings", None, f"skipped: {exc}")
+    if row is None:
+        return _check("memory-warnings", None, "skipped: no memory.garden report yet")
+    try:
+        report = json.loads(row["detail_json"] or "{}")
+    except (TypeError, ValueError):
+        return _check("memory-warnings", None, "skipped: latest memory.garden report unreadable")
+    warnings = report.get("warnings") if isinstance(report, dict) else None
+    if not isinstance(warnings, list) or not warnings:
+        return _check("memory-warnings", True, "no garden warnings")
+    parts: list[str] = []
+    for warning in warnings:
+        if not isinstance(warning, dict):
+            continue
+        kind = str(warning.get("kind") or "warning")
+        where = warning.get("path") or f"{warning.get('rows')} rows"
+        limit = warning.get("limit")
+        parts.append(f"{kind} {where} > {limit}" if limit is not None else f"{kind} {where}")
+    detail = "; ".join(parts) or f"{len(warnings)} garden warning(s)"
+    return _check("memory-warnings", True, "WARN " + detail)
 
 
 def _check_routing_warn(settings: Settings, conn) -> dict:
@@ -1097,6 +1139,7 @@ def verify(
         checks.append(_check_actions_policy(settings))
         checks.append(_check_office_registry(settings))
         checks.append(_check_doc_drift(settings))
+        checks.append(_check_memory_warnings(settings, conn))
         checks.append(_check_routing_warn(settings, conn))
         prior_failures = _prior_failing_checks(settings)
         for check in checks:

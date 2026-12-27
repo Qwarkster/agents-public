@@ -223,8 +223,12 @@ def send(
     agent: str = "ops",
     name: str | None = None,
     chunk_bytes: int | None = None,
+    transport: str = "email",
 ) -> dict:
     """Queue a manifest and its base64 chunks through the normal outbox."""
+    transport = (transport or "email").strip().lower()
+    if transport not in ("email", "tailscale"):
+        raise SnapshotError(f"unknown snapshot transport: {transport!r}")
     source = Path(source_path).expanduser()
     if not source.is_file():
         raise SnapshotError(f"snapshot file not found: {source_path}")
@@ -234,7 +238,18 @@ def send(
     if size > MAX_SNAPSHOT_BYTES:
         raise SnapshotError(f"snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes")
     site = location.load(settings)
-    peer_name, peer_address = _resolve_peer(site, to)
+    if transport == "tailscale":
+        from . import tailscale as tailscale_mod
+
+        try:
+            peer = tailscale_mod.resolve_peer(settings, to)
+        except Exception as exc:
+            raise SnapshotError(str(exc)) from exc
+        peer_name, peer_address = peer.name, peer.host
+        recipient = peer_name
+    else:
+        peer_name, peer_address = _resolve_peer(site, to)
+        recipient = peer_address
     if peer_name == site.name:
         raise SnapshotError("snapshot destination must be another site")
     chunk_size = _chunk_size(settings, chunk_bytes)
@@ -300,7 +315,8 @@ def send(
             agent=agent,
             subject=f"snapshot {snapshot_id} manifest",
             body=body_note + f"chunks: {len(chunks)}\n",
-            to=[peer_address],
+            to=[recipient],
+            transport=transport,
             idempotency_key=f"snapshot:{snapshot_id}:manifest",
             attachments=[str(manifest_path)],
         )
@@ -337,7 +353,8 @@ def send(
                     agent=agent,
                     subject=f"snapshot {snapshot_id} chunk {entry['index']}/{len(chunks)}",
                     body=body_note + f"chunk: {entry['index']} of {len(chunks)}\n",
-                    to=[peer_address],
+                    to=[recipient],
+                    transport=transport,
                     idempotency_key=f"snapshot:{snapshot_id}:chunk:{entry['index']}",
                     attachments=[str(part_path)],
                 )
@@ -361,6 +378,7 @@ def send(
             "chunks": len(chunks),
             "chunk_size": chunk_size,
             "outbox": outbox_ids,
+            "transport": transport,
         },
     )
     return {
@@ -372,6 +390,7 @@ def send(
         "sha256": digest,
         "chunks": len(chunks),
         "chunk_size": chunk_size,
+        "transport": transport,
         "outbox": outbox_ids,
     }
 
@@ -717,17 +736,32 @@ def ingest_inbound(conn, settings: Settings, parsed: dict) -> dict:
         return reject("snapshot message must contain exactly one snapshot part")
     if parsed.get("attachment_parts"):
         return reject("snapshot message must not include other attachments")
-    try:
-        site = location.load(settings)
-    except location.LocationError as exc:
-        return reject(str(exc))
-    sender = (parsed.get("sender") or "").lower()
-    if sender not in set(site.peers.values()):
-        return reject("snapshot sender is not a configured peer")
-    if parsed.get("origin_site") is None:
-        return reject("snapshot sender is not a configured peer")
-    if parsed.get("auth_ok") is not True:
-        return reject("peer snapshot failed email authentication")
+    if parsed.get("transport") == "tailscale":
+        # The tailscale listener already authenticated the peer secret; verify
+        # again defensively and never require SMTP/IMAP configuration.
+        origin = parsed.get("origin_site")
+        try:
+            from . import tailscale as tailscale_mod
+
+            peer = tailscale_mod.load_peers(settings).get(str(origin or "").lower())
+        except Exception as exc:
+            return reject(str(exc))
+        if peer is None or not peer.enabled or peer.host != (parsed.get("sender") or ""):
+            return reject("snapshot sender is not a configured tailscale peer")
+        if parsed.get("auth_ok") is not True:
+            return reject("peer snapshot failed peer authentication")
+    else:
+        try:
+            site = location.load(settings)
+        except location.LocationError as exc:
+            return reject(str(exc))
+        sender = (parsed.get("sender") or "").lower()
+        if sender not in set(site.peers.values()):
+            return reject("snapshot sender is not a configured peer")
+        if parsed.get("origin_site") is None:
+            return reject("snapshot sender is not a configured peer")
+        if parsed.get("auth_ok") is not True:
+            return reject("peer snapshot failed email authentication")
     part = parts[0]
     payload = part.get("payload") or b""
     if len(payload) > attachments.MAX_FILE_BYTES:

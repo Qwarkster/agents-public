@@ -6,7 +6,12 @@ only keys, counts and a hashed control sample: fact values, summaries, message
 bodies and prompt text never enter the file. Nothing here changes the prompt.
 
 Stages: ``memory_value_ranking`` (SI-247), ``repo_map_relevance`` (SI-237),
-``memory_injection_attribution`` (SI-145) and ``verify_feedback`` (SI-229).
+``memory_injection_attribution`` (SI-145), ``verify_feedback`` (SI-229),
+``guard_engine_v2`` (Track 3 guard engine shadow comparison, keys only) and
+``prompt_builder_v2`` (Track 3 prompt builder baseline-vs-v2 hashes, no text) and
+``runner_stages_v2`` (Track 3 runner stage legacy-vs-v2 decision hashes, no values)
+and ``panel_static_v2`` (Track 4 split panel shell/assets equivalence hashes, no HTML) and
+``metrics_v2`` (Track 4 legacy-vs-v2 metrics snapshot digests, no metric values).
 The memory_search keys-only log (``memory_search.jsonl``) feeds later-recall
 scoring alongside shadow rows and memory DB updates.
 """
@@ -23,11 +28,23 @@ STAGE_MEMORY_VALUE_RANKING = "memory_value_ranking"
 STAGE_REPO_MAP_RELEVANCE = "repo_map_relevance"
 STAGE_MEMORY_INJECTION_ATTRIBUTION = "memory_injection_attribution"
 STAGE_VERIFY_FEEDBACK = "verify_feedback"
+STAGE_GUARD_ENGINE_V2 = "guard_engine_v2"
+STAGE_PROMPT_BUILDER_V2 = "prompt_builder_v2"
+STAGE_RUNNER_STAGES_V2 = "runner_stages_v2"
+STAGE_EXPANSION_PROFILE = "expansion_profile"
+STAGE_METRICS_V2 = "metrics_v2"
+STAGE_PANEL_STATIC_V2 = "panel_static_v2"
 KNOWN_STAGES = (
     STAGE_MEMORY_VALUE_RANKING,
     STAGE_REPO_MAP_RELEVANCE,
     STAGE_MEMORY_INJECTION_ATTRIBUTION,
     STAGE_VERIFY_FEEDBACK,
+    STAGE_GUARD_ENGINE_V2,
+    STAGE_PROMPT_BUILDER_V2,
+    STAGE_RUNNER_STAGES_V2,
+    STAGE_EXPANSION_PROFILE,
+    STAGE_METRICS_V2,
+    STAGE_PANEL_STATIC_V2,
 )
 # Memory stages whose later recall/re-teach is scored from memory_search and
 # next-session traces (SI-249).

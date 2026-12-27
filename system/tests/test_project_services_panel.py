@@ -460,6 +460,94 @@ class ProjectServicesPureTests(unittest.TestCase):
         self.assertTrue(report["hasEmpty"])
         self.assertFalse(report["stillLoading"])
 
+    def test_projects_without_installed_services_are_hidden(self) -> None:
+        report = self._run(
+            "nextResponse = { site: 'home', projects: {\n"
+            "  agents: { project: 'agents', controllable: true, services: [] },\n"
+            "  labyrinth: { project: 'labyrinth', controllable: true, services: [\n"
+            "    { id: 'labyrinth-web', unit: 'labyrinth-web.service', status: 'inactive',\n"
+            "      load_state: 'loaded', detail: null, controllable: true } ] },\n"
+            "  minecraft: { project: 'minecraft', controllable: true, services: [\n"
+            "    { id: 'minecraft', unit: 'minecraft.service', status: 'failed',\n"
+            "      load_state: 'loaded', detail: 'unit is failed', controllable: true } ] },\n"
+            "  showcase: { project: 'showcase', controllable: true, services: [\n"
+            "    { id: 'showcase', unit: 'showcase.service', status: 'active',\n"
+            "      load_state: 'loaded', detail: null, controllable: true } ] },\n"
+            "  'upstream-app-home': { project: 'upstream-app-home', site: 'office',\n"
+            "    controllable: false, services: [\n"
+            "      { id: 'up', unit: 'up.service', status: 'active',\n"
+            "        load_state: 'loaded', detail: null, controllable: false } ] } } };\n"
+            "await loadProjectServices();\n"
+            "const html = box.innerHTML;\n"
+            "const buttons = html.match(/<button[^>]*data-ps-action[^>]*>/g) || [];\n"
+            "console.log(JSON.stringify({ html,\n"
+            "  projects: (html.match(/class=\"ps-project\"/g) || []).length,\n"
+            "  slugs: (html.match(/data-project=\"[^\"]+\"/g) || []),\n"
+            "  failedPill: html.includes('ps-pill failed'),\n"
+            "  disabled: buttons.filter((b) => b.includes('disabled')).length,\n"
+            "  buttons: buttons.length }));\n")
+        self.assertEqual(report["projects"], 4)
+        self.assertIn('data-project="labyrinth"', report["html"])
+        self.assertIn('data-project="minecraft"', report["html"])
+        self.assertIn('data-project="showcase"', report["html"])
+        self.assertIn('data-project="upstream-app-home"', report["html"])
+        self.assertNotIn('data-project="agents"', report["html"])
+        self.assertTrue(report["failedPill"])
+        self.assertEqual(report["buttons"], 12)
+        self.assertEqual(report["disabled"], 3)
+
+    def test_not_found_services_are_hidden_and_do_not_keep_projects(self) -> None:
+        report = self._run(
+            "nextResponse = { projects: {\n"
+            "  gone: { project: 'gone', controllable: true, services: [\n"
+            "    { id: 'gone-web', unit: 'gone-web.service', status: 'unknown',\n"
+            "      load_state: 'not-found', detail: 'unit not found', controllable: true } ] },\n"
+            "  detailonly: { project: 'detailonly', controllable: true, services: [\n"
+            "    { id: 'gone-worker', unit: 'gone-worker.service', status: 'unknown',\n"
+            "      detail: 'Unit not found: gone-worker.service', controllable: true } ] },\n"
+            "  mixed: { project: 'mixed', controllable: true, services: [\n"
+            "    { id: 'mixed-gone', unit: 'mixed-gone.service', status: 'unknown',\n"
+            "      load_state: 'not-found', detail: 'unit not found', controllable: true },\n"
+            "    { id: 'mixed-live', unit: 'mixed-live.service', status: 'active',\n"
+            "      load_state: 'loaded', detail: null, controllable: true } ] } } };\n"
+            "await loadProjectServices();\n"
+            "const html = box.innerHTML;\n"
+            "console.log(JSON.stringify({ html,\n"
+            "  projects: (html.match(/class=\"ps-project\"/g) || []).length,\n"
+            "  rows: (html.match(/class=\"ps-service\"/g) || []).length,\n"
+            "  gone: html.includes('data-project=\"gone\"'),\n"
+            "  detailonly: html.includes('data-project=\"detailonly\"'),\n"
+            "  mixed: html.includes('data-project=\"mixed\"'),\n"
+            "  mixedGone: html.includes('mixed/mixed-gone') }));\n")
+        self.assertEqual(report["projects"], 1)
+        self.assertEqual(report["rows"], 1)
+        self.assertFalse(report["gone"])
+        self.assertFalse(report["detailonly"])
+        self.assertTrue(report["mixed"])
+        self.assertFalse(report["mixedGone"])
+
+    def test_empty_state_when_no_project_has_installed_services(self) -> None:
+        report = self._run(
+            "nextResponse = { projects: {\n"
+            "  agents: { project: 'agents', controllable: true, services: [] },\n"
+            "  gone: { project: 'gone', controllable: true, services: [\n"
+            "    { id: 'gone-web', unit: 'gone-web.service', status: 'unknown',\n"
+            "      load_state: 'not-found', detail: 'unit not found', controllable: true } ] } } };\n"
+            "await loadProjectServices();\n"
+            "const html = box.innerHTML;\n"
+            "console.log(JSON.stringify({ html,\n"
+            "  projects: (html.match(/class=\"ps-project\"/g) || []).length,\n"
+            "  empty: html.includes('No installed project services'),\n"
+            "  configured: html.includes('No projects configured') }));\n")
+        self.assertEqual(report["projects"], 0)
+        self.assertTrue(report["empty"])
+        self.assertFalse(report["configured"])
+
+    def test_split_panel_views_mirrors_the_pure_block(self) -> None:
+        views = (INDEX.parent / "panel" / "panel-views.js").read_text(encoding="utf-8")
+        self.assertEqual(_block(views, PURE_START, PURE_END),
+                         _block(_html(), PURE_START, PURE_END))
+
     def test_status_pill_classes_are_defined_in_the_stylesheet(self) -> None:
         report = self._run(
             self.PAYLOAD +

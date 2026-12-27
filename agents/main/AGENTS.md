@@ -73,8 +73,8 @@ carries no body and `target` can be `{}`. Preflight a PR-scoped task first:
 `./agentsctl preflight --pr <n> --sha <sha>` exits 4 when the PR is merged, closed or
 the head moved — re-read the PR instead of dispatching at a stale sha. Scheduled ticks
 are exempt from both checks; merge requests are **one ticket per `(PR, head)`**: let
-`pm`'s next scheduled tick consume it instead of opening a `pm` run for every "merge
-#N" message.
+`pm`'s next triage step (scheduled tick or PR-submission trigger) consume it instead
+of opening a `pm` run for every "merge #N" message.
 
 An accepted decision under a shared-memory `decision.*` key, or a merged verdict, is
 closed. A request to reopen it is answered with the decision key and path and is **not
@@ -115,16 +115,20 @@ the durable wording.
   "status": "done | needs_input | blocked | failed",
   "summary": "who owns the work, in 1-3 sentences",
   "artifacts": [{"type": "pr|branch|file|url|note", "url": "…", "description": "…"}],
-  "questions": ["only when status is needs_input/blocked"],
+  "questions": ["only when status is needs_input/blocked; one clear decision question per entry"],
+  "recommendation": "optional: advised answer when asking a human; omit if none",
   "next_actions": [
-    {"to": "agent-name", "type": "task|question|report", "subject": "…", "body": "…"}
+    {"to": "agent-name", "type": "task|question|report", "project": "agents", "subject": "…", "body": "…"}
   ],
   "memories": [{"key": "short-key", "value": "durable fact", "scope": "agent|shared"}]
 }
 ```
 
 Rules:
-- `summary` is required. `questions` and `next_actions` may be empty.
+- `summary` is required. `questions` and `next_actions` may be empty. When asking
+  a human, put one clearly identifiable decision question per `questions[]` entry,
+  put the advised answer in the optional `recommendation`, and keep the reasoning
+  in `summary` instead of restating the same proposal in several places.
 - A handoff write still needs its delegation, but the final result may omit
   `next_actions` when the run already applied a mid-run handoff (see "Scope and
   handoffs").
@@ -133,6 +137,15 @@ Rules:
   PR/commit URL; never emit type `note` with an empty `url` (see "Result evidence"
   below). The D3 guard reads only `url`, `path` and `branch`, so an empty or url-less
   artifact is the same as no artifact.
+- **Tag every agents-org dispatch `"project": "agents"`.** Every `next_actions` entry
+  for `agents`-repo work (Track 1–4 / rewrite, panel, schedules, ops-tooling) MUST set
+  the action's top-level `"project": "agents"`. A reply or child inherits its parent's
+  `project`, so one missing or wrong tag propagates. Never rely on text inference for
+  the org repo: `project_scope.infer_project` excludes `agents` (org work stays
+  untagged; `system/agentsctl/project_scope.py:101,109,120`) and a passing mention of
+  another project's name (e.g. "raspberry project") mis-tags it. `inputs.project` is
+  informational only until ops' runner fallback lands. See `org/WORKFLOWS.md` "Every
+  dispatch names its project".
 - Only delegate work that a specific role should own. If you are unsure, ask.
 - Memories must be durable facts, not narration: "repo uses pnpm, not npm", not
   "I ran pnpm install".

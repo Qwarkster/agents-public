@@ -50,29 +50,29 @@ INDEX = os.environ.get("PANEL_INDEX") or os.path.join(
 _REST = {"queue": "w3", "backlog": "w3", "active": "w3", "inbox": "w3",
          "outbox": "w3", "artifacts": "w3", "prs": "w3", "projects": "w3",
          "metrics": "w3", "history": "w3", "logs": "w3", "compose": "w3"}
-SEED_MAIN = {"rev": 2, "placement": dict(_REST, follow="w1", result="w2",
+SEED_MAIN = {"rev": 2, "placement": dict(_REST, follow="w1", prs="w2",
                                          agents="w4")}
 # "queue" is deliberately absent from order: a payload written by an older
 # build could drop an id, and that panel then stayed painted on every tab. It
 # must stay off every other workspace even though the box model groups it into
 # w4's box on migration.
 SEED_LEGACY_ORDER = {"rev": 2,
-                     "order": ["follow", "result", "compose", "agents"],
-                     "placement": dict(_REST, follow="w1", result="w2",
+                     "order": ["follow", "compose", "agents"],
+                     "placement": dict(_REST, follow="w1", prs="w2",
                                        agents="w4", queue="w4")}
 # A stored width pin belongs to a box now; the box dissolves on the mobile
 # gate, so its member pages must still be 100% of the scroller. Explicit boxes
 # stop the migration from re-boxing the payload, so box1 carries the pin.
-_BOX_ORDER = ["follow", "result", "queue", "backlog", "active", "inbox",
+_BOX_ORDER = ["follow", "queue", "backlog", "active", "inbox",
               "outbox", "artifacts", "prs", "projects", "metrics", "history",
               "logs", "agents"]
-_BOX_PARENT = {"follow": "box1", "result": "box2", "queue": "box4",
+_BOX_PARENT = {"follow": "box1", "prs": "box2", "queue": "box4",
                "backlog": "box3", "active": "box3", "inbox": "box3",
-               "outbox": "box3", "artifacts": "box3", "prs": "box3",
+               "outbox": "box3", "artifacts": "box3",
                "projects": "box3", "metrics": "box3", "history": "box3",
                "logs": "box3", "agents": "box4"}
 SEED_MOBILE_PIN = {"rev": 4, "order": _BOX_ORDER,
-                   "placement": dict(_REST, follow="w1", result="w2",
+                   "placement": dict(_REST, follow="w1", prs="w2",
                                      agents="w4", queue="w4"),
                    "boxes": ["box1", "box2", "box3", "box4"],
                    "boxPlacement": {"box1": "w1", "box2": "w2",

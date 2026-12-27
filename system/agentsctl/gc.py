@@ -46,7 +46,12 @@ MIB = 1024 * KIB
 DEFAULT_POLICY: dict = {
     "events": {"max_age_days": 14, "max_bytes": 200 * MIB, "keep_last_n": 200},
     "traces": {"max_age_days": 14, "max_bytes": 1024 * MIB, "keep_last_n": 200},
-    "worktrees": {"max_age_days": 7, "max_bytes": 5 * 1024 * MIB, "keep_last_n": 20},
+    "worktrees": {
+        "max_age_days": 7,
+        "max_bytes": 5 * 1024 * MIB,
+        "keep_last_n": 20,
+        "max_per_agent": 20,
+    },
     "logs": {"max_age_days": 14, "max_bytes": 100 * MIB, "keep_last_n": 100},
     "other": {"max_age_days": 14, "max_bytes": 512 * MIB, "keep_last_n": 50},
     "never_remove": [
@@ -79,7 +84,13 @@ def load_policy(settings: Settings) -> dict:
         for name in CATEGORIES:
             override = block.get(name)
             if isinstance(override, dict):
-                policy[name].update({k: v for k, v in override.items() if k in {"max_age_days", "max_bytes", "keep_last_n"}})
+                policy[name].update(
+                    {
+                        k: v
+                        for k, v in override.items()
+                        if k in {"max_age_days", "max_bytes", "keep_last_n", "max_per_agent"}
+                    }
+                )
         if isinstance(block.get("never_remove"), list):
             policy["never_remove"] = [str(item) for item in block["never_remove"]]
     for name in CATEGORIES:
@@ -87,6 +98,9 @@ def load_policy(settings: Settings) -> dict:
         entry["max_age_days"] = max(MIN_AGE_DAYS, int(entry.get("max_age_days", MIN_AGE_DAYS)))
         entry["max_bytes"] = max(0, int(entry.get("max_bytes", 0)))
         entry["keep_last_n"] = max(0, int(entry.get("keep_last_n", 0)))
+    policy["worktrees"]["max_per_agent"] = max(
+        1, int(policy["worktrees"].get("max_per_agent", 20))
+    )
     return policy
 
 

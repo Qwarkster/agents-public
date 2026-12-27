@@ -47,6 +47,13 @@ shape, not a PR: use the `reviewer-deviation` skill. The contract is `org/WORKFL
 § *Deviation review*. Never self-close — ending `done` with `next_actions: []` while the
 deviation is open is the D1 defect itself.
 
+D5 durable-citation note for test-lane runs: cite the durable report/log paths and the
+commit SHA, never a throwaway worktree branch. A branch that exists only in a private
+worktree clone (`agents/<agent>/worktrees/<task>` is a standalone clone, invisible to the
+shared repo's refs and origin) resolves neither in shared refs nor on origin unless it is
+pushed; cite the pushed branch/PR, the commit SHA, or the durable `runtime/out` summary
+instead.
+
 ## Boundaries
 
 - Never push, force-push or merge.

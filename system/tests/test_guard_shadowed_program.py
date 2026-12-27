@@ -137,9 +137,21 @@ class ShadowedProgramGuardTests(unittest.TestCase):
         self.assertEqual(warning["resolved_path"], self.resolved_pytest)
 
     def test_bare_system_program_ls_allows(self) -> None:
-        config = self._config({"deny_shadowed_program": True})
-        path = self._path_with_fake_first()
-        self.assertIsNone(self._run("ls -la", config=config, path_value=path))
+        trusted_bin = self.work / "trusted-bin"
+        trusted_bin.mkdir()
+        fake_ls = trusted_bin / "ls"
+        fake_ls.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ls.chmod(0o755)
+        config = self._config(
+            {
+                "deny_shadowed_program": True,
+                "trusted_program_dirs": [str(trusted_bin)],
+            }
+        )
+        # Fixed temp PATH: the bare program resolves inside a trusted dir.
+        self.assertIsNone(
+            self._run("ls -la", config=config, path_value=trusted_bin.as_posix())
+        )
         # With only the fake dir on PATH, ls stays unresolved and allowed.
         self.assertIsNone(
             self._run("ls -la", config=config, path_value=self.fake_bin.as_posix())

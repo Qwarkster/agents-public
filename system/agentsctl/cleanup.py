@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -252,23 +253,24 @@ def _discard_patch(settings: Settings, item: dict, path: Path) -> tuple[Path | N
 
 def apply_one(settings: Settings, item: dict, conn=None) -> dict:
     """Perform one request on the host. Never raises; records the outcome."""
-    path = Path(item["path"])
+    path = Path(item["path"]).expanduser()
     repo = Path(item["repo"]) if item.get("repo") else None
     if repo is None:
         return _finish(item, "refused", "no repository recorded; re-request with --repo", conn)
     repo = worktree_store.repo_root(repo)
     if repo is None:
         return _finish(item, "refused", f"not a git repository: {item['repo']}", conn)
-    if path.resolve() == repo:
+    path = (repo / path).resolve() if not path.is_absolute() else path.resolve()
+    if path == repo:
         return _finish(item, "refused", "refusing to remove the repository's main working tree", conn)
 
-    registered = {entry["path"] for entry in worktree_store.list_worktrees(repo)}
+    registered = {
+        Path(entry["path"]).resolve() for entry in worktree_store.list_worktrees(repo)
+    }
     if not path.exists():
         notes = ["worktree already absent"]
         worktree_store.git(repo, ["worktree", "prune"])
-    elif str(path) not in registered:
-        return _finish(item, "refused", "path is not a registered worktree of this repository", conn)
-    else:
+    elif path in registered:
         clean, why = worktree_store.is_clean(path)
         if not clean and not item.get("discard_dirty"):
             return _finish(item, "refused", f"dirty worktree: {why}", conn)
@@ -287,6 +289,44 @@ def apply_one(settings: Settings, item: dict, conn=None) -> dict:
             detail = completed.stderr.strip() or f"git worktree remove exit {completed.returncode}"
             status = "failed" if sandbox_blocked(detail) else "refused"
             return _finish(item, status, detail, conn)
+    elif worktree_store.standalone_clone(path):
+        clean, why = worktree_store.is_clean(path)
+        if not clean and not item.get("discard_dirty"):
+            return _finish(item, "refused", f"dirty worktree: {why}", conn)
+        notes = []
+        preserve = ""
+        if not item.get("delete_branch"):
+            requested = item.get("branch")
+            if requested and worktree_store.branch_exists(path, requested):
+                preserve = requested
+            else:
+                current = worktree_store.git(path, ["branch", "--show-current"])
+                name = current.stdout.strip() if current.returncode == 0 else ""
+                if name and worktree_store.branch_exists(path, name):
+                    preserve = name
+        if preserve and not worktree_store.branch_exists(repo, preserve):
+            fetched = worktree_store.git(
+                repo,
+                ["fetch", "--no-tags", str(path), f"refs/heads/{preserve}:refs/heads/{preserve}"],
+            )
+            if fetched.returncode != 0:
+                detail = fetched.stderr.strip() or "git fetch failed"
+                return _finish(
+                    item, "refused", f"clone branch not preserved: {detail[:200]}", conn
+                )
+            notes.append("branch preserved in repository")
+        if clean:
+            shutil.rmtree(path)
+            notes.insert(0, "clone removed")
+        else:
+            patch, problem = _discard_patch(settings, item, path)
+            if patch is None:
+                return _finish(item, "refused", f"dirty worktree: {why}; patch failed: {problem}", conn)
+            item["patch"] = str(patch)
+            shutil.rmtree(path)
+            notes.insert(0, f"clone removed; dirty patch saved to {patch}")
+    else:
+        return _finish(item, "refused", "path is not a registered worktree of this repository", conn)
 
     note = _drop_branch(item, repo)
     if note:

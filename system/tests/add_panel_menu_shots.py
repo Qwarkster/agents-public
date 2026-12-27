@@ -30,13 +30,13 @@ INDEX = os.path.join(ROOT, "system", "agentsctl", "static", "index.html")
 OUT = os.path.join(ROOT, "system", "tests", "artifacts")
 SIZES = ("1440,900", "1280,720")
 
-PANELS = ["follow", "result", "agents", "queue", "backlog", "active", "inbox",
+PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox",
           "outbox", "artifacts", "prs", "projects", "metrics", "history",
           "logs"]
 BOXES = {
     # Logs stays unboxed like the default seed, so it is an Add Panel chip -
     # the human's "Logs sits outside the menu" case.
-    "box1": ("w1", ["follow", "result", "active", "inbox", "outbox"]),
+    "box1": ("w1", ["follow", "active", "inbox", "outbox"]),
     "box2": ("w2", ["artifacts", "prs", "projects"]),
     "box3": ("w3", ["queue", "backlog", "metrics"]),
     "box4": ("w4", ["agents", "history"]),

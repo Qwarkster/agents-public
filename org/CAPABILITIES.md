@@ -46,8 +46,9 @@ tasks are not changed or interrupted. Outside business hours `home` is permitted
 (`upstreamapp.dev-both-sites-office-hours`).
 
 - `upstream-app-home` (site `home`, `example-org/UpstreamApp`, `/home/user/projects/UpstreamApp`,
-  lead `pm`, `pr_triage: false`) is the home development checkout for work outside
-  business hours. Home agents (`main`, `ops`, `implementer`, `reviewer`, `generalist`
+  lead `pm`, `pr_triage: false` outside the 2026-12-23 office closure handoff, when it
+  is `pr_triage: true` with no `exclusive_window`) is the home development checkout for
+  work outside business hours. Home agents (`main`, `ops`, `implementer`, `reviewer`, `generalist`
   and any other) do local setup and tests against home Postgres for it outside
   business hours. The home site also runs a separate production-like test instance
   on port `7001` under a home systemd user service with a release-layout deploy
@@ -59,12 +60,17 @@ tasks are not changed or interrupted. Outside business hours `home` is permitted
   SMTP/email, ShippingService live, UpstreamService API live, file-index/NAS crons) off/mocked,
   and never overwrites the DEV `app_development` DB or its encryption key. It is
   test-only, never office production truth. It has `pr_triage: false`, so home `pm`
-  does not triage or merge UpstreamApp PRs.
+  does not triage or merge UpstreamApp PRs — except during the 2026-12-23 office
+  closure handoff (`msg_17980365864835d08da`): through 2027-01-04 08:00 America/New_York
+  it has `pr_triage: true` with no `exclusive_window`, home `pm` owns UpstreamApp PR
+  triage and merges to `nextdev`, and office keeps production deploy authority; the
+  reopen switch at 2027-01-04T13:00Z restores office triage/merge.
 - `upstream-app` (site `office`) is the office development checkout, exclusive during
   business hours, and remains the production instance, the production deploy authority
-  and the PR merge authority to `nextdev` (auto-deploy). `office` `pm` merges UpstreamApp
-  PRs; home changes go through a branch/PR and home pulls `origin/nextdev` to stay in
-  sync, as with `agents`.
+  and (outside the closure handoff above) the PR merge authority to `nextdev`
+  (auto-deploy). `office` `pm` merges UpstreamApp PRs outside the closure handoff;
+  home changes go through a branch/PR and home pulls `origin/nextdev` to stay in sync,
+  as with `agents`.
 - DB sync is one-way office→home snapshots only, request-only (never automatic):
   office is truth, home never writes the office DB, and DB dumps, keys and secrets
   are never in git. Only a one-time office snapshot is allowed on human/office

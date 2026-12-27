@@ -192,6 +192,29 @@ class _BoxPanelChildren(HTMLParser):
 
 
 class ContainerStateTests(unittest.TestCase):
+    def test_dynamic_project_dashboard_id_is_a_box_member(self) -> None:
+        result = run_js("""
+const a = addBox("w1");
+const forced = normaliseBoxParents(
+  { "project-dash:agents": "box4", "project-dash:bad slug": "box4" },
+  [a, "box4"]);
+dock.order.push("project-dash:agents");
+const moved = movePanelIntoBox("project-dash:agents", a);
+out({ parent: forced["project-dash:agents"] || null,
+      bad: forced["project-dash:bad slug"] || null,
+      moved, box: dock.boxParent["project-dash:agents"] || null,
+      place: dock.placement["project-dash:agents"] || null,
+      inBox: panelsInBox(a).indexOf("project-dash:agents") >= 0 });
+""", extra="function isProjectDashId(id) {\n"
+           "  return /^project-dash:[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(id || ''));\n"
+           "}\n")
+        self.assertEqual(result["parent"], "box4")
+        self.assertIsNone(result["bad"])
+        self.assertTrue(result["moved"])
+        self.assertEqual(result["box"], "box1")
+        self.assertEqual(result["place"], "w1")
+        self.assertTrue(result["inBox"])
+
     def test_is_not_singleton_and_lands_on_any_workspace(self) -> None:
         result = run_js("""
 dock.workspace = "w2";
@@ -358,11 +381,12 @@ class ContainerRenderTests(unittest.TestCase):
         self.assertIn(".panel.box > .box-body [data-panel-width] { display: none; }",
                       self.html)
         # Every width control in the page carries data-panel-width, so one
-        # selector covers Following, Result, Send work and any dock panel.
-        for seg in ('id="follow-width" class="seg" data-panel-width="follow"',
-                    'id="result-width" class="seg" data-panel-width="result"',
-                    'id="compose-width" data-panel-width="compose"'):
+        # selector covers Following and any dock panel (Send work's leftover
+        # width row is gone).
+        for seg in ('id="follow-width" class="seg" data-panel-width="follow"',):
             self.assertIn(seg, self.html)
+        self.assertNotIn('data-panel-width="compose"', self.html)
+        self.assertNotIn("Panel width", self.html)
         # The generated container control is built into the head, not the body.
         build = block("function buildBoxEl", "function syncBoxes")
         self.assertIn("head.appendChild(seg);", build)
@@ -581,7 +605,7 @@ assignPanel("inbox", "w3");
 out({ first, second: { ws: panelWorkspace("inbox"),
                        box: boxForPanel("inbox"),
                        boxes: dock.boxes.slice() } });
-""", extra=block("function assignPanel", "function setComposeWidth"))
+""", extra=block("function assignPanel", "function applyFollowWidth"))
         self.assertEqual(result["first"]["ws"], "w2")
         self.assertEqual(result["first"]["box"], "box2")
         self.assertEqual(result["first"]["first"], "box2")

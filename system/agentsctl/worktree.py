@@ -22,6 +22,7 @@ from pathlib import Path
 from .config import ProjectConfig, Settings
 
 DEFAULT_BRANCH = "agent/{agent}/{task}"
+DEFAULT_MAX_PER_AGENT = 20
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # Private worktrees live at agents/<agent>/worktrees/<task> inside the org repo.
 PRIVATE_PATH_RE = re.compile(r"^agents/(?P<agent>[^/]+)/worktrees/(?P<task>[^/]+)$")
@@ -195,6 +196,19 @@ def _clone_branch(path: Path) -> str | None:
     return current.stdout.strip() if current.returncode == 0 else ""
 
 
+def standalone_clone(path: Path) -> bool:
+    """True when ``path`` is a standalone clone root, not a linked worktree."""
+    if not (path / ".git").is_dir():
+        return False
+    completed = git(path, ["rev-parse", "--show-toplevel"])
+    if completed.returncode != 0:
+        return False
+    try:
+        return Path(completed.stdout.strip()).resolve() == Path(path).resolve()
+    except OSError:
+        return False
+
+
 def clone_source(repo: Path, base: str) -> tuple[str, str]:
     """Return ``(source, ref)`` for cloning ``base``.
 
@@ -320,6 +334,14 @@ def private(settings: Settings, agent: str, task: str, base: str = "origin/main"
                 )
             )
         raise WorktreeError(f"path exists but is not a worktree of {repo}: {path}")
+    cap = max_per_agent(settings)
+    usage = agent_usage(repo, agent)
+    if usage["count"] >= cap:
+        raise WorktreeError(
+            f"worktree cap reached for {agent}: {usage['count']} existing "
+            f"({usage['bytes']} bytes) >= max_per_agent={cap}; "
+            "prune or remove a worktree under agents/<agent>/worktrees first"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     branch_was_new = not branch_exists(repo, branch)
     if branch_was_new:
@@ -536,6 +558,226 @@ def inventory(repo: Path, roots: Iterable[Path] = (), matches: Iterable[str] = (
             "clones": sum(1 for entry in entries if entry["kind"] == "clone"),
             "dirty": sum(1 for entry in entries if entry["dirty"]),
             "with_matches": sum(1 for entry in entries if entry["matches"]),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# per-agent cap and dry-run sweep report (2026-12-23, Track 1 deliverable 4)
+# ---------------------------------------------------------------------------
+
+
+def _under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def max_per_agent(settings: Settings) -> int:
+    """Configured concurrent private-worktree cap for one agent."""
+    from . import gc
+
+    policy = gc.load_policy(settings)
+    return int(policy["worktrees"].get("max_per_agent", DEFAULT_MAX_PER_AGENT))
+
+
+def agent_usage(repo: Path, agent: str) -> dict:
+    """Count and bytes of the checkouts under ``agents/<agent>/worktrees``."""
+    repo = Path(repo).resolve()
+    root = repo / "agents" / agent / "worktrees"
+    if not root.is_dir():
+        return {"agent": agent, "count": 0, "bytes": 0, "roots": []}
+    report = inventory(repo, [root])
+    entries = [
+        entry
+        for entry in report["entries"]
+        if _under(Path(entry["path"]), root)
+    ]
+    total = sum(_tree_bytes(Path(entry["path"])) for entry in entries)
+    return {"agent": agent, "count": len(entries), "bytes": total, "roots": [str(root)]}
+
+
+AGE_BUCKETS = (
+    ("0-1d", 1.0),
+    ("1-3d", 3.0),
+    ("3-7d", 7.0),
+    ("7-14d", 14.0),
+    ("14d+", None),
+)
+
+
+def age_bucket(age_days: float) -> str:
+    for label, limit in AGE_BUCKETS:
+        if limit is None or age_days < limit:
+            return label
+    return AGE_BUCKETS[-1][0]
+
+
+def _message_worktree_map(conn) -> dict[str, dict]:
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT worktree, recipient, project, state FROM messages "
+            "WHERE worktree IS NOT NULL AND worktree != '' ORDER BY updated_at"
+        ).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        try:
+            key = str(Path(row["worktree"]).resolve())
+        except (OSError, ValueError):
+            key = str(row["worktree"])
+        current = out.get(key)
+        if current is None or current.get("state") in LIFECYCLE_DONE_STATES:
+            out[key] = {
+                "recipient": row["recipient"] or "",
+                "project": row["project"] or "",
+                "state": row["state"] or "",
+            }
+    return out
+
+
+def sweep_report(
+    settings: Settings,
+    org=None,
+    *,
+    repo: Path | None = None,
+    conn=None,
+    now: datetime | None = None,
+) -> dict:
+    """Dry-run sweep report over private and project worktrees.
+
+    Walks ``agents/<agent>/worktrees`` and every configured project's worktree
+    root, reusing the inventory/list/age helpers. Reports each checkout's age
+    bucket and bytes, totals by age bucket and per agent, and marks live paths
+    from the lifecycle helper. Read-only: never purges, removes or queues
+    anything.
+    """
+    repo = Path(repo).resolve() if repo else repo_root(settings.home)
+    if repo is None:
+        raise WorktreeError(f"{settings.home} is not a git repository")
+    now = now or datetime.now(tz=timezone.utc)
+    live = _live_worktree_paths(conn) if conn is not None else set()
+    message_map = _message_worktree_map(conn)
+    candidates: dict[str, dict] = {}
+
+    def collect(scan_repo: Path, roots: list[Path], scope: str, project_slug: str) -> None:
+        scan_repo = scan_repo.resolve()
+        root_list: list[Path] = []
+        for root in roots:
+            resolved = Path(root).resolve()
+            if resolved.is_dir() and resolved not in root_list:
+                root_list.append(resolved)
+        report = inventory(scan_repo, root_list)
+        for entry in report["entries"]:
+            path = Path(entry["path"]).resolve()
+            if path == scan_repo or str(path) in candidates:
+                continue
+            if scope == "project" and not any(_under(path, root) for root in root_list):
+                if entry.get("kind") != "worktree":
+                    continue
+            candidates[str(path)] = {
+                "path": path,
+                "repo": scan_repo,
+                "scope": scope,
+                "project_slug": project_slug,
+                "info": entry,
+            }
+
+    collect(repo, default_inventory_roots(repo), "private", "")
+    if org is not None:
+        for slug, project in sorted(getattr(org, "projects", {}).items()):
+            if not project.path:
+                continue
+            project_repo = repo_root(project.workdir(settings.home) or settings.home)
+            if project_repo is None:
+                continue
+            collect(project_repo, [root_dir(settings, project, project_repo)], "project", slug)
+
+    entries: list[dict] = []
+    for key, item in candidates.items():
+        path = item["path"]
+        scan_repo = item["repo"]
+        info = item["info"]
+        project_slug = item["project_slug"]
+        match = None
+        try:
+            relative = path.relative_to(repo).as_posix()
+        except ValueError:
+            relative = ""
+        if relative:
+            match = PRIVATE_PATH_RE.match(relative)
+        agent = match.group("agent") if match else ""
+        scope = "private" if match else item["scope"]
+        message = message_map.get(key, {})
+        if not agent:
+            agent = message.get("recipient") or "(unassigned)"
+        project = message.get("project") or project_slug or ""
+        branch = info.get("branch") or ""
+        committed = commit_time(scan_repo, branch) if branch else None
+        if committed is not None:
+            age_seconds = max(0.0, (now - committed).total_seconds())
+        else:
+            try:
+                modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+                age_seconds = max(0.0, (now - modified).total_seconds())
+            except OSError:
+                age_seconds = 0.0
+        age_days = age_seconds / 86400
+        entries.append(
+            {
+                "path": str(path),
+                "name": path.name,
+                "repo": str(scan_repo),
+                "scope": scope,
+                "agent": agent,
+                "project": project,
+                "branch": branch,
+                "head": info.get("head") or "",
+                "age_days": round(age_days, 1),
+                "age_bucket": age_bucket(age_days),
+                "bytes": _tree_bytes(path),
+                "build_bytes": build_bytes(path),
+                "dirty": info.get("dirty", 0),
+                "live": key in live,
+                "state": message.get("state") or "",
+            }
+        )
+
+    entries.sort(key=lambda item: item["path"])
+    by_age = {label: {"count": 0, "bytes": 0} for label, _ in AGE_BUCKETS}
+    by_agent: dict[str, dict] = {}
+    for entry in entries:
+        bucket = by_age[entry["age_bucket"]]
+        bucket["count"] += 1
+        bucket["bytes"] += entry["bytes"]
+        agent_row = by_agent.setdefault(
+            entry["agent"], {"count": 0, "bytes": 0, "live": 0}
+        )
+        agent_row["count"] += 1
+        agent_row["bytes"] += entry["bytes"]
+        if entry["live"]:
+            agent_row["live"] += 1
+    return {
+        "dry_run": True,
+        "generated_at": now.isoformat().replace("+00:00", "Z"),
+        "repo": str(repo),
+        "entries": entries,
+        "by_age": by_age,
+        "by_agent": by_agent,
+        "summary": {
+            "worktrees": len(entries),
+            "bytes": sum(entry["bytes"] for entry in entries),
+            "build_bytes": sum(entry["build_bytes"] for entry in entries),
+            "live": sum(1 for entry in entries if entry["live"]),
+            "private": sum(1 for entry in entries if entry["scope"] == "private"),
+            "project": sum(1 for entry in entries if entry["scope"] == "project"),
+            "shared": sum(1 for entry in entries if entry["scope"] == "shared"),
+            "dirty": sum(1 for entry in entries if entry["dirty"]),
         },
     }
 
@@ -1009,14 +1251,31 @@ def _repo_for_path(settings: Settings, path: Path) -> Path | None:
     return repo_root(settings.home)
 
 
+def _removal_repo(settings: Settings, path: Path) -> Path | None:
+    """Owner repository recorded on a cleanup request for ``path``.
+
+    A standalone clone's own ``git worktree list`` names the clone itself, so
+    resolving through :func:`_repo_for_path` would make the queue refuse it as
+    the repository's main working tree. Private clones belong to the org repo.
+    """
+    if standalone_clone(path):
+        repo = repo_root(settings.home)
+        if repo is not None:
+            return repo
+    return _repo_for_path(settings, path)
+
+
 def _live_worktree_paths(conn) -> set[str]:
     """Paths that are active right now and must never be touched.
 
-    A path stays live while any non-terminal message is mapped to it or any
-    run for it is still running, independent of the message row's own state.
+    A path stays live while any non-terminal message is mapped to it, any
+    running run still holds it, or a message/run records it as its active
+    private checkout in refs, independent of the message row's own state.
     That is what keeps a follow-up retry, a queued wait and a cancelling run
     from losing its tree.
     """
+    from . import db
+
     live: set[str] = set()
     placeholders = ",".join("?" * len(ACTIVE_STATES))
     rows = conn.execute(
@@ -1030,7 +1289,67 @@ def _live_worktree_paths(conn) -> set[str]:
         "WHERE r.status = 'running' AND m.worktree IS NOT NULL AND m.worktree != ''"
     ).fetchall()
     live.update(str(Path(row["worktree"]).resolve()) for row in running)
+
+    def add_private_refs(ref_rows) -> None:
+        for ref_row in ref_rows:
+            refs = db.loads(ref_row["refs_json"], {})
+            if not isinstance(refs, dict):
+                continue
+            raw = refs.get("private_worktree")
+            if not raw:
+                continue
+            try:
+                live.add(str(Path(raw).resolve()))
+            except (OSError, ValueError):
+                continue
+
+    active_refs = conn.execute(
+        f"SELECT refs_json FROM messages WHERE refs_json LIKE '%private_worktree%' "
+        f"AND state IN ({placeholders})",
+        ACTIVE_STATES,
+    ).fetchall()
+    add_private_refs(active_refs)
+    running_refs = conn.execute(
+        "SELECT m.refs_json AS refs_json FROM runs r JOIN messages m ON m.id = r.message_id "
+        "WHERE r.status = 'running' AND m.refs_json LIKE '%private_worktree%'"
+    ).fetchall()
+    add_private_refs(running_refs)
     return live
+
+
+def _private_audit_map(conn) -> dict[str, dict]:
+    """Latest ``worktree.private`` audit entry per private checkout path."""
+    if conn is None:
+        return {}
+    from . import db
+
+    try:
+        rows = conn.execute(
+            "SELECT id, ts, actor, target, detail_json FROM audit "
+            "WHERE action = 'worktree.private' ORDER BY id"
+        ).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for row in rows:
+        detail = db.loads(row["detail_json"], {})
+        if not isinstance(detail, dict):
+            continue
+        raw = detail.get("path")
+        if not raw:
+            continue
+        try:
+            key = str(Path(raw).resolve())
+        except (OSError, ValueError):
+            key = str(raw)
+        out[key] = {
+            "path": str(raw),
+            "branch": detail.get("branch") or "",
+            "message_id": detail.get("message_id") or "",
+            "actor": row["actor"] or "",
+            "ts": row["ts"],
+        }
+    return out
 
 
 def sweep_completed(
@@ -1085,6 +1404,7 @@ def sweep_completed(
         "purged_bytes": 0,
         "queued": 0,
         "dirty_kept": 0,
+        "unlanded_kept": 0,
         "protected_kept": 0,
         "items": [],
     }
@@ -1103,6 +1423,33 @@ def sweep_completed(
     by_path: dict[str, list] = {}
     for row in rows:
         by_path.setdefault(str(row["worktree"]), []).append(row)
+    # Private clones created by ``./agentsctl worktree private`` are recorded
+    # on the message refs and the ``worktree.private`` audit row, not in
+    # ``messages.worktree``. Key them on the audit row's message_id so a
+    # terminal run's clone is reclaimed exactly like a task worktree.
+    extra_rows: list[dict] = []
+    for key, entry in _private_audit_map(conn).items():
+        if key in by_path:
+            continue
+        path = Path(entry["path"])
+        if not path.exists():
+            continue
+        message_id = entry["message_id"]
+        if not message_id:
+            continue
+        message = conn.execute(
+            "SELECT id, recipient, project, state, worktree, branch, updated_at, completed_at "
+            "FROM messages WHERE id = ?",
+            (message_id,),
+        ).fetchone()
+        if message is None:
+            continue
+        synthetic = dict(message)
+        synthetic["worktree"] = str(path)
+        synthetic["branch"] = entry["branch"] or message["branch"] or ""
+        extra_rows.append(synthetic)
+        by_path[str(path)] = [synthetic]
+    rows = [*rows, *extra_rows]
     handled: set[str] = set()
     for row in rows:
         raw_path = str(row["worktree"])
@@ -1155,7 +1502,7 @@ def sweep_completed(
             item["reclaimed_bytes"] = reclaimed
             if note:
                 item["note"] = note
-        repo = _repo_for_path(settings, path)
+        repo = _removal_repo(settings, path)
         clean, why = is_clean(path) if path.exists() else (True, "")
         if not clean and not discard_dirty:
             report["dirty_kept"] += 1
@@ -1163,12 +1510,27 @@ def sweep_completed(
             report["items"].append(item)
             continue
         branch = row["branch"] or ""
-        delete_branch = bool(branch) and not keep_branches
-        expect_tip = ""
-        if delete_branch and repo is not None:
-            expect_tip = _landed_tip(repo, branch)
-            if not expect_tip:
-                delete_branch = False
+        is_clone = standalone_clone(path)
+        landed_tip = ""
+        if branch and repo is not None:
+            landed_tip = (
+                _landed_tip_for(repo, path, branch) if is_clone else _landed_tip(repo, branch)
+            )
+        if is_clone and branch and clean and not landed_tip:
+            # A standalone clone's branch lives only inside the clone. Removing
+            # the clone would drop unlanded commits, so keep it for a later
+            # explicit discard or landing; build output was already purged.
+            report["unlanded_kept"] += 1
+            item["delete_branch"] = False
+            item["action"] = (
+                "unlanded branch kept (build output purged)"
+                if item.get("reclaimed_bytes")
+                else "unlanded branch kept"
+            )
+            report["items"].append(item)
+            continue
+        delete_branch = bool(landed_tip) and not keep_branches
+        expect_tip = landed_tip if delete_branch else ""
         item["delete_branch"] = delete_branch
         if dry_run:
             item["action"] = "would queue removal"
@@ -1218,6 +1580,49 @@ def _landed_tip(repo: Path, branch: str) -> str:
         if git(repo, ["rev-parse", "--verify", "--quiet", candidate]).returncode != 0:
             continue
         if git(repo, ["merge-base", "--is-ancestor", tip, candidate]).returncode == 0:
+            return tip
+    state = gh_pr_for(repo, branch)
+    if state:
+        merge = state.get("mergeCommit")
+        merged_sha = merge.get("oid") if isinstance(merge, dict) else None
+        pr_state = str(state.get("state") or "").upper()
+        pr_head = state.get("headRefOid")
+        if pr_state == "MERGED" and (pr_head == tip or merged_sha and tip == merged_sha):
+            return tip
+    return ""
+
+
+def _landed_tip_for(repo: Path, path: Path, branch: str) -> str:
+    """Landed branch tip for a private checkout, including standalone clones.
+
+    A standalone clone's branch lives only in the clone, so the owner repo
+    branch check alone is not enough: fall back to the clone's HEAD, its own
+    base ancestry, and a merged PR whose head matches the clone tip.
+    """
+    if branch_exists(repo, branch):
+        tip = _landed_tip(repo, branch)
+        if tip:
+            return tip
+    if not standalone_clone(path):
+        return ""
+    head = git(path, ["rev-parse", "--verify", "--quiet", branch])
+    tip = head.stdout.strip() if head.returncode == 0 else ""
+    if not tip:
+        head = git(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
+        tip = head.stdout.strip() if head.returncode == 0 else ""
+    if not tip:
+        return ""
+    base = default_branch(repo)
+    if git(repo, ["cat-file", "-e", tip]).returncode == 0:
+        for candidate in (base, f"origin/{base}", f"refs/remotes/origin/{base}"):
+            if git(repo, ["rev-parse", "--verify", "--quiet", candidate]).returncode != 0:
+                continue
+            if git(repo, ["merge-base", "--is-ancestor", tip, candidate]).returncode == 0:
+                return tip
+    for candidate in (base, f"origin/{base}"):
+        if git(path, ["rev-parse", "--verify", "--quiet", candidate]).returncode != 0:
+            continue
+        if git(path, ["merge-base", "--is-ancestor", tip, candidate]).returncode == 0:
             return tip
     state = gh_pr_for(repo, branch)
     if state:

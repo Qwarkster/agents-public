@@ -342,6 +342,600 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(status, 200, detail)
         self.assertEqual(detail["message"]["run_id"], "run-newer")
 
+    def test_message_row_exposes_latest_run_duration_and_timing(self) -> None:
+        self.add("timed", state="done", completed_at="2026-01-05T00:07:00Z")
+        self.add("unfinished", state="done", completed_at="2026-01-05T00:03:00Z")
+        self.add("untimed", state="done", completed_at="2026-01-04T00:00:00Z")
+        for message_id, run_id, started_at, ended_at in (
+            ("timed", "run-old", "2026-01-05T00:00:00Z", "2026-01-05T00:01:00Z"),
+            ("timed", "run-new", "2026-01-05T00:05:00Z", "2026-01-05T00:06:30Z"),
+            ("unfinished", "run-live", "2026-01-05T00:02:00Z", None),
+        ):
+            self.conn.execute(
+                "INSERT INTO runs (id, message_id, agent, status, started_at, ended_at)"
+                " VALUES (?, ?, 'alpha', 'completed', ?, ?)",
+                (run_id, message_id, started_at, ended_at),
+            )
+        self.conn.commit()
+        body = self.list_messages(state="done", order="history", limit=50)
+        rows = {item["id"]: item for item in body["messages"]}
+        timed = rows["timed"]
+        self.assertEqual(timed["run_id"], "run-new")
+        self.assertEqual(timed["run_started_at"], "2026-01-05T00:05:00Z")
+        self.assertEqual(timed["run_ended_at"], "2026-01-05T00:06:30Z")
+        # The newest run's own duration: 90s, not the older 60s attempt added in.
+        self.assertEqual(timed["duration_seconds"], 90.0)
+        unfinished = rows["unfinished"]
+        self.assertEqual(unfinished["run_id"], "run-live")
+        self.assertIsNone(unfinished["duration_seconds"])
+        untimed = rows["untimed"]
+        self.assertIsNone(untimed["run_id"])
+        self.assertIsNone(untimed["run_started_at"])
+        self.assertIsNone(untimed["run_ended_at"])
+        self.assertIsNone(untimed["duration_seconds"])
+        status, detail = self.get("/api/messages/timed")
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["message"]["run_id"], "run-new")
+        self.assertEqual(detail["message"]["duration_seconds"], 90.0)
+
+    # -- live run telemetry ----------------------------------------------
+    def _run(self, run_id: str, message_id: str, status: str = "running",
+             mode: str = "job", tokens: dict | None = None,
+             started_at: str = "2026-01-05T00:00:00Z",
+             ended_at: str | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO runs (id, message_id, agent, mode, status, tokens_json,"
+            " started_at, ended_at) VALUES (?, ?, 'alpha', ?, ?, ?, ?, ?)",
+            (run_id, message_id, mode, status,
+             json.dumps(tokens) if tokens is not None else None, started_at, ended_at),
+        )
+
+    def _event(self, run_id: str, seq: int, event_type: str, data: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO events (run_id, seq, ts, type, payload) VALUES (?, ?, ?, ?, ?)",
+            (run_id, seq, "2026-01-05T00:00:01Z", event_type,
+             json.dumps({"type": event_type, "data": data})),
+        )
+
+    def _timed_event(self, run_id: str, seq: int, ts: str, event_type: str,
+                     data: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO events (run_id, seq, ts, type, payload) VALUES (?, ?, ?, ?, ?)",
+            (run_id, seq, ts, event_type,
+             json.dumps({"type": event_type, "timestamp": ts, "data": data})),
+        )
+
+    def _trace(self, run_id: str, lines: list[dict]) -> Path:
+        path = self.settings.runtime_dir / "runs" / run_id / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8"
+        )
+        return path
+
+    def _usage_file(self, run_id: str, payload: dict) -> Path:
+        path = self.settings.out_dir / run_id / "usage.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_live_run_payload_exposes_turn_and_token_telemetry(self) -> None:
+        self.add("msg_live", state="running")
+        self._run("run_live", "msg_live", status="running", mode="job")
+        self._event("run_live", 1, "assistant.turn_start", {"turnId": "0"})
+        self._event("run_live", 2, "assistant.turn_end", {"turnId": "0"})
+        self._event("run_live", 3, "assistant.turn_start", {"turnId": "1"})
+        self._event("run_live", 4, "tool.execution_complete", {
+            "toolCallId": "c1",
+            "toolTelemetry": {"metrics": {"context_current_tokens": 900}},
+        })
+        self._event("run_live", 5, "assistant.message", {"turnId": "1", "outputTokens": 80})
+        self._event("run_live", 6, "session.usage_checkpoint",
+                    {"totalNanoAiu": 42, "totalPremiumRequests": 2})
+        self._usage_file("run_live", {
+            "lastCallInputTokens": 1200,
+            "lastCallOutputTokens": 80,
+            "totalUserRequests": 3,
+            "totalNanoAiu": 42,
+            "modelMetrics": {
+                "m1": {
+                    "requests": {"count": 4, "cost": 0},
+                    "usage": {"inputTokens": 10000, "outputTokens": 500,
+                              "cacheReadTokens": 8000, "cacheWriteTokens": 0},
+                },
+            },
+            "secret_path": "/home/user/private/secret.txt",
+            "api_key": "sk-super-secret",
+        })
+        self.conn.commit()
+
+        status, body = self.get("/api/messages/msg_live")
+        self.assertEqual(status, 200, body)
+        run = body["runs"][-1]
+        self.assertEqual(run["id"], "run_live")
+        self.assertEqual(run["tokens"], {})
+        self.assertEqual(run["turns"], 2)
+        self.assertEqual(run["turn_id"], "1")
+        usage = run["usage"]
+        self.assertEqual(usage["running_total"], 10500)
+        self.assertEqual(usage["last_call"], 1280)
+        self.assertEqual(usage["last_call_input"], 1200)
+        self.assertEqual(usage["last_call_output"], 80)
+        self.assertEqual(usage["requests"], 4)
+        self.assertEqual(usage["lastCallInputTokens"], 1200)
+        self.assertEqual(usage["lastCallOutputTokens"], 80)
+        self.assertEqual(usage["totalUserRequests"], 3)
+        self.assertEqual(usage["totalNanoAiu"], 42)
+        self.assertEqual(usage["modelMetrics"]["m1"]["usage"]["inputTokens"], 10000)
+        self.assertEqual(usage["modelMetrics"]["m1"]["requests"]["count"], 4)
+        dumped = json.dumps(body)
+        self.assertNotIn("secret.txt", dumped)
+        self.assertNotIn("sk-super-secret", dumped)
+        self.assertNotIn(str(self.home), dumped)
+
+        # /api/overview active rows keep their existing fields and add the
+        # same live turn/token snapshot.
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        row = next(item for item in overview["active"] if item["run_id"] == "run_live")
+        for key in ("agent", "message_id", "started_at", "session_id", "heartbeat_at", "subject"):
+            self.assertIn(key, row)
+        self.assertEqual(row["agent"], "alpha")
+        self.assertEqual(row["message_id"], "msg_live")
+        self.assertEqual(row["subject"], "subject msg_live")
+        self.assertEqual(row["turns"], 2)
+        self.assertEqual(row["usage"]["running_total"], 10500)
+        self.assertEqual(row["usage"]["last_call"], 1280)
+
+        # /api/runs/<id>/events run payload and /api/state active snapshot.
+        status, events = self.get("/api/runs/run_live/events")
+        self.assertEqual(status, 200, events)
+        self.assertEqual(events["run"]["turns"], 2)
+        self.assertEqual(events["run"]["usage"]["last_call"], 1280)
+        self.assertIn("assistant.turn_start", {ev["type"] for ev in events["events"]})
+        status, direct = self.get("/api/runs/run_live/usage")
+        self.assertEqual(status, 200, direct)
+        self.assertEqual(direct["running_total"], 10500)
+        self.assertEqual(direct["last_call"], 1280)
+        self.assertNotIn("secret.txt", json.dumps(direct))
+        status, state = self.get("/api/state")
+        self.assertEqual(status, 200, state)
+        state_row = next(item for item in state["active"] if item["run_id"] == "run_live")
+        self.assertEqual(state_row["usage"]["running_total"], 10500)
+        self.assertEqual(state_row["turns"], 2)
+
+        # A finished request moves the snapshot: update usage.json and add a
+        # turn boundary; the next read reports the new counts.
+        self._usage_file("run_live", {
+            "lastCallInputTokens": 2500,
+            "lastCallOutputTokens": 120,
+            "totalUserRequests": 4,
+            "modelMetrics": {
+                "m1": {
+                    "requests": {"count": 5},
+                    "usage": {"inputTokens": 20500, "outputTokens": 620,
+                              "cacheReadTokens": 16000},
+                },
+            },
+        })
+        self._event("run_live", 7, "assistant.turn_start", {"turnId": "2"})
+        self.conn.commit()
+        status, body = self.get("/api/messages/msg_live")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["runs"][-1]["turns"], 3)
+        self.assertEqual(body["runs"][-1]["usage"]["running_total"], 21120)
+        self.assertEqual(body["runs"][-1]["usage"]["last_call"], 2620)
+        self.assertEqual(body["runs"][-1]["usage"]["requests"], 5)
+
+    def test_live_acp_run_derives_tokens_from_events(self) -> None:
+        self.add("msg_acp", state="running")
+        self._run("run_acp", "msg_acp", status="running", mode="acp")
+        self._event("run_acp", 1, "assistant.turn_start", {"turnId": "0"})
+        self._event("run_acp", 2, "assistant.message", {"turnId": "0", "outputTokens": 100})
+        self._event("run_acp", 3, "tool.execution_complete", {
+            "toolCallId": "c1",
+            "toolTelemetry": {"metrics": {"context_current_tokens": 900.7}},
+        })
+        self._event("run_acp", 4, "assistant.message", {"turnId": "1", "outputTokens": 50})
+        self._event("run_acp", 5, "session.usage_checkpoint",
+                    {"totalNanoAiu": 7, "totalPremiumRequests": 1})
+        self.conn.commit()
+        status, body = self.get("/api/runs/run_acp/events")
+        self.assertEqual(status, 200, body)
+        run = body["run"]
+        self.assertEqual(run["turns"], 2)
+        self.assertEqual(run["turn_id"], "1")
+        usage = run["usage"]
+        self.assertEqual(usage["running_total"], 1050)
+        self.assertEqual(usage["last_call"], 950)
+        self.assertEqual(usage["last_call_input"], 900)
+        self.assertEqual(usage["last_call_output"], 50)
+        self.assertEqual(usage["requests"], 2)
+        self.assertEqual(usage["totalNanoAiu"], 7)
+        self.assertEqual(usage["totalPremiumRequests"], 1)
+        self.assertNotIn(str(self.home), json.dumps(body))
+
+    def test_finished_run_snapshot_uses_stored_tokens_json(self) -> None:
+        self.add("msg_done", state="done", completed_at="2026-01-05T00:10:00Z")
+        tokens = {
+            "inputTokens": 5000,
+            "outputTokens": 300,
+            "cacheReadTokens": 1000,
+            "cacheWriteTokens": 0,
+            "reasoningTokens": 20,
+            "models": {"m": {"inputTokens": 5000, "outputTokens": 300,
+                             "cacheReadTokens": 1000, "tier": "default"}},
+            "totalNanoAiu": 3,
+            "turns": 4,
+        }
+        self._run("run_done", "msg_done", status="completed", mode="job", tokens=tokens)
+        for seq in (1, 2, 3, 4):
+            self._event("run_done", seq, "assistant.turn_start", {"turnId": str(seq - 1)})
+        self._event("run_done", 5, "tool.execution_complete", {
+            "toolCallId": "c1",
+            "toolTelemetry": {"metrics": {"context_current_tokens": 600}},
+        })
+        self._event("run_done", 6, "assistant.message", {"turnId": "3", "outputTokens": 40})
+        # A leftover live usage file must not override the stored run totals.
+        self._usage_file("run_done", {
+            "lastCallInputTokens": 999999,
+            "lastCallOutputTokens": 999999,
+            "modelMetrics": {"stale": {"usage": {"inputTokens": 1, "outputTokens": 1}}},
+        })
+        self.conn.commit()
+        status, body = self.get("/api/messages/msg_done")
+        self.assertEqual(status, 200, body)
+        run = body["runs"][-1]
+        self.assertEqual(run["tokens"]["inputTokens"], 5000)
+        self.assertEqual(run["turns"], 4)
+        self.assertEqual(run["turn_id"], "3")
+        usage = run["usage"]
+        self.assertEqual(usage["running_total"], 5320)
+        self.assertEqual(usage["last_call"], 640)
+        self.assertEqual(usage["last_call_input"], 600)
+        self.assertEqual(usage["last_call_output"], 40)
+        self.assertEqual(usage["requests"], 1)
+        self.assertEqual(usage["modelMetrics"]["m"]["usage"]["inputTokens"], 5000)
+        self.assertEqual(usage["totalNanoAiu"], 3)
+        self.assertNotIn("stale", json.dumps(usage))
+        self.assertNotIn(str(self.home), json.dumps(body))
+        status, direct = self.get("/api/runs/run_done/usage")
+        self.assertEqual(status, 200, direct)
+        self.assertEqual(direct["running_total"], 5320)
+        self.assertEqual(direct["last_call"], 640)
+
+    def test_premium_requests_alias_from_usage_file_and_stored_tokens(self) -> None:
+        # usage.json names the counter totalPremiumRequestCost on the current
+        # CLI while the stored tokens_json names it premiumRequests.
+        self.add("msg_prem", state="running")
+        self._run("run_prem", "msg_prem", status="running", mode="job")
+        self._usage_file("run_prem", {
+            "totalPremiumRequestCost": 6,
+            "totalNanoAiu": 4,
+            "lastCallInputTokens": 10,
+            "lastCallOutputTokens": 5,
+            "modelMetrics": {"m": {"requests": {"count": 2},
+                                   "usage": {"inputTokens": 30, "outputTokens": 9}}},
+        })
+        self.conn.commit()
+        status, body = self.get("/api/runs/run_prem/usage")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["totalPremiumRequests"], 6)
+        self.assertEqual(body["totalNanoAiu"], 4)
+
+        self.add("msg_prem_done", state="done", completed_at="2026-01-05T00:10:00Z")
+        self._run("run_prem_done", "msg_prem_done", status="completed", mode="job",
+                  tokens={"inputTokens": 10, "outputTokens": 2, "premiumRequests": 9,
+                          "totalNanoAiu": 1, "turns": 1})
+        self.conn.commit()
+        status, body = self.get("/api/runs/run_prem_done/usage")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["totalPremiumRequests"], 9)
+
+    def test_event_stream_emits_usage_frame(self) -> None:
+        self.add("msg_stream", state="done", completed_at="2026-01-05T00:10:00Z")
+        self._run("run_stream", "msg_stream", status="completed", mode="job",
+                  tokens={"inputTokens": 100, "outputTokens": 20})
+        self._event("run_stream", 1, "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+        request = Request(
+            self.base + "/api/runs/run_stream/stream?after=0",
+            headers={"X-Agents-Token": "panel-token"},
+        )
+        with self._opener.open(request, timeout=5) as response:
+            payload = response.read().decode("utf-8")
+        self.assertIn("event: usage", payload)
+        usage_line = next(
+            line for line in payload.splitlines() if line.startswith('data: {"run_id"')
+        )
+        frame = json.loads(usage_line.removeprefix("data: "))
+        self.assertEqual(frame["run_id"], "run_stream")
+        self.assertEqual(frame["turns"], 1)
+        self.assertEqual(frame["usage"]["running_total"], 120)
+        self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
+
+    def test_run_timing_exposes_api_wait_phases_and_tool_stats(self) -> None:
+        self.add("msg_timing", state="done", completed_at="2026-01-05T00:01:00Z")
+        self._run(
+            "run_timing", "msg_timing", status="completed", mode="job",
+            tokens={"turns": 2},
+            started_at="2026-01-05T00:00:00.000Z",
+            ended_at="2026-01-05T00:01:00.000Z",
+        )
+        events = [
+            (1, "2026-01-05T00:00:01.000Z", "assistant.turn_start", {"turnId": "0"}),
+            (2, "2026-01-05T00:00:01.100Z", "model.call_start", {"turnId": "0"}),
+            (3, "2026-01-05T00:00:06.100Z", "model.call_finished",
+             {"turnId": "0", "dispatchDurationMs": 5000, "outcome": "success"}),
+            (4, "2026-01-05T00:00:06.200Z", "tool.execution_start",
+             {"toolCallId": "c1", "toolName": "bash"}),
+            (5, "2026-01-05T00:00:08.200Z", "tool.execution_complete",
+             {"toolCallId": "c1", "turnId": "0", "success": True}),
+            (6, "2026-01-05T00:00:09.000Z", "assistant.turn_end", {"turnId": "0"}),
+            (7, "2026-01-05T00:00:10.000Z", "assistant.turn_start", {"turnId": "1"}),
+            (8, "2026-01-05T00:00:10.100Z", "model.call_start", {"turnId": "1"}),
+            (9, "2026-01-05T00:00:13.100Z", "model.call_failure",
+             {"durationMs": 3000, "failureKind": "transport"}),
+            (10, "2026-01-05T00:00:13.200Z", "model.call_finished",
+             {"turnId": "1", "dispatchDurationMs": 3000, "outcome": "error"}),
+            (11, "2026-01-05T00:00:13.300Z", "model.call_start", {"turnId": "1"}),
+            (12, "2026-01-05T00:00:15.300Z", "model.call_finished",
+             {"turnId": "1", "dispatchDurationMs": 2000, "outcome": "success"}),
+            (13, "2026-01-05T00:00:15.400Z", "tool.execution_start",
+             {"toolCallId": "c2", "toolName": "edit"}),
+            (14, "2026-01-05T00:00:15.500Z", "tool.execution_complete",
+             {"toolCallId": "c2", "turnId": "1", "success": True}),
+            (15, "2026-01-05T00:00:15.600Z", "tool.execution_start",
+             {"toolCallId": "c3", "toolName": "view"}),
+            (16, "2026-01-05T00:00:15.800Z", "tool.execution_complete",
+             {"toolCallId": "c3", "turnId": "1", "success": True}),
+            (17, "2026-01-05T00:00:16.000Z", "assistant.turn_end", {"turnId": "1"}),
+        ]
+        for seq, ts, event_type, data in events:
+            self._timed_event("run_timing", seq, ts, event_type, data)
+        self.conn.execute(
+            "INSERT INTO events (run_id, seq, ts, type, payload) VALUES (?, ?, ?, ?, ?)",
+            ("run_timing", 18, "2026-01-05T00:00:59.000Z", "result",
+             json.dumps({"type": "result", "timestamp": "2026-01-05T00:00:59.000Z",
+                         "usage": {"totalApiDurationMs": 999999,
+                                   "sessionDurationMs": 60000}})),
+        )
+        self._trace("run_timing", [
+            {"ts": "2026-01-05T00:00:00.500Z", "run_id": "run_timing",
+             "step": "prompt.assembled", "status": "ok", "bytes": 123,
+             "secret_path": "/home/user/private/secret.txt",
+             "api_key": "sk-super-secret"},
+            {"ts": "2026-01-05T00:00:08.250Z", "run_id": "run_timing",
+             "step": "tool.complete", "tool": "bash", "call_id": "c1",
+             "status": "ok", "duration_ms": 1900.0, "args": "SECRET-ARGS"},
+            {"ts": "2026-01-05T00:00:15.520Z", "run_id": "run_timing",
+             "step": "tool.complete", "tool": "edit", "call_id": "c2",
+             "status": "ok", "duration_ms": 80.0},
+            {"ts": "2026-01-05T00:00:30.000Z", "run_id": "run_timing",
+             "step": "verify.receipt", "status": "ok", "exit_code": 0,
+             "duration_ms": 1234.5, "tool": "python3 -m unittest"},
+            {"ts": "2026-01-05T00:00:40.000Z", "run_id": "run_timing",
+             "step": "verify.receipt", "status": "failed", "exit_code": 2,
+             "duration_ms": 765.5, "tool": "make test"},
+        ])
+        self.conn.commit()
+
+        status, body = self.get("/api/runs/run_timing/timing")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["run_id"], "run_timing")
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(body["duration_ms"], 60000.0)
+        timing = body["timing"]
+        self.assertTrue(timing["enabled"])
+        self.assertEqual(timing["duration_ms"], 60000.0)
+        self.assertEqual(timing["model_wait_ms"], 10000.0)
+        self.assertEqual(timing["tool_ms"], 2180.0)
+        self.assertEqual(timing["turn_count"], 2)
+        self.assertEqual(timing["phases"]["prompt_assembly"]["duration_ms"], 500.0)
+        self.assertEqual(timing["phases"]["model_wait"],
+                         {"duration_ms": 10000.0, "calls": 3, "failures": 1})
+        self.assertEqual(timing["phases"]["tool_execution"],
+                         {"duration_ms": 2180.0, "calls": 3})
+        self.assertEqual(timing["phases"]["verify"],
+                         {"duration_ms": 2000.0, "commands": 2, "failed": 1})
+        self.assertEqual(timing["phases"]["settle"]["duration_ms"], 1000.0)
+        self.assertEqual(timing["turns"], [
+            {"turn_id": "0", "duration_ms": 8000.0, "model_wait_ms": 5000.0,
+             "model_calls": 1, "tool_ms": 1900.0, "tool_calls": 1},
+            {"turn_id": "1", "duration_ms": 6000.0, "model_wait_ms": 5000.0,
+             "model_calls": 2, "tool_ms": 280.0, "tool_calls": 2},
+        ])
+        self.assertEqual(timing["tools"]["bash"], {
+            "count": 1, "total_ms": 1900.0, "p50_ms": 1900.0,
+            "p90_ms": 1900.0, "max_ms": 1900.0,
+        })
+        self.assertEqual(timing["tools"]["edit"], {
+            "count": 1, "total_ms": 80.0, "p50_ms": 80.0,
+            "p90_ms": 80.0, "max_ms": 80.0,
+        })
+        self.assertEqual(timing["tools"]["view"], {
+            "count": 1, "total_ms": 200.0, "p50_ms": 200.0,
+            "p90_ms": 200.0, "max_ms": 200.0,
+        })
+        dumped = json.dumps(body)
+        self.assertNotIn("secret.txt", dumped)
+        self.assertNotIn("sk-super-secret", dumped)
+        self.assertNotIn("SECRET-ARGS", dumped)
+        self.assertNotIn(str(self.home), dumped)
+
+        status, direct = self.get("/api/runs/run_timing")
+        self.assertEqual(status, 200, direct)
+        self.assertEqual(direct["run"]["timing"], timing)
+        self.assertEqual(direct["run"]["duration_ms"], 60000.0)
+        self.assertEqual(direct["run"]["turns"], 2)
+        self.assertIn("usage", direct["run"])
+
+        status, events_body = self.get("/api/runs/run_timing/events")
+        self.assertEqual(status, 200, events_body)
+        self.assertEqual(events_body["timing"], timing)
+        self.assertEqual(events_body["timing"]["tools"]["view"]["max_ms"], 200.0)
+        by_seq = {event["seq"]: event for event in events_body["events"]}
+        self.assertEqual(by_seq[6]["duration_ms"], 8000.0)
+        self.assertEqual(by_seq[17]["duration_ms"], 6000.0)
+        self.assertEqual(by_seq[5]["duration_ms"], 1900.0)
+        self.assertEqual(by_seq[14]["duration_ms"], 80.0)
+        self.assertEqual(by_seq[16]["duration_ms"], 200.0)
+        self.assertEqual(by_seq[3]["duration_ms"], 5000.0)
+        self.assertEqual(by_seq[10]["duration_ms"], 3000.0)
+        self.assertEqual(by_seq[9]["duration_ms"], 3000.0)
+        self.assertEqual(by_seq[1]["type"], "assistant.turn_start")
+
+        status, message_body = self.get("/api/messages/msg_timing")
+        self.assertEqual(status, 200, message_body)
+        run = message_body["runs"][-1]
+        self.assertEqual(run["timing"], timing)
+        self.assertEqual(run["duration_ms"], 60000.0)
+
+        self.add("msg_timing_live", state="running")
+        self._run("run_timing_live", "msg_timing_live", status="running", mode="job")
+        self._timed_event("run_timing_live", 1, "2026-01-05T00:00:02.000Z",
+                          "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        active = next(item for item in overview["active"]
+                      if item["run_id"] == "run_timing_live")
+        self.assertTrue(active["timing"]["enabled"])
+        self.assertEqual(active["timing"]["turn_count"], 1)
+        status, state = self.get("/api/state")
+        self.assertEqual(status, 200, state)
+        state_row = next(item for item in state["active"]
+                         if item["run_id"] == "run_timing_live")
+        self.assertTrue(state_row["timing"]["enabled"])
+
+    def test_run_timing_flag_off_skips_fold(self) -> None:
+        self.add("msg_timing_off", state="done", completed_at="2026-01-05T00:01:00Z")
+        self._run(
+            "run_timing_off", "msg_timing_off", status="completed", mode="job",
+            tokens={}, started_at="2026-01-05T00:00:00Z",
+            ended_at="2026-01-05T00:01:00Z",
+        )
+        self._timed_event("run_timing_off", 1, "2026-01-05T00:00:01.000Z",
+                          "tool.execution_start",
+                          {"toolCallId": "c1", "toolName": "bash"})
+        self._timed_event("run_timing_off", 2, "2026-01-05T00:00:03.000Z",
+                          "tool.execution_complete",
+                          {"toolCallId": "c1", "turnId": "0", "success": True})
+        self._trace("run_timing_off", [
+            {"ts": "2026-01-05T00:00:00.500Z", "step": "prompt.assembled"},
+            {"ts": "2026-01-05T00:00:03.100Z", "step": "tool.complete",
+             "tool": "bash", "call_id": "c1", "status": "ok", "duration_ms": 1700.0},
+        ])
+        self.conn.commit()
+        self.settings.env["AGENTS_RUN_TIMING"] = "off"
+        self.addCleanup(self.settings.env.pop, "AGENTS_RUN_TIMING", None)
+
+        status, body = self.get("/api/runs/run_timing_off/timing")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["duration_ms"], 60000.0)
+        self.assertEqual(body["timing"],
+                         {"enabled": False, "duration_ms": 60000.0})
+        status, events_body = self.get("/api/runs/run_timing_off/events")
+        self.assertEqual(status, 200, events_body)
+        self.assertEqual(events_body["run"]["timing"]["enabled"], False)
+        self.assertNotIn("duration_ms", events_body["events"][1])
+        self.assertNotIn("tools", events_body["timing"])
+
+    def test_run_timing_tool_percentiles_keyed_by_tool_name(self) -> None:
+        self.add("msg_percentile", state="done", completed_at="2026-01-05T00:01:00Z")
+        self._run(
+            "run_percentile", "msg_percentile", status="completed", mode="job",
+            tokens={}, started_at="2026-01-05T00:00:00Z",
+            ended_at="2026-01-05T00:01:00Z",
+        )
+        self._trace("run_percentile", [
+            {"ts": "2026-01-05T00:00:00.200Z", "step": "tool.complete",
+             "tool": "bash", "call_id": f"c{index}", "status": "ok",
+             "duration_ms": float(index * 100)}
+            for index in range(1, 11)
+        ])
+        self.conn.execute(
+            "INSERT INTO events (run_id, seq, ts, type, payload) VALUES (?, ?, ?, ?, ?)",
+            ("run_percentile", 1, "2026-01-05T00:00:50.000Z", "result",
+             json.dumps({"type": "result", "timestamp": "2026-01-05T00:00:50.000Z",
+                         "usage": {"totalApiDurationMs": 4321.5}})),
+        )
+        self.conn.commit()
+
+        status, body = self.get("/api/runs/run_percentile/timing")
+        self.assertEqual(status, 200, body)
+        timing = body["timing"]
+        self.assertEqual(timing["tools"]["bash"], {
+            "count": 10, "total_ms": 5500.0, "p50_ms": 500.0,
+            "p90_ms": 900.0, "max_ms": 1000.0,
+        })
+        self.assertEqual(timing["phases"]["tool_execution"],
+                         {"duration_ms": 5500.0, "calls": 10})
+        self.assertEqual(timing["phases"]["model_wait"],
+                         {"duration_ms": 4321.5, "calls": 0, "failures": 0})
+        self.assertEqual(timing["phases"]["verify"],
+                         {"duration_ms": None, "commands": 0, "failed": 0})
+        self.assertIsNone(timing["phases"]["prompt_assembly"]["duration_ms"])
+        self.assertEqual(timing["phases"]["settle"]["duration_ms"], 10000.0)
+
+    def test_run_timing_prompt_assembly_uses_recorded_duration(self) -> None:
+        self.add("msg_prompt_duration", state="done", completed_at="2026-01-05T00:00:10Z")
+        # The runner stamps runs.started_at after prompt assembly, so
+        # prompt.assembled precedes the run start; the recorded duration_ms is
+        # the only real measurement.
+        self._run(
+            "run_prompt_duration", "msg_prompt_duration", status="completed", mode="job",
+            tokens={}, started_at="2026-01-05T00:00:02Z",
+            ended_at="2026-01-05T00:00:10Z",
+        )
+        self._trace("run_prompt_duration", [
+            {"ts": "2026-01-05T00:00:02.500Z", "step": "prompt.assembled",
+             "status": "ok", "duration_ms": 1234.5},
+        ])
+        self.conn.commit()
+
+        status, body = self.get("/api/runs/run_prompt_duration/timing")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["timing"]["phases"]["prompt_assembly"]["duration_ms"], 1234.5
+        )
+
+        # Legacy trace lines without duration_ms keep the old ts fold.
+        self.add("msg_prompt_legacy", state="done", completed_at="2026-01-05T00:00:10Z")
+        self._run(
+            "run_prompt_legacy", "msg_prompt_legacy", status="completed", mode="job",
+            tokens={}, started_at="2026-01-05T00:00:00Z",
+            ended_at="2026-01-05T00:00:10Z",
+        )
+        self._trace("run_prompt_legacy", [
+            {"ts": "2026-01-05T00:00:00.500Z", "step": "prompt.assembled"},
+        ])
+        self.conn.commit()
+
+        status, body = self.get("/api/runs/run_prompt_legacy/timing")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["timing"]["phases"]["prompt_assembly"]["duration_ms"], 500.0
+        )
+
+    # -- overview slice --------------------------------------------------
+    def test_overview_messages_slice_is_capped_at_150(self) -> None:
+        # The inbox all-on view reads /api/overview: the slice is newest-first
+        # and bounded at 150 messages.
+        for i in range(160):
+            self.add(
+                f"msg_{i:03d}",
+                created_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+            )
+        self.conn.commit()
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        rows = overview["messages"]
+        self.assertEqual(len(rows), 150)
+        self.assertEqual(rows[0]["id"], "msg_159")
+        self.assertEqual(rows[-1]["id"], "msg_010")
+        self.assertNotIn("msg_000", {row["id"] for row in rows})
+
     # -- caller scoping --------------------------------------------------
     def test_caller_scope_survives_search_and_paging(self) -> None:
         self.org.projects = {

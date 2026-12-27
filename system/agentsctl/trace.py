@@ -361,6 +361,7 @@ class RunTrace:
             }
             for key in (
                 "agent",
+                "duration_ms",
                 "bytes",
                 "static_bytes",
                 "journal_cap",

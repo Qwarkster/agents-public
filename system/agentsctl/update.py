@@ -48,7 +48,9 @@ MEMORY_PATTERNS = ("agents/*/memory", "agents/*/memory/*", "agents/*/journal", "
 CHECK_COMMANDS = (
     ("init", ["init"]),
     ("doctor", ["doctor"]),
-    ("status", ["status"]),
+    # --no-prs keeps the smoke check local: a slow GitHub API must not time
+    # out the hourly update tick.
+    ("status", ["status", "--no-prs"]),
     ("metrics", ["metrics", "--days", "1"]),
 )
 RESTART_HINT = "systemctl --user show agentsctl.service -p ActiveEnterTimestamp"

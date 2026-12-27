@@ -14,16 +14,68 @@ than the cutoff, which also cleans crashes that never produced a run row.
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import db
+from . import db, version_pin
 from .config import Settings
 
 TERMINAL_STATES = ("done", "dead", "cancelled")
 _MESSAGE_FILTER = "state IN ('done', 'dead', 'cancelled') AND COALESCE(completed_at, updated_at) < ?"
+
+
+def _org_config_raw(settings: Settings) -> dict:
+    try:
+        raw = json.loads(settings.org_config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def cli_versions_policy(settings: Settings) -> dict:
+    """Resolved ``retention.cli_versions`` config, env-overridable, safe defaults.
+
+    ``enabled`` defaults to true; ``keep_previous`` defaults to
+    :data:`version_pin.DEFAULT_KEEP_PREVIOUS` and is clamped at zero. Invalid
+    values fall back to the default rather than failing a retention run.
+    """
+    enabled = True
+    keep_previous = version_pin.DEFAULT_KEEP_PREVIOUS
+    block = _org_config_raw(settings).get("retention")
+    cli = block.get("cli_versions") if isinstance(block, dict) else None
+    if isinstance(cli, bool):
+        enabled = cli
+    elif isinstance(cli, dict):
+        if isinstance(cli.get("enabled"), bool):
+            enabled = cli["enabled"]
+        value = cli.get("keep_previous")
+        if isinstance(value, int) and not isinstance(value, bool):
+            keep_previous = value
+    override = settings.get("AGENTS_CLI_KEEP_PREVIOUS")
+    if override not in (None, ""):
+        try:
+            keep_previous = int(str(override).strip())
+        except ValueError:
+            pass
+    return {"enabled": enabled, "keep_previous": max(0, keep_previous)}
+
+
+def agent_cli_pins(settings: Settings) -> dict[str, str]:
+    """Per-lane ``agents.<name>.cli_version`` values from org.json."""
+    agents = _org_config_raw(settings).get("agents")
+    pins: dict[str, str] = {}
+    if not isinstance(agents, dict):
+        return pins
+    for name, item in agents.items():
+        if not isinstance(item, dict):
+            continue
+        value = item.get("cli_version")
+        if isinstance(value, str) and version_pin.is_cli_version(value):
+            pins[str(name)] = value.strip()
+    return pins
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -72,6 +124,40 @@ def _old(path: Path, cutoff: str) -> bool:
     except (OSError, ValueError):
         return False
     return db.iso(mtime) < cutoff
+
+
+def counts(conn: sqlite3.Connection, settings: Settings) -> dict:
+    """Read-only before/after counts for a runtime retention run.
+
+    Counts top-level entries under the run, out and outbox attachment
+    directories plus rows in every table of ``runtime/db/agents.sqlite``.
+    """
+    def _tree(path: Path) -> dict:
+        dirs = files = 0
+        if path.is_dir():
+            for child in path.iterdir():
+                if child.is_dir():
+                    dirs += 1
+                else:
+                    files += 1
+        return {"path": str(path), "dirs": dirs, "files": files}
+
+    tables: dict[str, int] = {}
+    names = [
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+        ).fetchall()
+    ]
+    for name in names:
+        quoted = name.replace('"', '""')
+        tables[name] = conn.execute(f'SELECT COUNT(*) FROM "{quoted}"').fetchone()[0]
+    return {
+        "runs": _tree(settings.runtime_dir / "runs"),
+        "out": _tree(settings.out_dir),
+        "outbox_attachments": _tree(settings.home / "outbox" / "attachments"),
+        "tables": tables,
+    }
 
 
 def prune(
@@ -192,9 +278,11 @@ def prune(
                 conn.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", run_ids)
             if message_ids:
                 placeholders = ", ".join("?" for _ in message_ids)
-                # SI-049 claims reference the message; drop them with it so
-                # FK enforcement does not block retention.
+                # SI-049 claims and dispatch dedupe aliases reference the
+                # message; drop them with it so FK enforcement does not block
+                # retention on databases whose table predates ON DELETE CASCADE.
                 conn.execute(f"DELETE FROM intent_claims WHERE message_id IN ({placeholders})", message_ids)
+                conn.execute(f"DELETE FROM dispatch_aliases WHERE message_id IN ({placeholders})", message_ids)
                 conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", message_ids)
             conn.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM email_messages WHERE created_at < ?", (cutoff,))
@@ -276,6 +364,19 @@ def prune(
     report["snapshots"] = snapshot_store.prune(
         settings, days=days, dry_run=dry_run
     )
+    cli_policy = cli_versions_policy(settings)
+    if cli_policy["enabled"]:
+        report["cli_versions"] = version_pin.prune_versions(
+            version_pin.versions_dir(
+                settings.home, settings.get(version_pin.VERSIONS_DIR_ENV)
+            ),
+            pinned=version_pin.pinned_version(),
+            keep_previous=cli_policy["keep_previous"],
+            agent_pins=agent_cli_pins(settings),
+            dry_run=dry_run,
+        )
+    else:
+        report["cli_versions"] = {"enabled": False, "skipped": True}
 
     if vacuum and not dry_run:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

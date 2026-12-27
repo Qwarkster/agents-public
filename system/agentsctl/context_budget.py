@@ -92,6 +92,8 @@ import shlex
 import tempfile
 from pathlib import Path
 
+from . import expansion_profile
+
 DEFAULT_TOOL = "tool"
 DEFAULT_PER_TOOL_BYTES = 20_000
 # SI-173: cap the aggregate of every tool result in one assistant turn. The
@@ -943,6 +945,7 @@ def budget_for(
     per_tool = _int_or(org_limit, _int_or(env_limit, DEFAULT_PER_TOOL_BYTES))
     if per_tool_override is not None:
         per_tool = max(0, int(per_tool_override))
+    per_tool = expansion_profile.effective_per_tool(per_tool)
     per_turn_override = getattr(agent, "context_max_bytes_per_turn", None)
     per_turn_org = (limits or {}).get("context_max_bytes_per_turn")
     per_turn_env = getattr(
@@ -963,6 +966,7 @@ def budget_for(
         for key, value in configured_verbs.items():
             if isinstance(key, str) and key.strip():
                 verb_limits[key.strip()] = max(0, int(value))
+    verb_limits = expansion_profile.effective_verb_limits(verb_limits)
     return ContextBudget(
         limit,
         per_tool_limit=per_tool,

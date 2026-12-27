@@ -25,6 +25,7 @@ from . import mbt
 MAX_SUMMARY_CHARS = 4000
 MAX_TEXT_CHARS = 6000
 MAX_QUESTIONS = 10
+MAX_RECOMMENDATION_CHARS = 1000
 MAX_ARTIFACTS = 10
 MAX_NOTE_CHARS = 600
 MAX_ITEM_CHARS = 1000
@@ -209,6 +210,7 @@ def _payload(
     subject: object = "",
     summary: object = "",
     questions: object = None,
+    recommendation: object = None,
     artifacts: object = None,
     message_id: object = None,
     action: object = None,
@@ -228,6 +230,7 @@ def _payload(
         "subject": _clip(subject, 200) or "(no subject)",
         "summary": _clip(summary, MAX_SUMMARY_CHARS) or "(no summary)",
         "questions": _questions(questions),
+        "recommendation": _clip(recommendation, MAX_RECOMMENDATION_CHARS),
         "artifacts": _artifacts(artifacts),
         "ticket": ticket,
         "action": action_text,
@@ -258,6 +261,8 @@ def render_text(**kwargs: object) -> str:
     if data["questions"]:
         lines += ["", "QUESTIONS"]
         lines += [f"{index}. {question}" for index, question in enumerate(data["questions"], 1)]
+    if data["recommendation"]:
+        lines += ["", "RECOMMENDATION", str(data["recommendation"])]
     if data["artifacts"]:
         lines += ["", "ARTIFACTS"]
         for artifact in data["artifacts"]:
@@ -367,18 +372,36 @@ def render_html(**kwargs: object) -> str:
         'white-space:pre-wrap;word-break:break-word">' + _escape(data["summary"], MAX_SUMMARY_CHARS) + "</div></td></tr>"
     )
 
-    if questions:
-        items = "".join(
-            '<li style="margin:0 0 8px;line-height:1.55">' + _escape(question, MAX_ITEM_CHARS) + "</li>"
-            for question in questions
-        )
+    recommendation = data["recommendation"]
+    if questions or recommendation:
+        card: list[str] = []
+        if questions:
+            items = "".join(
+                '<li style="margin:0 0 8px;line-height:1.55">' + _escape(question, MAX_ITEM_CHARS) + "</li>"
+                for question in questions
+            )
+            card.append(
+                '<ol style="margin:0;padding-left:20px;color:#1f2328;font-size:15px">' + items + "</ol>"
+            )
+        if recommendation:
+            separator = "border-top:1px solid #f2d98c;padding-top:10px;margin-top:10px;" if questions else ""
+            card.append(
+                '<div style="' + separator + '">'
+                '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.8px;'
+                'color:#9a6700;font-weight:700;margin-bottom:4px">Recommendation</div>'
+                '<div style="color:#1f2328;font-size:15px;line-height:1.55;'
+                'white-space:pre-wrap;word-break:break-word">'
+                + _escape(recommendation, MAX_RECOMMENDATION_CHARS)
+                + "</div></div>"
+            )
+        title = "Needs your answer" if questions else "Recommendation"
         blocks.append('<tr><td style="height:12px;line-height:12px">&nbsp;</td></tr>')
         blocks.append(
             '<tr><td class="card q" style="background:#fff8c5;border:1px solid #f2d98c;'
             'border-left:4px solid #d29922;border-radius:10px;padding:16px 18px">'
             '<div style="font-size:11px;text-transform:uppercase;letter-spacing:.8px;'
-            'color:#9a6700;font-weight:700;margin-bottom:8px">Needs your answer</div>'
-            '<ol style="margin:0;padding-left:20px;color:#1f2328;font-size:15px">' + items + "</ol></td></tr>"
+            'color:#9a6700;font-weight:700;margin-bottom:8px">' + title + "</div>"
+            + "".join(card) + "</td></tr>"
         )
 
     if artifacts:

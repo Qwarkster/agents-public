@@ -9,6 +9,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from system.agentsctl import db, memory
 from system.agentsctl.config import Settings
@@ -119,7 +120,11 @@ class ParsedFactsMirrorTests(unittest.TestCase):
         first, first_stats = self.index()
         self.assertEqual(first_stats["markdown_parsed"], 1)
         self.assertEqual(first_stats["markdown_cached"], 0)
-        self.assertTrue(memory._facts_cache_path(self.shared).is_file())
+        cache = memory._facts_cache_path(self.shared, self.home)
+        self.assertTrue(cache.is_file())
+        self.assertIn("runtime", cache.parts)
+        self.assertIn("cache", cache.parts)
+        self.assertFalse((self.shared.parent / "facts.md.parsed.json").exists())
 
         second, second_stats = self.index()
         self.assertEqual(second_stats["markdown_parsed"], 0)
@@ -142,9 +147,35 @@ class ParsedFactsMirrorTests(unittest.TestCase):
 
     def test_corrupt_mirror_falls_back_to_a_fresh_parse(self) -> None:
         self.index()
-        memory._facts_cache_path(self.shared).write_text("{not json", encoding="utf-8")
+        memory._facts_cache_path(self.shared, self.home).write_text(
+            "{not json", encoding="utf-8"
+        )
 
         entries, stats = self.index()
 
         self.assertEqual(stats["markdown_parsed"], 1)
         self.assertIn("deploy.tool", [item["key"] for item in entries])
+
+    def test_fact_index_skips_the_markdown_cache_when_db_rows_cover_keys(self) -> None:
+        for index in range(3):
+            memory.upsert(
+                self.conn,
+                scope="shared",
+                owner="shared",
+                key=f"db.fact{index}",
+                value=f"database fact {index}",
+                confidence=0.9,
+            )
+        stats: dict = {}
+        with mock.patch.object(
+            memory, "_markdown_facts", side_effect=AssertionError("markdown loaded")
+        ):
+            entries = memory.fact_index(
+                self.conn, self.home, self.profile, "main", limit=2, stats=stats
+            )
+
+        self.assertEqual([item["key"] for item in entries], ["db.fact0", "db.fact1"])
+        self.assertEqual(stats["markdown_skipped"], 1)
+        self.assertEqual(stats["markdown_parsed"], 0)
+        self.assertEqual(stats["markdown_cached"], 0)
+        self.assertFalse(memory._facts_cache_path(self.shared, self.home).exists())

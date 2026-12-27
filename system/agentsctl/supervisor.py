@@ -15,7 +15,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from . import acp_pool, checkout_guard, cleanup as cleanup_store, db, email_intake, external, gates, inbox, join, location, low_power, memory as memory_store, notifier, outbox, restart as restart_mod, retention, runner, scheduler, selfcheck, stop_policy
+from . import acp_pool, checkout_guard, cleanup as cleanup_store, db, email_intake, external, gates, inbox, join, location, low_power, memory as memory_store, notifier, outbox, restart as restart_mod, restart_resume, retention, runner, schedule_store, scheduler, selfcheck, stop_policy
 from .config import Org, Settings
 from .inbox import Mailbox
 
@@ -25,7 +25,9 @@ except ImportError:  # non-POSIX: lock degrades to a no-op
     fcntl = None
 
 
-def finalize_stopped_runs(settings, causes: dict[int, str], *, mailbox=None) -> int:
+def finalize_stopped_runs(
+    settings, causes: dict[int, str], *, mailbox=None, restart: bool = False
+) -> int:
     """Close out runs the stop ladder signalled, so no row stays ``running``.
 
     A SIGKILLed runner never reaches its own finalizer; without this the run
@@ -33,6 +35,11 @@ def finalize_stopped_runs(settings, causes: dict[int, str], *, mailbox=None) -> 
     it, i.e. past the 2x-lease bound SI-071 sets. The run is failed with its
     ``stop_cause`` and a failed ``result.json`` naming it is written; the
     message goes through the normal retry/dead-letter policy.
+
+    With ``restart=True`` (a queued supervisor restart, not an external stop)
+    the message instead returns to ``queued`` without burning an attempt and
+    with its session id and checkpoint preserved, so the new supervisor resumes
+    the same task in the same session.
     """
     if not causes:
         return 0
@@ -64,6 +71,40 @@ def finalize_stopped_runs(settings, causes: dict[int, str], *, mailbox=None) -> 
                     (row["message_id"],),
                 ).fetchone()
                 if message is not None:
+                    if restart:
+                        out_dir = settings.out_dir / row["id"]
+                        checkpoint, _agent_written, checkpoint_path = (
+                            restart_resume.capture_checkpoint(
+                                settings,
+                                result_path=out_dir / "result.json",
+                                out_dir=out_dir,
+                                run_id=row["id"],
+                                session_id=message["session_id"],
+                                fallback_text=runner.live_checkpoint_text(row["id"]),
+                            )
+                        )
+                        restart_resume.record_checkpoint(
+                            conn,
+                            message_id=message["id"],
+                            run_id=row["id"],
+                            agent=message["recipient"],
+                            session_id=message["session_id"],
+                            checkpoint=checkpoint,
+                            checkpoint_path=checkpoint_path,
+                            agent_written=True,
+                            reason="restart stop fallback",
+                        )
+                        if restart_resume.requeue_for_restart(
+                            conn,
+                            message_id=message["id"],
+                            session_id=message["session_id"],
+                            reason="restart stop fallback",
+                            checkpoint_path=checkpoint_path,
+                            run_id=row["id"],
+                            agent=message["recipient"],
+                        ):
+                            closed += 1
+                            continue
                     inbox.fail(conn, message, error, mailbox=mailbox)
                 closed += 1
         conn.commit()
@@ -94,7 +135,7 @@ class Supervisor:
         self._last_outbox_drain = 0.0
         # monotonic time of the last worktree-cleanup queue drain
         self._worktree_drain_at = 0.0
-        self._org_mtime: float | None = None
+        self._org_mtime: tuple[float | None, float | None] | None = None
         # Raw text of the org document currently in force. A shrinking reload
         # (clobbered registry) snapshots this before the smaller org wins.
         self._org_document: str | None = None
@@ -106,6 +147,11 @@ class Supervisor:
         # set when a queued restart must be followed by a detached respawn
         # (process backend); cmd_daemon spawns it after releasing the lock
         self.respawn_requested = False
+        # True while this supervisor is stopping FOR a queued restart, so the
+        # stop path parks active messages as restart-resumable instead of
+        # failing them; cleared is never needed (the process exits).
+        self._restarting = False
+        self._restart_checkpointed_at: float | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, settings.max_parallel), thread_name_prefix="agent-run"
         )
@@ -192,11 +238,18 @@ class Supervisor:
         self._org_document = self._read_org_document()
         return conn
 
-    def _org_config_mtime(self) -> float | None:
+    def _org_config_mtime(self) -> tuple[float | None, float | None]:
         try:
-            return self.settings.org_config_path.stat().st_mtime
+            config_mtime = self.settings.org_config_path.stat().st_mtime
         except OSError:
-            return None
+            config_mtime = None
+        try:
+            store_mtime = schedule_store.store_path(
+                self.settings.org_config_path
+            ).stat().st_mtime
+        except OSError:
+            store_mtime = None
+        return config_mtime, store_mtime
 
     def _read_org_document(self) -> str | None:
         try:
@@ -243,7 +296,7 @@ class Supervisor:
         kept, so a typo cannot stop the whole org.
         """
         mtime = self._org_config_mtime()
-        if mtime is None or mtime == self._org_mtime:
+        if mtime[0] is None or mtime == self._org_mtime:
             return False
         self._org_mtime = mtime
         document = self._read_org_document()
@@ -334,7 +387,15 @@ class Supervisor:
                     )
                 except Exception:
                     pass
-        finalize_stopped_runs(self.settings, causes, mailbox=self.mailbox)
+        restart_context = self._restarting or (
+            restart_mod.pending(self.settings) is not None
+        )
+        finalize_stopped_runs(
+            self.settings,
+            causes,
+            mailbox=self.mailbox,
+            restart=restart_context,
+        )
         self.acp_pool.close()
 
     def close(self) -> None:
@@ -343,32 +404,89 @@ class Supervisor:
 
     # -- dispatch --------------------------------------------------------
     def _capacity(self) -> int:
-        """Dispatch cap for this tick: the operator's manual percentage."""
+        """Dispatch cap for this tick: the operator's Active Agents count.
+
+        0 means no dispatch: ``_slots`` clamps to 0 and ``dispatch`` stops
+        claiming while queued work holds.
+        """
         try:
             return low_power.effective_cap(
                 self.settings,
                 getattr(self.org, "peak_window", None),
                 enabled=low_power.enabled(self.org),
                 default_percentage=low_power.default_percentage(self.org),
+                default_agents=low_power.default_agents(
+                    self.org, self.settings.max_parallel
+                ),
             )
         except Exception:  # pragma: no cover - never starve the queue on state I/O
             return self.settings.max_parallel
 
-    def _dispatch_order(self) -> list:
-        """Agents in least-recently-served order, config order breaking ties.
+    def _claimable_depth(
+        self, conn, agent: str, park_from: set[str] | None = None
+    ) -> int:
+        """Count queued messages this agent could claim right now.
 
-        Walking ``org.enabled_agents()`` in static config order let the
-        earliest agents re-claim every freed slot, so a later agent with
-        queued work (e.g. reviewer behind a main/ops backlog) could wait
-        indefinitely -- most visibly while a manual Low Power cap holds the
-        global cap low. Rotating on last dispatch bounds each queued agent's wait to one
-        turn per free slot.
+        Mirrors the claimability filter in :func:`inbox.claim` without mutating
+        state: due, ungated, non-``chain_apply`` rows, excluding parked periodic
+        ticks. One indexed COUNT per eligible agent per dispatch pass.
+        """
+        now_ts = db.iso()
+        parked = sorted(park_from or ())
+        park_sql = ""
+        params: list = [agent, now_ts]
+        if parked:
+            placeholders = ", ".join("?" for _ in parked)
+            park_sql = (
+                f" AND NOT (sender IN ({placeholders})"
+                " AND COALESCE(json_extract(refs_json, '$.outside_window'), 0) != 1)"
+            )
+            params.extend(parked)
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS n FROM messages
+            WHERE recipient = ? AND state = 'queued'
+              AND (not_before IS NULL OR not_before <= ?)
+              AND (
+                    COALESCE(json_array_length(refs_json, '$.depends_on'), 0) = 0
+                    OR json_extract(refs_json, '$.gate_released_at') IS NOT NULL
+                  )
+              AND json_extract(refs_json, '$.chain_apply') IS NULL
+              {park_sql}
+            """,
+            tuple(params),
+        ).fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def _dispatch_order(
+        self, conn=None, park_from: set[str] | None = None
+    ) -> list:
+        """Eligible agents by longest claimable queue, then least-recently-served.
+
+        Deep queues must drain rather than advance one item per fair turn (pm
+        piled up 22 queued while round-robin served everyone evenly). Config
+        order remains the final tie-break via stable sort, and LRU still
+        rotates equal-depth queues so no agent starves. Busy agents are skipped
+        both for counting and dispatch.
         """
         with self._lock:
             served = dict(self._last_served)
+            busy = set(self._busy)
+        agents = self.org.enabled_agents()
+        depths: dict[str, int] = {}
+        if conn is not None:
+            for agent in agents:
+                if agent.name in busy:
+                    continue
+                depths[agent.name] = self._claimable_depth(
+                    conn, agent.name, park_from
+                )
         return sorted(
-            self.org.enabled_agents(),
-            key=lambda agent: served.get(agent.name, -1),
+            agents,
+            key=lambda agent: (
+                -depths.get(agent.name, 0),
+                served.get(agent.name, -1),
+            ),
         )
 
     def _slots(self) -> int:
@@ -444,7 +562,21 @@ class Supervisor:
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if row is None or row["state"] not in {"claimed", "running"}:
                 return
-            state = inbox.fail(conn, row, f"worker crashed: {exc}", mailbox=self.mailbox)
+            intent = restart_resume.get_intent(conn, message_id)
+            if restart_resume.is_active(intent):
+                restart_resume.requeue_for_restart(
+                    conn,
+                    message_id=message_id,
+                    session_id=row["session_id"],
+                    reason=intent.get("reason") or "restart requested",
+                    checkpoint_path=intent.get("checkpoint_path"),
+                    run_id=intent.get("run_id"),
+                    agent=row["recipient"],
+                    requested_at=intent.get("requested_at"),
+                )
+                state = "queued"
+            else:
+                state = inbox.fail(conn, row, f"worker crashed: {exc}", mailbox=self.mailbox)
             print(f"[{db.iso()}] {agent_name}: crashed -> {state} ({message_id})", file=sys.stderr)
         except Exception as fatal:
             print(f"[{db.iso()}] {agent_name}: crash cleanup failed: {fatal}", file=sys.stderr)
@@ -501,6 +633,8 @@ class Supervisor:
         return False
 
     def dispatch(self, conn) -> int:
+        if restart_mod.pending(self.settings) is not None:
+            return 0
         dispatched = 0
         # Outside the window, periodic scheduler ticks stay queued ("parked")
         # instead of spending tokens. Inbound/on-demand work still runs, and a
@@ -513,9 +647,13 @@ class Supervisor:
             asleep = False
         park_from = {"scheduler"} if asleep else None
         while not self._stop.is_set() and self._slots() > 0:
+            if restart_mod.pending(self.settings) is not None:
+                break
             claimed_any = False
-            for agent in self._dispatch_order():
+            for agent in self._dispatch_order(conn, park_from=park_from):
                 if self._slots() <= 0:
+                    break
+                if restart_mod.pending(self.settings) is not None:
                     break
                 with self._lock:
                     if agent.name in self._busy:
@@ -570,44 +708,8 @@ class Supervisor:
         except Exception:
             pass
 
-    def _restart_if_requested(self, conn) -> None:
-        """Honor a queued restart once no agent run is in flight.
-
-        ``AGENTS_RESTART_IDLE_STARVE_SECONDS`` (default 900, 0 disables) bounds
-        the wait: a request pending longer than that is honored even with runs
-        active, so a sustained backlog can never starve it forever. The default
-        exceeds the ops p90 run (~550 s) so a deploy restart rarely kills one.
-        Dispatch stops immediately and the daemon still drains before exiting.
-        """
-        self._drain_web_request(conn)
-        pending = restart_mod.pending(self.settings)
-        if pending is None:
-            return
-        with self._lock:
-            active = self._active
-        starve_after = self.settings.get_int("AGENTS_RESTART_IDLE_STARVE_SECONDS", 900)
-        age = pending["age_s"]
-        if active and (starve_after <= 0 or age is None or age < starve_after):
-            return
-        detail = restart_mod.take_request_detail(self.settings)
-        if detail is None:
-            return
-        reason = detail["log_text"]
+    def _audit_restart(self, conn, detail: dict, age: float | None, *, forced: str | None = None) -> None:
         unit = restart_mod.managed_unit(os.getpid())
-        if unit:
-            # systemd owns the process here (Restart=always), so a plain exit
-            # is enough; spawning here would race the unit's own respawn.
-            action = f"exiting; {unit} will respawn"
-        else:
-            # bare process backend: nobody else will start us again
-            self.respawn_requested = True
-            action = "respawning a detached replacement after drain"
-        starved = f"; starved {age:.0f}s with {active} run(s) active" if active else ""
-        print(
-            f"[{db.iso()}] restart requested ({reason or 'no reason'}); "
-            f"pid={os.getpid()} build={restart_mod.build_id(self.settings)}; {action}{starved}",
-            file=sys.stderr,
-        )
         try:
             db.audit(
                 conn,
@@ -621,12 +723,110 @@ class Supervisor:
                     "pid": os.getpid(),
                     "backend": "systemd" if unit else "process",
                     "unit": unit,
-                    "idle_starve_s": round(age, 1) if active else None,
+                    "pending_s": round(age, 1) if age is not None else None,
+                    "forced": forced,
                 },
             )
         except Exception:
             pass
+
+    def _restart_if_requested(self, conn) -> bool:
+        """Stop dispatch for a queued restart and restart promptly.
+
+        A pending request pauses all new claims immediately (``dispatch`` also
+        checks it). In-flight runs watch the request themselves, receive a
+        mid-run notice, write a checkpoint and end their turn; the request is
+        consumed as soon as no run is active, then the daemon exits (systemd or
+        the detached replacement respawns it).
+
+        The wait is bounded, never indefinite: after
+        ``stop_policy.restart_grace_seconds`` (or shortly after every active
+        run has checkpointed, ``restart_finish_grace_seconds``) the existing
+        graceful SIGTERM ladder stops whatever is still running, and the
+        interrupted messages resume in the same session from their checkpoint
+        after boot. Returns True while dispatch must stay paused because a
+        request is still pending.
+        """
+        self._drain_web_request(conn)
+        pending = restart_mod.pending(self.settings)
+        if pending is None:
+            self._restart_checkpointed_at = None
+            return False
+        with self._lock:
+            active = self._active
+        if active:
+            try:
+                restart_resume.ensure_live_intents(conn, self.settings, pending)
+            except Exception:
+                pass
+            now = time.time()
+            grace = stop_policy.restart_grace_seconds(self.settings)
+            requested = restart_mod._iso_to_epoch(pending.get("requested_at") or "")
+            deadline = (requested if requested is not None else now) + grace
+            forced_reason: str | None = None
+            if now >= deadline:
+                forced_reason = f"restart grace {grace}s elapsed"
+            else:
+                ready, live = restart_resume.all_checkpointed(
+                    conn, pending.get("requested_at")
+                )
+                if ready and live:
+                    if self._restart_checkpointed_at is None:
+                        self._restart_checkpointed_at = time.monotonic()
+                    finish_grace = stop_policy.restart_finish_grace_seconds(self.settings)
+                    elapsed = time.monotonic() - self._restart_checkpointed_at
+                    if elapsed >= finish_grace:
+                        forced_reason = (
+                            f"all {live} run(s) checkpointed; finish grace "
+                            f"{finish_grace}s elapsed"
+                        )
+                else:
+                    self._restart_checkpointed_at = None
+            if forced_reason is None:
+                return True
+            detail = restart_mod.take_request_detail(self.settings)
+            if detail is None:
+                return False
+            reason = detail["log_text"]
+            age = pending["age_s"]
+            waited = f"; pending {age:.0f}s" if age is not None else ""
+            if not restart_mod.managed_unit(os.getpid()):
+                self.respawn_requested = True
+            print(
+                f"[{db.iso()}] restart requested ({reason or 'no reason'}); "
+                f"pid={os.getpid()} build={restart_mod.build_id(self.settings)}; "
+                f"stopping {active} active run(s): {forced_reason}{waited}",
+                file=sys.stderr,
+            )
+            self._audit_restart(conn, detail, age, forced=forced_reason)
+            self._restarting = True
+            self.stop()
+            return True
+        detail = restart_mod.take_request_detail(self.settings)
+        if detail is None:
+            return False
+        reason = detail["log_text"]
+        unit = restart_mod.managed_unit(os.getpid())
+        if unit:
+            # systemd owns the process here (Restart=always), so a plain exit
+            # is enough; spawning here would race the unit's own respawn.
+            action = f"exiting; {unit} will respawn"
+        else:
+            # bare process backend: nobody else will start us again
+            self.respawn_requested = True
+            action = "respawning a detached replacement after drain"
+        age = pending["age_s"]
+        waited = f"; pending {age:.0f}s" if age is not None else ""
+        print(
+            f"[{db.iso()}] restart requested ({reason or 'no reason'}); "
+            f"pid={os.getpid()} build={restart_mod.build_id(self.settings)}; {action}{waited}",
+            file=sys.stderr,
+        )
+        self._audit_restart(conn, detail, age)
+        self._restart_checkpointed_at = None
+        self._restarting = True
         self.stop()
+        return True
 
     # -- post-restart verification ---------------------------------------
     def _verify_startup(self, conn) -> None:
@@ -718,6 +918,36 @@ class Supervisor:
             db.audit(conn, "supervisor", "memory.garden.error", None, {"error": str(exc)})
             return None
         db.audit(conn, "supervisor", "memory.garden", None, report)
+        warnings = report.get("warnings") or []
+        if warnings:
+            kinds = sorted(
+                {str(item.get("kind") or "warning") for item in warnings if isinstance(item, dict)}
+            )
+            lines = []
+            for item in warnings:
+                if not isinstance(item, dict):
+                    continue
+                where = item.get("path") or f"{item.get('rows')} rows"
+                lines.append(
+                    f"{item.get('kind') or 'warning'} {where} > {item.get('limit')}"
+                )
+            try:
+                notifier.alert_once(
+                    self.settings,
+                    "memory-warnings:" + "|".join(kinds),
+                    f"memory garden warnings: {len(warnings)}",
+                    "\n".join(lines)
+                    + "\n\nRun ./agentsctl health and ./agentsctl memory garden --dry-run",
+                    conn=conn,
+                )
+            except Exception as exc:  # alerting must never stop dispatch
+                db.audit(
+                    conn,
+                    "supervisor",
+                    "memory.garden.alert_error",
+                    None,
+                    {"error": str(exc)},
+                )
         return report
 
     def _prune_if_due(self, conn) -> dict | None:
@@ -917,6 +1147,12 @@ class Supervisor:
             if pre_boot:
                 db.audit(conn, "supervisor", "run.reaped_pre_boot", None, {"runs": pre_boot})
                 print(f"[{db.iso()}] reaped {pre_boot} run(s) left over from a previous supervisor", file=sys.stderr)
+            resumable = restart_resume.reconcile_on_boot(conn, self.settings, mailbox=self.mailbox)
+            if resumable:
+                print(
+                    f"[{db.iso()}] resuming {len(resumable)} task(s) interrupted by the previous restart",
+                    file=sys.stderr,
+                )
             while not self._stop.is_set():
                 try:
                     self.reload_org_if_changed(conn)
@@ -944,10 +1180,11 @@ class Supervisor:
                     self._drain_worktree_requests(conn)
                     self._poll_email_if_due(conn)
                     self._drain_outbox_if_due(conn)
-                    self._restart_if_requested(conn)
+                    dispatch_paused = self._restart_if_requested(conn)
                     if self._stop.is_set():
                         break
-                    self.dispatch(conn)
+                    if not dispatch_paused:
+                        self.dispatch(conn)
                     selfcheck.record_tick(self.settings)
                     self._restamp_after_first_tick(conn)
                     self._selfcheck_if_due(conn)

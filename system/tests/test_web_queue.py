@@ -198,6 +198,29 @@ class WebQueueTests(unittest.TestCase):
                     {"id", "subject", "state", "type", "priority", "project", "created_at"},
                 )
 
+    def test_queue_item_exposes_run_timing_for_review_rows(self) -> None:
+        reviewed = self.enqueue("alpha", "review report")
+        self.conn.execute(
+            "UPDATE messages SET state = 'user_review', completed_at = ? WHERE id = ?",
+            ("2026-12-24T12:06:30Z", reviewed),
+        )
+        self.conn.execute(
+            "INSERT INTO runs (id, message_id, agent, status, started_at, ended_at)"
+            " VALUES ('run-review', ?, 'alpha', 'completed', ?, ?)",
+            (reviewed, "2026-12-24T12:00:00Z", "2026-12-24T12:02:00Z"),
+        )
+        self.conn.execute(
+            "INSERT INTO runs (id, message_id, agent, status, started_at, ended_at)"
+            " VALUES ('run-review-new', ?, 'alpha', 'completed', ?, ?)",
+            (reviewed, "2026-12-24T12:05:00Z", "2026-12-24T12:06:00Z"),
+        )
+        self.conn.commit()
+        item = self.by_name(self.snapshot())["alpha"]["items"][0]
+        self.assertEqual(item["run_id"], "run-review-new")
+        self.assertEqual(item["run_started_at"], "2026-12-24T12:05:00Z")
+        self.assertEqual(item["run_ended_at"], "2026-12-24T12:06:00Z")
+        self.assertEqual(item["duration_seconds"], 60.0)
+
     def test_multiple_agents_get_only_their_own_items(self) -> None:
         first = self.enqueue("alpha", "alpha one", "2026-11-19T00:00:01Z")
         second = self.enqueue("beta", "beta one", "2026-11-19T00:00:02Z")

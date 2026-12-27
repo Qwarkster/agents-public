@@ -30,6 +30,7 @@ every other outbox item — agents have no SMTP egress.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import timedelta
 
 from . import db, inbox, location, outbox
@@ -127,6 +128,45 @@ def subject_token(subject: str | None) -> str:
     return words[-1] if words else "unknown"
 
 
+def resolve_peer(settings: Settings, peer: str | None) -> str:
+    """Resolve a configured peer location name or a literal address to a mailbox.
+
+    Schedules name the peer site (``office``) instead of a baked-in address,
+    so the mailbox comes from this host's ``AGENTS_LOCATION_PEERS``.
+    """
+    value = (peer or "").strip()
+    if not value:
+        raise LoopbackError("loopback peer must be an email address or configured peer name")
+    if "@" in value:
+        return value
+    try:
+        site = location.load(settings)
+    except location.LocationError as exc:
+        raise LoopbackError(str(exc)) from exc
+    address = site.peer_address(value)
+    if address is None:
+        known = ", ".join(sorted(site.peers)) or "(none)"
+        raise LoopbackError(
+            f"unknown location {value!r}; configured peers: {known}. "
+            "Set AGENTS_LOCATION_PEERS=name=address@example.com"
+        )
+    return address
+
+
+def configured_peer_addresses(settings: Settings) -> set[str] | None:
+    """Configured peer mailboxes on this host, or ``None`` when unreadable.
+
+    Loopback status/alerting only counts real configured peers: a historical
+    audit row for a placeholder address must not keep raising a false stale
+    alert on a host that never configured it.
+    """
+    try:
+        site = location.load(settings)
+    except location.LocationError:
+        return None
+    return {address.strip().lower() for address in site.peers.values()}
+
+
 def send_ping(
     conn,
     settings: Settings,
@@ -136,12 +176,13 @@ def send_ping(
 ) -> dict:
     """Queue one loopback ping and record the attempt.
 
-    Raises ``LoopbackError`` when the peer is empty or email is not configured;
-    the caller turns that into a config error before anything is recorded.
+    ``peer`` may be a configured peer location name (from
+    ``AGENTS_LOCATION_PEERS``) or a full email address; the recorded audit
+    target is always the resolved mailbox. Raises ``LoopbackError`` when the
+    peer is empty or unknown, or email is not configured; the caller turns
+    that into a config error before anything is recorded.
     """
-    peer = (peer or "").strip()
-    if not peer or "@" not in peer:
-        raise LoopbackError(f"loopback peer must be an email address, got {peer!r}")
+    peer = resolve_peer(settings, peer)
     token = db.new_id("ping")
     subject = ping_subject(token, location.load(settings).name)
     body = (
@@ -283,6 +324,7 @@ def status(
     stale_days: int = STALE_DAYS,
     grace_minutes: int = GRACE_MINUTES,
     now: str | None = None,
+    configured_peers: Iterable[str] | None = None,
 ) -> dict:
     """Per-peer round-trip health, newest event wins.
 
@@ -293,8 +335,15 @@ def status(
     (default ``GRACE_MINUTES``, one hour). After that it counts, so a peer
     turns stale when its newest receipt ages out of ``stale_days`` or its
     newest send stays unanswered past the grace window. ``stale`` is the
-    negation of ``healthy``.
+    negation of ``healthy``. When ``configured_peers`` is given, only rows
+    for those mailboxes are reported, so a non-configured placeholder peer
+    cannot produce a false stale alert.
     """
+    allowed = (
+        None
+        if configured_peers is None
+        else {str(item).strip().lower() for item in configured_peers}
+    )
     peers: dict[str, dict] = {}
     if peer:
         peers[peer] = _peer_row(peer)
@@ -303,9 +352,12 @@ def status(
         "WHERE action IN (?, ?) ORDER BY ts, id",
         (SENT_ACTION, RECEIVED_ACTION),
     ):
-        if peer and row["target"] != peer:
+        target = str(row["target"])
+        if peer and target != peer:
             continue
-        entry = peers.setdefault(row["target"], _peer_row(row["target"]))
+        if allowed is not None and target.strip().lower() not in allowed:
+            continue
+        entry = peers.setdefault(target, _peer_row(target))
         detail = db.loads(row["detail_json"], {}) or {}
         if row["action"] == SENT_ACTION:
             entry["last_sent"] = detail.get("sent_at") or row["ts"]
@@ -340,12 +392,17 @@ def stale_peers(
     now: str | None = None,
     stale_days: int = STALE_DAYS,
     grace_minutes: int = GRACE_MINUTES,
+    configured_peers: Iterable[str] | None = None,
 ) -> list[dict]:
     """Peers whose round trip has not completed (SI-021)."""
     return [
         entry
         for entry in status(
-            conn, now=now, stale_days=stale_days, grace_minutes=grace_minutes
+            conn,
+            now=now,
+            stale_days=stale_days,
+            grace_minutes=grace_minutes,
+            configured_peers=configured_peers,
         )["peers"]
         if entry["stale"]
     ]
@@ -384,7 +441,11 @@ def alert_stale(
     raised: list[dict] = []
     sender = (settings.get("AGENTS_AGENT") or "ops").strip()
     for entry in stale_peers(
-        conn, now=now, stale_days=stale_days, grace_minutes=grace_minutes
+        conn,
+        now=now,
+        stale_days=stale_days,
+        grace_minutes=grace_minutes,
+        configured_peers=configured_peer_addresses(settings),
     ):
         peer = entry["peer"]
         key = f"loopback-stale:{peer}:{_episode(entry)}"

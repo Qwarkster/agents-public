@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Supervisor</title>
+<link rel="stylesheet" href="/static/panel/panel.css">
+</head>
+<body class="mode-columns">
+<header>
+  <div class="brand">agents <span class="dim">/ supervisor</span></div>
+  <div id="health" class="pill">connecting…</div>
+  <div id="restart-indicator" class="pill warn" role="status" aria-live="polite"
+       hidden></div>
+  <div id="dock-bar">
+    <div id="dock-workspaces" role="tablist" aria-label="Workspaces">
+      <button type="button" class="ws-tab on" role="tab" data-workspace="w1"
+              aria-selected="true" tabindex="0" aria-label="Workspace 1"
+              title="Workspace 1">1</button>
+      <button type="button" class="ws-tab" role="tab" data-workspace="w2"
+              aria-selected="false" tabindex="-1" aria-label="Workspace 2"
+              title="Workspace 2">2</button>
+      <button type="button" class="ws-tab" role="tab" data-workspace="w3"
+              aria-selected="false" tabindex="-1" aria-label="Workspace 3"
+              title="Workspace 3">3</button>
+      <button type="button" class="ws-tab" role="tab" data-workspace="w4"
+              aria-selected="false" tabindex="-1" aria-label="Workspace 4"
+              title="Workspace 4">4</button>
+    </div>
+    <div id="dock-add">
+      <button type="button" id="dock-add-panel" class="ws-tab add-panel"
+              aria-expanded="false" aria-controls="dock-pull"
+              aria-label="Add Panel"
+              title="Add Panel: drag a panel into a box to show it"><span
+                class="ap-grip" aria-hidden="true">&#x2807;</span><span
+                class="ap-plus" aria-hidden="true">+</span></button>
+      <div id="dock-pull" role="group" aria-label="Add a panel" hidden></div>
+    </div>
+    <button type="button" id="dock-add-box" class="box-add"
+            title="Add a layout container that stacks panels dropped into it">+ Box</button>
+  </div>
+  <div id="clock-strip">
+    <span id="queue-total" title="Queue totals"></span>
+    <div id="deploy-release" role="status" aria-live="polite"
+         title="Deployed release" hidden></div>
+    <div id="clock" role="timer" aria-label="Manitoba Standard Time (MBT)"></div>
+  </div>
+  <button id="mobile-drive-back" type="button" class="ghost"
+          title="Return to the mobile home screen">Home</button>
+  <button id="help-open" type="button" class="ghost"
+          title="Browse the org README as help (search, sections, deep links)">Help</button>
+</header>
+
+<!-- Mobile/tablet only: panel tabs above the swipe pages. Hidden at >900px. -->
+<nav id="mobile-tabs" role="tablist" aria-label="Panels" hidden></nav>
+
+<div id="auth" class="auth-notice" role="alert" hidden
+     title="The panel token is missing or was not accepted"></div>
+
+<main>
+  <section id="left" class="mode-columns">
+    <div class="panel" id="follow-dock" data-panel="follow" data-name="Following"
+         aria-label="Following panel">
+      <div class="panel-head">
+        <h2>Following</h2>
+        <div id="follow-width" class="seg" data-panel-width="follow"
+             role="group" aria-label="Following panel width">
+          <button type="button" data-width="flex" class="on" aria-pressed="true"
+                  title="Share the panel row with the other panels">Flex</button>
+          <button type="button" data-width="30" aria-pressed="false">30%</button>
+          <button type="button" data-width="40" aria-pressed="false">40%</button>
+          <button type="button" data-width="50" aria-pressed="false"
+                  title="Half the panel row, the maximum fixed width">50%</button>
+        </div>
+      </div>
+      <div class="panel-body follow-body">
+      <div id="d-side">
+        <div id="run-progress" class="run-progress" aria-label="Run progress" hidden>
+          <div id="rp-subject" class="rp-subject" hidden></div>
+          <div class="rp-line">
+            <span id="rp-agent" class="rp-agent"></span>
+            <span id="rp-status" class="rp-status" role="status" aria-live="polite"></span>
+            <span id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"></span>
+            <span id="rp-turn" class="rp-turn" hidden></span>
+            <span id="rp-tokens" class="rp-tokens" hidden></span>
+            <span id="rp-last" class="rp-last" hidden></span>
+            <span id="rp-tools" class="rp-tools"></span>
+          </div>
+          <div id="rp-timing" class="rp-line rp-timing" hidden>
+            <span id="rp-api" class="rp-api" hidden></span>
+            <span id="rp-tooltime" class="rp-tooltime" hidden></span>
+            <span id="rp-turntiming" class="rp-turntiming" hidden></span>
+          </div>
+          <div id="rp-phases" class="rp-phases" hidden></div>
+          <div id="rp-action" class="rp-action" role="status" aria-live="polite"></div>
+        </div>
+        <div id="d-failure" role="status" aria-live="polite" hidden></div>
+        <div id="d-actions"></div>
+        <div id="transcript" class="empty">live transcript appears here</div>
+      </div>
+      </div>
+    </div>
+    <div class="panel" data-panel="agents" data-name="Agents"><div class="panel-head"><h2>Agents</h2></div><div id="agents" class="panel-body"><div class="empty">loading…</div></div></div>
+    <div class="panel" id="queue-panel" data-panel="queue" data-name="Queue">
+      <div class="panel-head"><h2>Queue</h2>
+        <button id="queue-clear-reviews" type="button" class="q-done review-clear"
+                title="Acknowledge all review rows" hidden>Clear reviews</button>
+        <div class="q-legend" id="queue-legend" role="note" aria-label="Queue legend">
+          <span class="q-legend-item"><span class="q-bar-swatch running" aria-hidden="true"></span>running</span>
+          <span class="q-legend-item"><span class="q-bar-swatch runnable" aria-hidden="true"></span>ready</span>
+          <span class="q-legend-item"><span class="q-bar-swatch deferred" aria-hidden="true"></span>deferred</span>
+        </div>
+      </div>
+      <div id="queue" class="empty panel-body">loading…</div>
+    </div>
+    <div class="panel" id="backlog-panel" data-panel="backlog" data-name="Self-improvement">
+      <div class="panel-head">
+        <h2>Self-improvement</h2>
+        <span id="backlog-sprints" class="chips" role="group" aria-label="Sprint filter"></span>
+        <span id="backlog-filters" class="chips"></span>
+        <div id="backlog-tick" class="dim">loading…</div>
+      </div>
+      <div id="backlog" class="empty panel-body">loading…</div>
+    </div>
+    <div class="panel" data-panel="active" data-name="Active"><div class="panel-head"><h2>Active <span id="active-total" class="dim"></span></h2></div><div id="active" class="panel-body"><div class="empty">nothing running</div></div></div>
+    <div class="panel" data-panel="inbox" data-name="Inbox">
+      <div class="panel-head">
+        <h2>Inbox</h2>
+        <div id="filters" class="chips"></div>
+      </div>
+      <div id="messages" class="panel-body"><div class="empty">loading…</div></div>
+    </div>
+    <div class="panel" id="outbox-panel" data-panel="outbox" data-name="Outbox">
+      <div class="panel-head">
+        <h2>Outbox <span id="outbox-count" class="dim"></span></h2>
+        <span id="outbox-filters" class="chips"></span>
+      </div>
+      <div id="outbox" class="panel-body"><div class="empty">loading…</div></div>
+    </div>
+    <div class="panel" id="artifacts-panel" data-panel="artifacts" data-name="Artifacts">
+      <div class="panel-head">
+        <div class="art-head-row">
+          <h2>Artifacts <span id="artifacts-count" class="dim"></span></h2>
+          <div class="art-views" role="radiogroup" aria-label="Artifact layout">
+            <button type="button" class="art-seg" data-art-view="tiled" role="radio" aria-checked="true" tabindex="0">Tiled</button>
+            <button type="button" class="art-seg" data-art-view="list" role="radio" aria-checked="false" tabindex="-1">List</button>
+          </div>
+          <div class="art-tiles" id="art-tile-size" role="radiogroup" aria-label="Tile size">
+            <button type="button" class="art-seg" data-art-tile="small" role="radio" aria-checked="false" tabindex="-1">Small</button>
+            <button type="button" class="art-seg" data-art-tile="large" role="radio" aria-checked="true" tabindex="0">Large</button>
+          </div>
+        </div>
+        <div class="art-tabs" id="art-tabs" role="tablist" aria-label="Artifact collection">
+          <button type="button" class="art-tab" id="art-tab-inbox" data-art-tab="inbox" role="tab" aria-selected="true" aria-controls="artifacts" tabindex="0">Inbox <span id="art-inbox-count" class="dim"></span></button>
+          <button type="button" class="art-tab" id="art-tab-archive" data-art-tab="archive" role="tab" aria-selected="false" aria-controls="artifacts" tabindex="-1">Archive <span id="art-archive-count" class="dim"></span></button>
+        </div>
+      </div>
+      <div id="artifacts" class="panel-body" role="tabpanel" aria-labelledby="art-tab-inbox"><div class="empty">loading…</div></div>
+    </div>
+    <div class="panel" id="prs-panel" data-panel="prs" data-name="PRs">
+      <div class="panel-head">
+        <div class="art-head-row">
+          <h2>PRs <span id="prs-updated" class="dim"></span></h2>
+        </div>
+        <div class="art-tabs pr-tabs" id="pr-tabs" role="tablist" aria-label="Project pull requests"></div>
+      </div>
+      <div id="prs" class="panel-body" role="tabpanel"><div class="empty">loading…</div></div>
+    </div>
+    <div class="panel" id="projects-panel" data-panel="projects" data-name="Projects">
+      <div class="panel-head"><h2>Projects <span id="projects-count" class="dim"></span></h2></div>
+      <div id="projects" class="panel-body project-browser">
+        <div class="pb-controls">
+          <div class="pb-field">
+            <label for="pb-project">Project</label>
+            <select id="pb-project" class="select-ctl" aria-label="Project"></select>
+          </div>
+          <div class="pb-field">
+            <label for="pb-doc">Doc</label>
+            <select id="pb-doc" class="select-ctl" aria-label="Markdown doc"></select>
+          </div>
+        </div>
+        <div class="pb-foot">
+          <button type="button" id="pb-refresh" class="pb-refresh" title="Reload projects and docs">Reload</button>
+          <div id="pb-status" class="dim" role="status" aria-live="polite">loading…</div>
+        </div>
+        <div id="pb-dash" class="pb-dash" hidden>
+          <button type="button" id="pb-dash-chip" class="pb-dash-chip" draggable="true"
+                  disabled aria-disabled="true" aria-expanded="false"
+                  aria-controls="pb-dash-dests"
+                  aria-describedby="pb-dash-hint"
+                  title="Drag onto a box or workspace to open this project's dashboard">
+            <span class="pb-dash-grip" aria-hidden="true">&#x2807;</span>
+            <span>Dashboard</span>
+            <span id="pb-dash-project" class="pb-dash-slug"></span>
+          </button>
+          <span id="pb-dash-hint" class="dim pb-dash-hint">Drag into a box or workspace, or press Enter to choose a destination</span>
+          <div id="pb-dash-dests" class="pb-dash-dests" role="group"
+               aria-label="Project dashboard destination" hidden></div>
+        </div>
+        <article id="pb-doc-body" class="markdown"></article>
+      </div>
+    </div>
+    <div class="panel" id="metrics-panel" data-panel="metrics" data-name="Metrics">
+      <div class="panel-head">
+        <h2>Metrics <span id="metrics-window-label" class="dim"></span></h2>
+        <div class="seg" id="metrics-window" role="group" aria-label="Metrics time window">
+          <button type="button" data-days="1" aria-pressed="false" title="Show the last 1 day">1d</button>
+          <button type="button" data-days="3" aria-pressed="false" title="Show the last 3 days">3d</button>
+          <button type="button" data-days="7" aria-pressed="true" title="Show the last 7 days">7d</button>
+          <button type="button" data-days="30" aria-pressed="false" title="Show the last 30 days">30d</button>
+          <button type="button" data-days="90" aria-pressed="false" title="Show the last 90 days">90d</button>
+        </div>
+      </div>
+      <div id="metrics" class="panel-body">
+        <div class="empty">loading…</div>
+      </div>
+    </div>
+    <div class="panel" id="history-panel" data-panel="history" data-name="History">
+      <div class="panel-head"><h2>History</h2></div>
+      <div id="history" class="panel-body history-body">
+        <div class="history-controls" id="history-controls" role="search"
+             aria-label="Search and filter completed history">
+          <div class="h-row">
+            <input id="history-q" class="h-input h-q" type="search" autocomplete="off"
+                   spellcheck="false" aria-label="Search completed history"
+                   placeholder="Search subject, body, id, refs…">
+            <select id="history-range" class="select-ctl h-range" aria-label="Time range">
+              <option value="all">All time</option>
+              <option value="24h">Last 24h</option>
+              <option value="7d">Last 7d</option>
+              <option value="30d">Last 30d</option>
+              <option value="custom">Custom…</option>
+            </select>
+            <select id="history-agent" class="select-ctl h-agent" aria-label="Agent">
+              <option value="">All agents</option>
+            </select>
+            <select id="history-project" class="select-ctl h-project" aria-label="Project">
+              <option value="">All projects</option>
+            </select>
+            <button type="button" id="history-reset" class="ghost h-reset"
+                    title="Clear filters and show the latest completed work">Reset</button>
+          </div>
+          <div class="h-row h-row-dates" id="history-dates" hidden>
+            <label for="history-from">From</label>
+            <input id="history-from" class="h-input" type="date" aria-label="From date">
+            <label for="history-to">To</label>
+            <input id="history-to" class="h-input" type="date" aria-label="To date">
+          </div>
+          <div class="h-status" id="history-status" role="status" aria-live="polite"></div>
+        </div>
+        <div id="history-rows" class="history-rows">
+          <div class="empty">loading…</div>
+        </div>
+      </div>
+    </div>
+    <div class="panel" id="logs-panel" data-panel="logs" data-name="Logs"
+         aria-label="Log follower">
+      <div class="panel-head">
+        <h2>Logs</h2>
+        <span id="logs-status" class="badge log-status dim" role="status"
+              aria-live="polite">idle</span>
+      </div>
+      <div class="log-body panel-body">
+        <div class="row" id="logs-controls">
+          <label class="dim" for="logs-source">Source</label>
+          <select id="logs-source" class="select-ctl" aria-label="Log source"></select>
+          <button id="logs-follow" type="button" aria-pressed="true"
+                  title="Pause or resume automatic following">Pause</button>
+          <button id="logs-bottom" type="button" class="ghost"
+                  title="Jump to the newest output and resume follow">Scroll to bottom</button>
+          <button id="logs-resume" type="button" hidden
+                  title="Resume automatic following">Resume follow</button>
+        </div>
+        <div id="logs-error" class="dim" role="alert" hidden></div>
+        <div id="logs-source-note" class="dim" role="status" hidden></div>
+        <button id="logs-more" type="button" class="ghost" hidden
+                title="Load the previous 500 lines">Load more</button>
+        <div id="logs-view" role="log" aria-live="polite"
+             aria-label="Log output">select or configure a log source</div>
+        <div id="logs-empty" class="empty" hidden>No log sources are configured.</div>
+      </div>
+    </div>
+    <div class="panel" id="notes-panel" data-panel="notes" data-name="Notes">
+      <div class="panel-head">
+        <h2>Notes</h2>
+        <button type="button" id="notes-md-toggle" class="ghost notes-md-toggle"
+                aria-pressed="false" aria-controls="notes-toolbar"
+                title="Show or hide markdown controls">Markdown</button>
+      </div>
+      <div class="panel-body notes-body">
+        <div id="notes-tabs" class="notes-tabs" role="tablist" aria-label="Notes"></div>
+        <div id="notes-editor" class="notes-editor" role="tabpanel">
+          <div id="notes-toolbar" class="notes-toolbar" role="toolbar"
+               aria-label="Markdown formatting" hidden>
+            <button type="button" class="notes-md-btn" data-md="bold"
+                    title="Bold" aria-label="Bold"><b>B</b></button>
+            <button type="button" class="notes-md-btn" data-md="italic"
+                    title="Italic" aria-label="Italic"><i>I</i></button>
+            <button type="button" class="notes-md-btn" data-md="code"
+                    title="Inline code" aria-label="Inline code">&lt;/&gt;</button>
+            <button type="button" class="notes-md-btn" data-md="list"
+                    title="Bullet list" aria-label="Bullet list">&#8226;</button>
+          </div>
+          <textarea id="notes-body" class="notes-input" spellcheck="true"
+                    placeholder="Write a note&#8230;" aria-label="Note text"></textarea>
+        </div>
+        <div id="notes-status" class="notes-status" role="status"
+             aria-live="polite"></div>
+      </div>
+    </div>
+    <div class="panel" id="providers-panel" data-panel="providers" data-name="Providers">
+      <div class="panel-head"><h2>Providers</h2></div>
+      <div id="providers" class="panel-body prov-body"><div class="empty">loading…</div></div>
+    </div>
+    <div class="panel" id="tools-panel" data-panel="tools" data-name="Tools">
+      <div class="panel-head">
+        <h2>Tools <span id="tools-count" class="dim"></span></h2>
+        <button type="button" id="tools-refresh" class="ghost tools-refresh"
+                title="Reload roles and capability sheets from the repo">Reload</button>
+      </div>
+      <div id="tools" class="panel-body tools-body" role="region"
+           aria-label="Agent tools and capabilities">
+        <div class="tools-controls" role="search" aria-label="Search roles and tools">
+          <input id="tools-q" class="tools-q" type="search" autocomplete="off"
+                 spellcheck="false" maxlength="200"
+                 placeholder="Search roles, capabilities, recipes…"
+                 aria-label="Search roles, capabilities and tool recipes">
+          <div class="seg" id="tools-mode" role="group" aria-label="Inventory filter">
+            <button type="button" data-tools-mode="all" aria-pressed="true" class="on">All</button>
+            <button type="button" data-tools-mode="roles" aria-pressed="false">Roles</button>
+            <button type="button" data-tools-mode="tools" aria-pressed="false">Tools</button>
+          </div>
+          <button type="button" id="tools-reset" class="ghost tools-reset"
+                  title="Clear search and filters" disabled>Reset</button>
+        </div>
+        <div id="tools-status" class="tools-status" role="status" aria-live="polite"></div>
+        <div id="tools-list" class="tools-list"><div class="empty">loading…</div></div>
+      </div>
+    </div>
+    <div class="panel" id="project-services-panel" data-panel="project-services"
+         data-name="Project services">
+      <div class="panel-head">
+        <h2>Project services</h2>
+        <button type="button" id="ps-refresh" class="ghost ps-refresh"
+                title="Reload project services">Reload</button>
+      </div>
+      <div id="project-services" class="panel-body ps-body" role="region"
+           aria-label="Project services">
+        <div class="empty">loading…</div>
+      </div>
+    </div>
+    <div class="ws-empty" id="ws-empty" role="status" aria-live="polite" hidden></div>
+  </section>
+
+  <section class="panel composer" id="compose-panel" data-dock="compose" data-name="Send work">
+    <div class="panel-head compose-head">
+      <h2>Send work</h2>
+      <div class="compose-tabs" id="compose-tabs" role="tablist"
+           aria-label="Send work sections">
+        <button type="button" class="compose-tab" id="compose-tab-send"
+                data-compose-tab="send" role="tab" aria-selected="true"
+                aria-controls="compose-pane-send" tabindex="0">Send work</button>
+        <button type="button" class="compose-tab respond-tab" id="compose-tab-respond"
+                data-compose-tab="respond" role="tab" aria-selected="false"
+                aria-controls="compose-pane-respond" tabindex="-1"
+                aria-label="Respond">Respond<span id="respond-badge"
+                class="respond-badge" aria-hidden="true" hidden></span></button>
+      </div>
+      <span id="respond-cue" class="respond-cue" role="status"
+            aria-live="polite" hidden></span>
+    </div>
+    <div class="compose-pane" id="compose-pane-send" role="tabpanel"
+         aria-labelledby="compose-tab-send">
+      <div class="row compose-controls">
+        <span class="low-power" id="low-power" role="group"
+              aria-label="Active Agents" hidden>
+          <label class="low-power-label" for="low-power-slider">Active Agents</label>
+          <input type="range" id="low-power-slider" class="low-power-slider"
+                 min="0" max="0" step="1" value="0"
+                 aria-label="Active Agents">
+          <span class="dim low-power-note" id="low-power-note" role="status"
+                aria-live="polite"></span>
+        </span>
+      </div>
+      <form id="send">
+        <div class="compose-picks">
+          <select name="to" id="to" class="select-ctl" aria-label="To agent"></select>
+          <select name="type" class="select-ctl" aria-label="Operation">
+            <option>task</option><option>question</option><option>report</option>
+            <option>review_request</option><option>escalation</option>
+          </select>
+          <select name="priority" id="send-priority" class="select-ctl priority-select"
+                  aria-label="Priority" title="Normal priority: default queue order">
+            <option value="normal" class="prio-normal" selected>Normal</option>
+            <option value="high" class="prio-high">High</option>
+            <option value="urgent" class="prio-urgent">Urgent</option>
+            <option value="low" class="prio-low">Low</option>
+          </select>
+        </div>
+        <div class="compose-project">
+          <select name="project" id="send-project" class="select-ctl"
+                  aria-label="Project">
+            <option value="" selected>Unassigned</option>
+            <option value="__new__">New Project</option>
+          </select>
+          <input name="project_new" id="send-project-new" class="compose-project-new"
+                 placeholder="new project slug" aria-label="New project slug" hidden>
+        </div>
+        <input name="subject" placeholder="subject" required>
+        <div class="compose-send">
+          <textarea name="body" placeholder="body — acceptance criteria, links, context"></textarea>
+          <button type="submit" aria-label="Send"><svg viewBox="0 0 24 24"
+            aria-hidden="true" focusable="false" fill="none"
+            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+            stroke-linejoin="round"><title>Send</title><path d="M21 3 3 10.4l7.2 3.4L14 21z"/><path d="M21 3 10.2 13.8"/></svg></button>
+        </div>
+        <label class="check"><input type="checkbox" name="notify_email" value="all">
+          Email me all notifications for this task</label>
+      </form>
+    </div>
+    <div class="compose-pane" id="compose-pane-respond" role="tabpanel"
+         aria-labelledby="compose-tab-respond" hidden>
+      <div id="respond-list" class="respond-list" role="group"
+           aria-label="Questions waiting for an answer" hidden></div>
+      <div id="d-answer" class="respond-answer"></div>
+      <div id="respond-empty" class="empty respond-empty">Nothing waiting on you.</div>
+    </div>
+  </section>
+</main>
+
+<!-- Mobile/tablet only: pinned Send bar + everything waiting on a human. -->
+<div id="mobile-bar" hidden>
+  <button type="button" id="mobile-needs" hidden
+          aria-label="Items waiting on you">
+    <span id="mobile-needs-count">0</span><span>waiting</span>
+  </button>
+  <button type="button" id="mobile-send">Send work</button>
+</div>
+
+<!-- /log-follower -->
+
+<!-- Mobile drive-first shell (Option A): hidden on desktop. Under the mobile
+     gate it replaces the header/main presentation with four destinations
+     (Home / Queue / Waiting / Send) and a bottom tab bar. -->
+<div id="mapp" class="ms-app" data-ms-theme="dark" hidden>
+  <header class="ms-top">
+    <div class="ms-brand">
+      <span class="ms-brand-mark" aria-hidden="true">a</span>
+      <span class="ms-brand-text">
+        <span class="ms-brand-name">Supervisor</span>
+        <span class="ms-brand-sub" id="ms-sub">mobile</span>
+      </span>
+    </div>
+    <div class="ms-top-actions">
+      <button type="button" class="ms-icon-btn ms-panels-btn" id="ms-panels-btn"
+              aria-label="Open panel tabs" title="Open panel tabs">Panels</button>
+      <button type="button" class="ms-icon-btn" id="ms-theme-btn"
+              aria-label="Switch to light theme"></button>
+    </div>
+  </header>
+  <div id="ms-banner" class="ms-banner" role="status" aria-live="polite" hidden></div>
+  <main id="ms-main" class="ms-main" tabindex="-1">
+    <section id="ms-home" class="ms-screen ms-active" aria-labelledby="ms-home-title">
+      <h1 id="ms-home-title" tabindex="-1">Home</h1>
+      <p class="ms-lead">What is running, what needs you, and the controls to drive it.</p>
+      <div id="ms-home-body"><div class="ms-empty-row">Loading…</div></div>
+    </section>
+    <section id="ms-queue" class="ms-screen" aria-labelledby="ms-queue-title" hidden>
+      <h1 id="ms-queue-title" tabindex="-1">Queue</h1>
+      <p class="ms-lead">Running, failed and queued work. Cancel, retry, dismiss or defer.</p>
+      <div id="ms-queue-body"><div class="ms-empty-row">Loading…</div></div>
+    </section>
+    <section id="ms-waiting" class="ms-screen" aria-labelledby="ms-waiting-title" hidden>
+      <h1 id="ms-waiting-title" tabindex="-1">Waiting on you</h1>
+      <p class="ms-lead">Runs waiting on your answer. Answering resumes the task.</p>
+      <div id="ms-waiting-body"><div class="ms-empty-row">Loading…</div></div>
+    </section>
+    <section id="ms-send" class="ms-screen" aria-labelledby="ms-send-title" hidden>
+      <h1 id="ms-send-title" tabindex="-1">Send work</h1>
+      <p class="ms-lead">Pick a project and an agent, say what you need, send.</p>
+      <form id="ms-send-form" novalidate>
+        <div class="ms-field">
+          <span class="ms-field-label" id="ms-project-label">Project</span>
+          <div class="ms-chip-row" id="ms-project-chips" role="group"
+               aria-labelledby="ms-project-label"></div>
+          <p class="ms-field-hint">Optional — ties the task to a project.</p>
+        </div>
+        <div class="ms-field">
+          <label class="ms-field-label" for="ms-agent">Send to</label>
+          <select id="ms-agent" name="to" class="select-ctl" aria-describedby="ms-agent-hint"></select>
+          <p class="ms-field-hint" id="ms-agent-hint"></p>
+        </div>
+        <div class="ms-field">
+          <label class="ms-field-label" for="ms-task">Task</label>
+          <textarea id="ms-task" name="task" rows="4"
+                    placeholder="What do you need? One or two sentences is enough."
+                    aria-describedby="ms-task-hint ms-task-error"></textarea>
+          <p class="ms-field-hint" id="ms-task-hint">First line becomes the subject;
+            the rest becomes the body.</p>
+          <p class="ms-field-error" id="ms-task-error" role="alert" hidden>Add a task before sending.</p>
+        </div>
+        <div class="ms-field">
+          <span class="ms-field-label" id="ms-priority-label">Priority</span>
+          <div class="ms-seg" id="ms-priority" role="group"
+               aria-labelledby="ms-priority-label">
+            <button type="button" data-ms-priority="normal" aria-pressed="true">Normal</button>
+            <button type="button" data-ms-priority="high" aria-pressed="false">High</button>
+            <button type="button" data-ms-priority="urgent" aria-pressed="false">Urgent</button>
+          </div>
+        </div>
+        <p class="ms-field-error" id="ms-send-error" role="alert" hidden></p>
+        <div class="ms-send-actions">
+          <button type="submit" class="ms-btn ms-btn-primary ms-btn-big" id="ms-send-submit">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none"
+                 stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                 stroke-linejoin="round"><path d="M21 3 3 10.4l7.2 3.4L14 21z"/><path d="M21 3 10.2 13.8"/></svg>
+            Send task
+          </button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <nav class="ms-tabbar" aria-label="Primary">
+    <button type="button" class="ms-tab" data-ms-tab="home" aria-current="page">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11.2 12 4l8.5 7.2"/><path d="M5.5 9.8V20h13V9.8"/><path d="M9.6 20v-5.4h4.8V20"/></svg>
+      <span>Home</span></button>
+    <button type="button" class="ms-tab" data-ms-tab="queue">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.2" fill="currentColor" stroke="none"/></svg>
+      <span>Queue</span><span class="ms-tab-badge" id="ms-queue-badge" aria-hidden="true" hidden></span></button>
+    <button type="button" class="ms-tab" data-ms-tab="waiting">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.6 2H4.4z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/></svg>
+      <span>Waiting</span><span class="ms-tab-badge" id="ms-waiting-badge" aria-hidden="true" hidden></span></button>
+    <button type="button" class="ms-tab ms-tab-send" data-ms-tab="send">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 3 10.4l7.2 3.4L14 21z"/><path d="M21 3 10.2 13.8"/></svg>
+      <span>Send</span></button>
+  </nav>
+  <div class="ms-toast" id="ms-toast" role="status" aria-live="polite"></div>
+  <div class="ms-modal" id="ms-modal" hidden>
+    <button type="button" class="ms-modal-backdrop" id="ms-modal-backdrop" aria-label="Close dialog"></button>
+    <div class="ms-sheet" role="dialog" aria-modal="true"
+         aria-labelledby="ms-modal-title" aria-describedby="ms-modal-desc">
+      <h2 id="ms-modal-title"></h2>
+      <p id="ms-modal-desc"></p>
+      <div class="ms-sheet-options" id="ms-modal-options" hidden></div>
+      <div class="ms-sheet-actions">
+        <button type="button" class="ms-btn ms-btn-danger" id="ms-modal-confirm">Confirm</button>
+        <button type="button" class="ms-btn" id="ms-modal-cancel">Keep it</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<section id="help-view" hidden aria-label="Help">
+  <div class="help-head">
+    <button type="button" id="help-close" class="ghost" title="Close help (Esc)">Close</button>
+    <h2>Help</h2>
+    <nav id="help-crumbs" aria-label="Help breadcrumb"></nav>
+    <input id="help-search" type="search" autocomplete="off"
+           placeholder="Filter sections and text" aria-label="Filter help sections and text">
+  </div>
+  <div class="help-layout">
+    <nav id="help-nav" class="help-nav" aria-label="Help sections">
+      <div class="help-status">loading…</div>
+    </nav>
+    <div id="help-doc" class="help-doc markdown" tabindex="-1" aria-live="polite"></div>
+  </div>
+  <div id="help-empty" class="help-empty" role="status" hidden></div>
+</section>
+
+<div id="art-drawer" role="dialog" aria-modal="true" aria-labelledby="art-drawer-title">
+  <div class="art-scrim" data-art-close="1"></div>
+  <aside class="art-sheet">
+    <button type="button" class="art-close" id="art-close" aria-label="Close artifact details">Close</button>
+    <div id="art-drawer-body"></div>
+  </aside>
+</div>
+
+<script src="/static/panel/panel-core.js"></script>
+<script src="/static/panel/panel-dock.js"></script>
+<script src="/static/panel/panel-queue.js"></script>
+<script src="/static/panel/panel-history.js"></script>
+<script src="/static/panel/panel-views.js"></script>
+<script src="/static/panel/panel-send-project.js"></script>
+<script src="/static/panel/panel-notes-mobile.js"></script>
+</body>
+</html>

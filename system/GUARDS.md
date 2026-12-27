@@ -1,6 +1,6 @@
 # Schedule guards
 
-A schedule's `guard` in `system/config/org.json` is a shell command run before
+A schedule's `guard` in `system/config/schedules.json` is a shell command run before
 the tick spends an agent run. Exit 0 runs the tick; any other exit parks it
 until the next slot. Guards are trusted org commands and run on the host.
 
@@ -26,13 +26,49 @@ until the next slot. Guards are trusted org commands and run on the host.
   conflicted or stale backlog: a hard error skips the tick visibly instead of
   hiding queued `ops` work. `/api/backlog` and `./agentsctl backlog doctor`
   surface the same error.
+- While the rewrite-phase freeze is active (the shared fact `rewrite.freeze`
+  says `active=true`, or it is absent and the decision fact
+  `rewrite.option-c-scope-and-freeze-2026-12-22` is recorded), the same
+  `--backlog-idle --backlog-max-in-progress 3` guard exits 0 even when 3 rows
+  are `in_progress`, so the tick reads the freeze and dispatches a rewrite
+  slice instead of an SI feature row. JSON adds `rewrite_freeze`,
+  `rewrite_freeze_mode`, `rewrite_freeze_decision`, `rewrite_freeze_resume`,
+  `rewrite_freeze_since`, `rewrite_freeze_source` and, while active,
+  `rewrite_freeze_next`; the text line adds `rewrite_freeze=true`. This is a
+  deliberate rewrite-phase pause, not a runaway correction; Track 4 lifts it by
+  recording `rewrite.freeze` with `active=false` and the human-requested
+  15m/depth-3 cadence resumes. A malformed `rewrite.freeze` state fact fails
+  loudly (exit 2, `error: freeze: ...`, JSON adds `freeze_error`).
+  `./agentsctl config` audits top-level `org.json` keys (exit 1 with an
+  unclassified key) and `./agentsctl backlog add` refuses new rows during the
+  freeze unless `--allow-during-freeze` names an explicit Track 3 slice.
+- `--backlog-idle` also checks `sched_self_improvement` in
+  `system/config/schedules.json`: the guard refuses the slot loudly (exit 2,
+  `error: schedule: ...`, JSON adds `schedule_error`) when the schedule is
+  missing, `enabled` is false, or its `every` is not the required `15m`
+  (human directive msg_17978021467096c23b5). selfcheck `doc-drift` enforces the
+  same required cadence against the doc and the live store.
+- The 25-`ready` floor (`org/SELF-IMPROVEMENT.md`) is audited in the guard JSON:
+  `backlog_ready`, `backlog_ready_floor` (25), `backlog_ready_floor_ok` and
+  `backlog_ready_floor_waived`. While the rewrite freeze is active the floor is
+  waived (`backlog_ready_floor_waived=true`, current `ready=0` still exits 0
+  with `backlog_idle=true` and `rewrite_freeze=true`). Once unfrozen a shortfall
+  sets `backlog_ready_floor_ok=false` and adds `backlog_ready_floor_warning`
+  (and `(below_floor)` in the text line) without skipping the tick, so the
+  tick's `researcher` refill pass can restore the floor.
+- New SI rows must cite a `docs/behaviour-contract.md` section in the Item or
+  Notes cell (e.g. `docs/behaviour-contract.md §6`): `./agentsctl backlog add`
+  refuses an uncited row (exit 1), `./agentsctl backlog doctor` reports open
+  uncited rows as `missing_contract_citation`, and the guard JSON lists their ids
+  in `backlog_uncited_contract` / `backlog_uncited_contract_count`. Existing
+  rows are audited, not blocked.
 - `./agentsctl update --autostash` resolves a leftover autostash conflict on a
   bookkeeping path upstream-wins (local edits stay in the stash) before and
   after the fast-forward, so the shared checkout is never left with unmerged
   paths; an unmerged code path still refuses the update loudly.
 - `--max-tokens` is the single effective cap (input+output tokens from
-  `schedule_costs` over `--days`). It lives here, in org.json, so it is visible
-  and reviewable; the code default (`metrics.DEFAULT_BUDGET_TOKENS`, 10M) is
+  `schedule_costs` over `--days`). It lives here, in the schedule store, so it is
+  visible and reviewable; the code default (`metrics.DEFAULT_BUDGET_TOKENS`, 10M) is
   only a fallback for callers that omit the flag, never the live cap.
 - `--warn-at 0.8` starts the warning band at 80% of the cap.
 - Every run prints headroom in JSON (`used`, `cap`, `remaining`, `pct`,

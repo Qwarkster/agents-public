@@ -28,7 +28,11 @@
   restated in the agents system; I follow those docs. `main` reports a verified deploy's
   release id to the human. Since the human directive of 2026-12-19
   (`msg_17976955020881474d7`) home has `upstream-app-home` (`site: home`, `pr_triage:
-  false`, `/home/user/projects/UpstreamApp`) as a home checkout/development instance:
+  false` outside the 2026-12-23 office closure handoff, `/home/user/projects/UpstreamApp`)
+  as a home checkout/development instance (during the closure handoff through 2027-01-04
+  08:00 America/New_York it is `pr_triage: true` with no `exclusive_window`, and home
+  `pm` owns its PR triage and merges to `nextdev` while office keeps production deploy
+  authority; reopen switch 2027-01-04T13:00Z):
   home `ops` may do its local setup and tests against home Postgres and keeps it in
   sync by pulling `origin/nextdev`; it never runs the office production deploy or
   deploy script and never writes the office DB.

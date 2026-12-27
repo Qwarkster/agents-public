@@ -84,6 +84,13 @@ class RunTraceWriterTests(unittest.TestCase):
         self.assertNotIn("sk-live-secret", entry["args"])
         self.assertTrue(entry["args_digest"].startswith("sha256:"))
 
+    def test_record_prompt_keeps_duration_ms(self) -> None:
+        writer = trace.RunTrace(self.runtime, "run_1", "msg_1")
+        writer.record_prompt({"bytes": 10, "duration_ms": 42.5})
+        entry = trace.read_trace(self.runtime, "run_1")[0]
+        self.assertEqual(entry["step"], "prompt.assembled")
+        self.assertEqual(entry["duration_ms"], 42.5)
+
     def test_write_failure_is_best_effort(self) -> None:
         writer = trace.RunTrace(self.runtime, "run_1", "msg_1")
         writer.path = self.runtime / "missing" / "\0bad" / "events.jsonl"

@@ -1,14 +1,18 @@
-"""Guard notices in job mode: trace-only warnings, and the prompt delivers.
+"""Guard notices in job mode: trace-only by default, in-band via the CLI hook.
 
-A job-mode child gets its prompt on stdin and the runner closes the pipe, so a
-mid-run ``session.warning`` for the turn budget or the loop guard never reaches
-the model. These tests pin both halves of that contract:
+A job-mode child gets its prompt on stdin and the runner closes the pipe, so it
+cannot be steered through ACP. These tests pin the contract:
 
-* the trace marks each such warning ``delivery="trace_only"`` (the ACP path is
-  the only one that can inject, and it marks rows ``steer``), so triage never
-  reads "warned" as "told";
-* the start-of-run prompt is the only notice a job-mode run receives, and it is
-  written verbatim to the child's stdin (see also ``test_prompt_limits``).
+* with ``stop_policy.in_band_notices`` off (the default) the trace marks each
+  mid-run ``session.warning`` ``delivery="trace_only"`` (the ACP path marks rows
+  ``steer``), so triage never reads "warned" as "told";
+* the start-of-run prompt is the only notice such a child receives, and it is
+  written verbatim to the child's stdin (see also ``test_prompt_limits``);
+* with the flag on, job-mode notices are queued under
+  ``runtime/out/<run_id>/notices``, the repo-owned CLI plugin
+  (``system/cli_plugin``) hands them to the model as ``additionalContext`` on
+  ``postToolUse`` / ``postToolUseFailure``, and the runner records each
+  delivery as a ``session.steer`` event plus a delivered steering row.
 
 Offline: a fake child records the prompt it received and writes the event
 stream, so no model call is made.
@@ -20,6 +24,8 @@ Run with:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,9 +33,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agentsctl import db, inbox, prompts, runner  # noqa: E402
+from agentsctl import cli_notices, db, hooks as hooks_store, inbox, prompts, runner  # noqa: E402
+from agentsctl import read_nudge as read_nudge_store  # noqa: E402
 from agentsctl.config import AgentConfig, Org, Settings  # noqa: E402
 from agentsctl.models import Envelope  # noqa: E402
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "system" / "cli_plugin"
+_HOOK = _PLUGIN_DIR / "notice_hook.py"
 
 
 def _script(root: Path, name: str, events: list[dict], prompt_out: Path) -> Path:
@@ -203,6 +213,386 @@ class JobGuardNoticeTests(unittest.TestCase):
         self.assertEqual(event["type"], "session.warning")
         self.assertEqual(event["data"]["delivery"], "steer")
         self.assertEqual(event["data"]["loop_guard"], {"action": "warn"})
+
+
+class NoticeQueueTests(unittest.TestCase):
+    """The plugin hook: queued files -> one additionalContext payload."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.notice_dir = self.root / "out" / "notices"
+
+    def _hook(self, env: dict | None = None, payload: str = "{}"):
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if env is not None:
+            environment.update(env)
+        return subprocess.run(
+            [sys.executable, str(_HOOK)],
+            input=payload,
+            text=True,
+            capture_output=True,
+            env=environment,
+            timeout=10,
+        )
+
+    def test_hook_delivers_queued_notices_once(self) -> None:
+        self.assertTrue(
+            cli_notices.enqueue(
+                self.notice_dir, actor="turn_budget", text="ONE", kind="turn_budget"
+            )
+        )
+        self.assertTrue(
+            cli_notices.enqueue(
+                self.notice_dir, actor="read_nudge", text="TWO", kind="read_nudge"
+            )
+        )
+
+        done = self._hook({"AGENTS_NOTICE_DIR": str(self.notice_dir)})
+        self.assertEqual(done.returncode, 0)
+        context = json.loads(done.stdout)["additionalContext"]
+        self.assertIn("[runner notice: turn_budget]", context)
+        self.assertIn("ONE", context)
+        self.assertIn("[runner notice: read_nudge]", context)
+        self.assertIn("TWO", context)
+        self.assertEqual(list(self.notice_dir.glob("*.json")), [])
+
+        again = self._hook({"AGENTS_NOTICE_DIR": str(self.notice_dir)})
+        self.assertEqual(again.returncode, 0)
+        self.assertEqual(again.stdout.strip(), "")
+
+        tail = cli_notices.DeliveryTail(self.notice_dir)
+        delivered = tail.poll()
+        self.assertEqual(
+            [item["actor"] for item in delivered], ["turn_budget", "read_nudge"]
+        )
+        self.assertEqual(tail.poll(), [])
+        lines = cli_notices.deliveries_path(self.notice_dir).read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(len(lines), 2)
+
+    def test_hook_noops_without_env_or_notices(self) -> None:
+        missing = self._hook({})
+        self.assertEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout.strip(), "")
+        empty = self._hook({"AGENTS_NOTICE_DIR": str(self.root / "missing")})
+        self.assertEqual(empty.returncode, 0)
+        self.assertEqual(empty.stdout.strip(), "")
+
+    def test_plugin_manifest_declares_both_tool_hooks(self) -> None:
+        manifest = json.loads((_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest.get("name"))
+        hooks = json.loads(
+            (_PLUGIN_DIR / "hooks" / "hooks.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(hooks["version"], 1)
+        for event in ("postToolUse", "postToolUseFailure"):
+            entries = hooks["hooks"][event]
+            self.assertEqual(len(entries), 1)
+            self.assertIn("$COPILOT_PLUGIN_ROOT/notice_hook.py", entries[0]["bash"])
+
+
+class InBandNoticeDeliveryTests(unittest.TestCase):
+    """Opt-in job-mode in-band delivery through the CLI plugin hook."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True)
+        self.config_path = config / "org.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "stop_policy": {
+                        "turn_budget": 4,
+                        "notice_in_prompt": True,
+                        "in_band_notices": True,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.home / "system" / "cli_plugin").mkdir(parents=True)
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+        self.out_dir = self.settings.out_dir / "run_inband"
+        self.out_dir.mkdir(parents=True)
+        self.notice_dir = cli_notices.notices_dir(self.out_dir)
+        self.notice_dir.mkdir(parents=True)
+        self.message = {
+            "id": "msg_inband",
+            "project": None,
+            "subject": "guard notices",
+            "root_id": "root_inband",
+            "type": "task",
+            "body": "Run the task.",
+        }
+        self.agent = AgentConfig(name="ops", role="Org infrastructure engineer")
+
+    def _argv(self):
+        return runner.build_argv(
+            settings=self.settings,
+            agent=self.agent,
+            project=None,
+            message=self.message,
+            profile_dir=self.home / "agents" / "ops",
+            out_dir=self.out_dir,
+            session_id="session-1",
+            resume=False,
+            sandbox=False,
+        )
+
+    def test_build_argv_adds_plugin_dir_only_when_enabled(self) -> None:
+        argv = self._argv()
+        self.assertIn("--plugin-dir", argv)
+        self.assertEqual(
+            argv[argv.index("--plugin-dir") + 1],
+            str(self.home / "system" / "cli_plugin"),
+        )
+        self.config_path.write_text(json.dumps({"stop_policy": {}}), encoding="utf-8")
+        disabled = self._argv()
+        self.assertNotIn("--plugin-dir", disabled)
+
+    def test_turn_budget_notice_reaches_model_through_cli_hook(self) -> None:
+        hook_out = self.out_dir / "hook_output.json"
+        script = self.home / "fake_cli.py"
+        script.write_text(
+            "import json, os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            "notice_dir = Path(os.environ['AGENTS_NOTICE_DIR'])\n"
+            f"hook = Path({str(_HOOK)!r})\n"
+            f"out = Path({str(hook_out)!r})\n"
+            "def emit(turn):\n"
+            "    print(json.dumps({'type': 'assistant.turn_start',"
+            " 'data': {'turnId': str(turn)}}), flush=True)\n"
+            "emit(1)\n"
+            "emit(2)\n"
+            "deadline = time.time() + 5\n"
+            "while time.time() < deadline and not list(notice_dir.glob('*.json')):\n"
+            "    time.sleep(0.02)\n"
+            "done = subprocess.run([sys.executable, str(hook)], input='{}',"
+            " text=True, capture_output=True, env=os.environ, timeout=10)\n"
+            "out.write_text(done.stdout, encoding='utf-8')\n"
+            "emit(3)\n"
+            "emit(4)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject,"
+            " created_at, updated_at) VALUES ('msg_inband', 'msg_inband', 'main',"
+            " 'ops', 'task', 'guard notices', ?, ?)",
+            (now, now),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status,"
+            " transcript_path, started_at)"
+            " VALUES ('run_inband', 'msg_inband', 'ops', NULL, 'job', 'running',"
+            " ?, ?)",
+            (str(self.home / "job.jsonl"), db.iso()),
+        )
+        log_path = self.home / "job.log"
+        log_path.write_text("", encoding="utf-8")
+        result = runner._execute_job(
+            conn=self.conn,
+            settings=self.settings,
+            argv=[sys.executable, str(script)],
+            prompt="hi",
+            cwd=self.home,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "AGENTS_NOTICE_DIR": str(self.notice_dir),
+            },
+            log_path=log_path,
+            transcript_path=self.home / "job.jsonl",
+            usage_path=self.home / "job-usage.json",
+            run_id="run_inband",
+            message=self.message,
+            timeout=30,
+            on_start=None,
+            result_path=self.out_dir / "result.json",
+            agent=self.agent,
+            notice_dir=self.notice_dir,
+            kill_grace=0.3,
+        )
+
+        self.assertEqual(result.stop_cause, "turn_budget")
+        hook_payload = json.loads(hook_out.read_text(encoding="utf-8"))
+        self.assertIn("2 of 4", hook_payload["additionalContext"])
+        self.assertIn("result.json", hook_payload["additionalContext"])
+        self.assertNotIn("3 of 4", hook_payload["additionalContext"])
+
+        warnings = []
+        for row in self.conn.execute(
+            "SELECT payload FROM events WHERE run_id = 'run_inband'"
+            " AND type = 'session.warning' ORDER BY seq"
+        ):
+            data = json.loads(row["payload"]).get("data") or {}
+            if "turn_budget" in data:
+                warnings.append(data)
+        self.assertEqual([w["turn_budget"]["turns"] for w in warnings], [2, 3])
+        self.assertEqual({w["delivery"] for w in warnings}, {"steer"})
+
+        steers = self.conn.execute(
+            "SELECT payload FROM events WHERE run_id = 'run_inband'"
+            " AND type = 'session.steer' ORDER BY seq"
+        ).fetchall()
+        self.assertEqual(len(steers), 1)
+        steer = json.loads(steers[0]["payload"])["data"]
+        self.assertEqual(steer["channel"], "cli_hook")
+        self.assertEqual(steer["actor"], "turn_budget")
+        self.assertIn("2 of 4", steer["text"])
+
+        rows = self.conn.execute(
+            "SELECT actor, state, text FROM steering WHERE run_id = 'run_inband'"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["actor"], rows[0]["state"]), ("turn_budget", "delivered"))
+        self.assertIn("2 of 4", rows[0]["text"])
+        # The turn-3 warn was queued after the only hook call: it stays pending.
+        self.assertEqual(len(list(self.notice_dir.glob("*.json"))), 1)
+
+    def test_sibling_helpers_route_to_notice_files(self) -> None:
+        settings = self.settings
+        nd = self.notice_dir
+        # Read nudge.
+        nudge = read_nudge_store.ReadNudge()
+        pending: dict[str, bool] = {}
+        for call_id, command in (("a", "sed -n 1p f.py"), ("b", "grep -n x f.py")):
+            nudge.observe_start(
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": call_id,
+                        "toolName": "bash",
+                        "arguments": {"command": command},
+                    },
+                },
+                {},
+                pending,
+            )
+            if call_id == "a":
+                nudge.observe_complete(
+                    {"type": "tool.execution_complete",
+                     "data": {"toolCallId": "a", "toolName": "bash"}},
+                    {},
+                    pending,
+                )
+        event = runner._read_nudge_event(
+            nudge,
+            {"type": "tool.execution_complete",
+             "data": {"toolCallId": "b", "toolName": "bash"}},
+            {},
+            pending,
+            db_path=settings.db_path,
+            run_id="run_x",
+            notice_dir=nd,
+            delivery="steer",
+        )
+        self.assertEqual(event["data"]["delivery"], "steer")
+
+        # Tool guard denial through _tool_pre_guard.
+        deny = self.home / "deny.py"
+        deny.write_text(
+            "import json\n"
+            "print(json.dumps({'deny': True, 'rule': 'r', 'reason': 'blocked by test'}))\n",
+            encoding="utf-8",
+        )
+        trace = runner.trace_store.RunTrace(settings.runtime_dir, "run_x", "msg_x")
+        hook_runner = hooks_store.HookRunner(
+            {"tool.pre": [f"{sys.executable} {deny}"]}, trace
+        )
+        denial = runner._tool_pre_guard(
+            hook_runner,
+            {
+                "type": "tool.execution_start",
+                "data": {
+                    "toolName": "bash",
+                    "toolCallId": "c1",
+                    "arguments": {"command": "echo hi"},
+                },
+            },
+            {},
+            self.agent,
+            cwd=str(self.home),
+            db_path=settings.db_path,
+            run_id="run_x",
+            notice_dir=nd,
+        )
+        self.assertIsNotNone(denial)
+
+        # Skill trigger.
+        trigger = runner._skill_trigger_event(
+            {"skill": "demo", "text": "SKILL BODY"},
+            db_path=settings.db_path,
+            run_id="run_x",
+            delivery="steer",
+            notice_dir=nd,
+        )
+        self.assertEqual(trigger["data"]["delivery"], "steer")
+
+        # tool.post / tool.fail additionalContext hooks.
+        event_complete = {
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "c1", "toolName": "bash"},
+        }
+        ok_results = [{"status": "ok", "stdout": '{"additionalContext": "CTX"}'}]
+        post_runner = hooks_store.HookRunner(
+            {}, trace, tool_post_context=hooks_store.ToolPostContext()
+        )
+        post_event = runner._tool_post_context_event(
+            post_runner,
+            ok_results,
+            event_complete,
+            {},
+            db_path=settings.db_path,
+            run_id="run_x",
+            delivery="steer",
+            notice_dir=nd,
+        )
+        self.assertIsNotNone(post_event)
+        fail_runner = hooks_store.HookRunner(
+            {}, trace, tool_fail_context=hooks_store.ToolFailContext()
+        )
+        fail_event = runner._tool_fail_context_event(
+            fail_runner,
+            ok_results,
+            event_complete,
+            {},
+            db_path=settings.db_path,
+            run_id="run_x",
+            delivery="steer",
+            notice_dir=nd,
+        )
+        self.assertIsNotNone(fail_event)
+
+        actors = sorted(
+            json.loads(path.read_text(encoding="utf-8"))["actor"]
+            for path in nd.glob("*.json")
+        )
+        self.assertEqual(
+            actors,
+            [
+                "read_nudge",
+                "skill_trigger",
+                "tool_fail_context",
+                "tool_guard",
+                "tool_post_context",
+            ],
+        )
+        steering = self.conn.execute(
+            "SELECT COUNT(*) FROM steering WHERE run_id = 'run_x'"
+        ).fetchone()[0]
+        self.assertEqual(steering, 0)
 
 
 if __name__ == "__main__":

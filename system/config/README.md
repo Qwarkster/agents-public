@@ -38,7 +38,13 @@ previous prompt bytes.
 
 The shipped `org.json` is the **default registry** (what home loads). A host that
 sets `AGENTS_ORG_CONFIG` in `copilot.env` loads that file instead — it *replaces*
-the shipped `projects` and `schedules` blocks, there is no merge.
+the shipped `agents` and `projects` blocks, there is no merge. Schedules live in
+their own store: the shipped `system/config/schedules.json`, or the sibling
+`schedules.json` of the effective org config (`AGENTS_SCHEDULES_CONFIG` names
+another path). A legacy inline `schedules` block in the org config is still read
+when no sibling store exists, which keeps older host overlays loading; a host
+schedule store replaces the whole list, so office disables
+`sched_self_improvement` there.
 
 Consequences for PR triage:
 
@@ -61,6 +67,30 @@ Consequences for PR triage:
   `pr status` fall back to the org root checkout (reported explicitly as of
   #534), so only add a project to a site registry when that host can check it out.
 
+## Host-local project repo overrides (`AGENTS_PROJECT_REPOS`)
+
+After the public-conversion privacy scrub the tracked `projects.*.repo` values
+are placeholders (`example-org/<slug>`). The real private `owner/name` must not
+return to the tracked registry, so a host restores its real repos in a
+host-local map instead:
+
+```json
+{"minecraft": "owner/minecraft", "delve": "owner/delve"}
+```
+
+- Default path: `<org home>/runtime/config/project-repos.json`, which is
+  gitignored runtime state. `AGENTS_PROJECT_REPOS` in `copilot.env` (or the
+  ambient environment) points at another file; a relative value resolves
+  against the org home.
+- `Org.load` applies the map after parsing `projects`, so `pr status`,
+  `pr has-work`, the scheduler, the panel and the supervisor all see the real
+  repos. The tracked `org.json` stays scrubbed and site-neutral.
+- Only a blank or `example-org/<slug>` placeholder repo is replaced: a real
+  repo already named in the tracked registry stays, so the map never silently
+  retargets a project the registry registers explicitly. An unknown slug or a
+  value that is not `owner/name` fails `Org.load` loudly.
+- Missing file means no override; the tracked registry stays authoritative.
+
 ## Site-owned projects: `path` and `workspace.extra_dirs`
 
 A project whose `site` is another host (`"site": "office"`) must not carry a
@@ -70,9 +100,15 @@ would report or fall back on a phantom directory. Leave `path` unset for
 another site's project; that site's `AGENTS_ORG_CONFIG` registry supplies its
 own checkout path. (`upstream-app` is the production entry at office; since the
 human directive of 2026-12-19 the home checkout is the separate
-`upstream-app-home` entry, site `home`, `path` `../UpstreamApp`,
-`pr_triage: false`, per `msg_17976955020881474d7`, which supersedes the
-2026-11-23 office-only test/no-home directive.)
+`upstream-app-home` entry, site `home`, `path` `../UpstreamApp`, per
+`msg_17976955020881474d7`, which supersedes the 2026-11-23 office-only
+test/no-home directive. During the 2026-12-23 office closure handoff
+(`msg_17980365864835d08da`) home owns OT-Python PR triage and merges to
+`nextdev`, so the entry has `pr_triage: true`, no `exclusive_window`, and lead
+`pm`; a host's `runtime/config/project-repos.json` restores the real
+`Qwarkster/OT-Python` repo behind the scrubbed placeholder, and the real home
+checkout is supplied by a host alias or site-local registry so the scrubbed
+directory name never returns to tracked config.)
 
 **Checkout-relative paths keep this file site-neutral.** A relative project
 `path`, `workspace.extra_dirs` entry, `disk.roots` entry or `disk.project_root`
@@ -220,6 +256,16 @@ mtime reload) and confirm `agentsctl health` shows `cli-lanes ok ... no per-lane
 CLI override`. The installed version directory can stay for a later trial or be
 removed with `rm -rf <versions root>/<version>`.
 
+Installed versions under the versions root are pruned automatically by
+`./agentsctl prune` (and the supervisor's daily retention cycle): only the pinned
+current version plus the newest `retention.cli_versions.keep_previous` installs
+(default 3) are kept. A version named by any agent's `cli_version` is always kept
+and the prune report warns when it falls outside that window. Override the keep
+count with `retention.cli_versions.keep_previous` in org.json or the
+`AGENTS_CLI_KEEP_PREVIOUS` env var (`0` keeps only the pin and agent pins).
+Use `./agentsctl prune --dry-run --json` to see the planned `cli_versions`
+removals without deleting anything.
+
 CI (`system/tools/check_cli_pin.py`) validates that every override is a version
 string; the global pin stays a stable `X.Y.Z`.
 
@@ -251,3 +297,51 @@ growing by `growth_ratio` (with at least `growth_min_gib` delta) or
 `growth_delta_gib` since the previous sample. Alerts go through
 `notifier.alert_once` and include the top offenders; keys stay stable while the
 severity and offender set are unchanged so steady state does not re-alert.
+
+## `pr_events` (event-driven PR triage)
+
+```json
+"pr_events": { "enabled": true, "dedupe_seconds": 300 }
+```
+
+A PR submission event (`opened`, `reopened`, `synchronize`,
+`ready_for_review`) starts the next merge-process step promptly instead of
+waiting up to 20m for `sched_pr_triage` (`every: 20m`, guard
+`./agentsctl pr has-work --lead pm --skip-queued`, which skips a slot while `pm`
+already has a queued or running PR-triage task for this site). The scheduled
+tick stays enabled as the fallback backstop; `"enabled": false` turns only the
+event trigger off and leaves the tick in place.
+
+Entry points:
+
+```bash
+# GitHub pull_request webhook payload (X-GitHub-Event: pull_request)
+./agentsctl pr event --payload-file event.json --json
+
+# Flat form for a local caller or script
+./agentsctl pr event --project <slug> --pr <n> --action opened --sha <sha> \
+  --repo <owner/name> --url <url> --json
+```
+
+The HTTP panel exposes the same handler at `POST /api/pr/events` (aliases
+`/api/pr-events`, `/api/github/events`). A GitHub delivery authenticates with
+`X-Hub-Signature-256` using `GITHUB_WEBHOOK_SECRET` (or
+`AGENTS_PR_EVENT_SECRET`); a loopback caller or a valid panel token is also
+accepted. Missing or invalid credentials are `401`.
+
+Dispatch rules:
+
+- The recipient is `pm`; projects whose `lead` is set to another agent,
+  projects with `pr_triage: false` and projects owned by another site are skipped.
+- One event enqueues one `task` (category `triage`, sender `pr-event`) whose
+  body names `./agentsctl pr status --project <slug> --json`. The event never
+  evaluates readiness or merges: pm still merges only what the unchanged merge
+  policy allows (no auto-merge bypass).
+- Dedupe: an exact `X-GitHub-Delivery` id replays its stored idempotency key;
+  an in-flight task for the same PR, or an in-flight broad triage task covering
+  the project (including the scheduled tick), absorbs the event; a finished
+  triage task naming the same project/PR within `dedupe_seconds` absorbs it.
+  A recently finished broad tick is not counted, so a newly opened PR is not
+  made to wait for the next 20m backstop tick.
+- Rolling out the wording to `org/WORKFLOWS.md` is owned by `resources`; this
+  file documents the system-side knob only.

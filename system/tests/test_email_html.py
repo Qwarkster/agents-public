@@ -137,6 +137,32 @@ class EmailHtmlTests(unittest.TestCase):
         self.assertLessEqual(html.count("<li"), email_html.MAX_QUESTIONS + 1)  # questions + artifact
 
 
+    def test_recommendation_is_rendered_and_escaped(self):
+        text, html = email_html.render(
+            **{**BASE, "recommendation": "Approve <as proposed> & ship"}
+        )
+        self.assertIn("RECOMMENDATION", text)
+        self.assertIn("Approve <as proposed> & ship", text)
+        self.assertIn("Recommendation</div>", html)
+        self.assertIn("Approve &lt;as proposed&gt; &amp; ship", html)
+        self.assertNotIn("<as proposed>", html)
+
+    def test_recommendation_only_gets_its_own_card(self):
+        text, html = email_html.render(
+            **{**BASE, "questions": [], "recommendation": "Approve as proposed."}
+        )
+        self.assertIn("Approve as proposed.", text)
+        self.assertNotIn(">Needs your answer</div>", html)
+        self.assertIn("Recommendation</div>", html)
+
+    def test_recommendation_is_bounded(self):
+        marker = "y" * 5000
+        text, html = email_html.render(**{**BASE, "recommendation": marker})
+        self.assertLessEqual(len(text), email_html.MAX_TEXT_CHARS)
+        self.assertIn("y" * (email_html.MAX_RECOMMENDATION_CHARS - 1), html)
+        self.assertNotIn("y" * email_html.MAX_RECOMMENDATION_CHARS, html)
+
+
     def test_user_review_badge_is_distinct_from_done(self):
         style = email_html.style_for("user_review")
         self.assertEqual(style["label"], "Review")

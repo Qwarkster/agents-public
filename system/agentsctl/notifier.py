@@ -7,6 +7,7 @@ are logged and never break a run.
 from __future__ import annotations
 
 import json
+import re
 import smtplib
 import sys
 import time
@@ -289,6 +290,7 @@ def run_report(
     subject: str,
     summary: str,
     questions: list[str] | None = None,
+    recommendation: str | None = None,
     artifacts: list[dict] | None = None,
     message_id: str | None = None,
     action: str = "Review it with `agentsctl show {id}`",
@@ -297,6 +299,8 @@ def run_report(
     if questions:
         lines += ["", "Questions:"]
         lines += [f"- {question}" for question in questions]
+    if recommendation:
+        lines += ["", "Recommendation:", recommendation.strip()]
     if artifacts:
         lines += ["", "Artifacts:"]
         for artifact in artifacts:
@@ -304,3 +308,91 @@ def run_report(
     if message_id:
         lines += ["", action.format(id=message_id)]
     return "\n".join(lines)
+
+
+_REPORT_HEAD_RE = re.compile(r"^(?:agent|status|subject|project|ticket|when):")
+_SECTION_HEADERS = {
+    "Questions:": "questions",
+    "Recommendation:": "recommendation",
+    "Artifacts:": "artifacts",
+}
+_ACTION_PREFIXES = (
+    "Reply to this email with the decision;",
+    "Review it with `agentsctl show ",
+    "Review only; no reply needed.",
+    "Retry with `agentsctl retry ",
+    "No action needed. Ticket ",
+)
+
+
+def _report_body(body: str) -> str:
+    head, sep, rest = (body or "").partition("\n\n")
+    if sep and head.startswith("agent: ") and all(
+        _REPORT_HEAD_RE.match(line) for line in head.splitlines() if line.strip()
+    ):
+        return rest
+    return body or ""
+
+
+def _artifact_from_line(text: str) -> dict:
+    kind, sep, rest = text.partition(": ")
+    if not sep:
+        return {"type": "item", "url": "", "description": text.strip()}
+    rest = rest.strip()
+    head, _, tail = rest.partition(" ")
+    if head and ("/" in head or head.startswith("http")):
+        return {"type": kind.strip() or "item", "url": head, "description": tail.strip()}
+    return {"type": kind.strip() or "item", "url": "", "description": rest}
+
+
+def parse_report(body: str) -> dict:
+    """Split a ``run_report`` body back into structured fields for HTML mail.
+
+    Unknown bodies (agent replies, peer mail) come back whole as the summary
+    with empty sections, so the rendered HTML stays a superset of the plain
+    body it replaces.
+    """
+    rest = _report_body(body)
+    stripped = rest.rstrip()
+    action = ""
+    cut = stripped.rfind("\n\n")
+    if cut >= 0:
+        tail = stripped[cut + 2 :].strip()
+        if tail and any(tail.startswith(prefix) for prefix in _ACTION_PREFIXES):
+            action = tail
+            stripped = stripped[:cut].rstrip()
+    summary_lines: list[str] = []
+    questions: list[str] = []
+    recommendation_lines: list[str] = []
+    artifacts: list[dict] = []
+    section = "summary"
+    for line in stripped.splitlines():
+        header = line.strip()
+        if header in _SECTION_HEADERS:
+            section = _SECTION_HEADERS[header]
+            continue
+        if section == "summary":
+            summary_lines.append(line)
+        elif section == "questions":
+            if line.startswith("- "):
+                questions.append(line[2:].strip())
+            elif line.strip():
+                if questions:
+                    questions[-1] += "\n" + line.strip()
+                else:
+                    questions.append(line.strip())
+        elif section == "recommendation":
+            recommendation_lines.append(line)
+        elif section == "artifacts":
+            if line.startswith("- "):
+                artifacts.append(_artifact_from_line(line[2:].strip()))
+            elif line.strip() and artifacts:
+                prior = artifacts[-1]
+                prior["description"] = f"{prior['description']} {line.strip()}".strip()
+    return {
+        "summary": "\n".join(summary_lines).strip(),
+        "questions": questions,
+        "recommendation": "\n".join(recommendation_lines).strip(),
+        "artifacts": artifacts,
+        "action": action,
+    }

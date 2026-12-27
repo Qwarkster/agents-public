@@ -29,6 +29,10 @@ it can spend is zero runs — not one wasted run.
   four exactly once; they become claimable in the same dispatch pass, no manual retry.
 - If bootstrap had failed, each dependent escalates at its deadline as `needs_input`
   naming the blocker, instead of hanging behind a dead prerequisite.
+- If a `msg:` prerequisite is `cancelled` (for example a coalesced duplicate), it can
+  never reach `done`, so its dependents escalate to `needs_input` on the next claim
+  sweep instead of waiting out `gate_deadline`. Re-dispatch the work before releasing
+  them.
 
 This does not rewrite that live wave. It states what the mechanism would have done and
 what the next intake should declare.
@@ -68,8 +72,8 @@ needed. A message without `depends_on` is byte-identical to pre-gating behaviour
 | Form | Satisfied when | Notes |
 |---|---|---|
 | `msg:<id>` or bare `msg_<id>` | that message's state is `done` | local SQL only; cheapest |
-| `pr:<n>` | PR `#n` in the default repo is `MERGED` | `gh pr view`; `CLOSED` = failed |
-| `pr:<owner/repo>#<n>` | that PR is `MERGED` | explicit repo |
+| `pr:<owner/repo>#<n>` | that PR is `MERGED` | explicit repo; required on a project message |
+| `pr:<n>` | PR `#n` in the default repo `Qwarkster/agents` is `MERGED` | untagged/ops messages only; `CLOSED` = failed. Rejected at enqueue on a project message and unevaluable (fail closed) if already stored |
 | `repo:<owner/name>` | the repository exists | `gh repo view`; 404 = failed |
 | `approval:<key>` | shared memory `gate.approval.<key>` reads `approved…` | human sign-off record |
 
@@ -78,6 +82,15 @@ cannot read yields no "done"; the dependent stays gated and escalates at its dea
 Gating must never start work on a guess. Because of that, `agentsctl send` rejects a
 malformed declaration and an unknown `msg:` id at enqueue time — a typo should fail at
 the sender, not hang until the deadline.
+
+**Bare `pr:<n>` is never project-scoped.** A bare `pr:<n>` names the default repo
+`Qwarkster/agents`, not the message's project. Since 2026-12-23 a message with a
+`project` set must spell the repo: `agentsctl send`, `agentsctl chain` and
+`next_actions` validation reject bare `pr:<n>` at the sender, and an already stored
+bare `pr:<n>` on a project message evaluates `unknown` (fail closed until its
+deadline) rather than resolving against the default repo. The gate release audit
+(`message.gate_released`, `message.gate_escalated`, `message.gate_override`) records
+the repository each `pr:` dep resolved to under `resolved`.
 
 ### Gating a merge on a review verdict
 
@@ -144,9 +157,10 @@ Every `next_actions` entry accepts three optional, additive fields:
 ```
 
 - `depends_on` — explicit preconditions, validated by `gates.py` at enqueue. A malformed
-  value or an unknown `msg:` id drops **that action only**, through the same failures
-  path as an unknown recipient; the rest of the list still enqueues and the drop is
-  reported in the run summary and `action.invalid_gate` audit row.
+  value, an unknown `msg:` id or a bare `pr:<n>` on a project action drops **that action
+  only**, through the same failures path as an unknown recipient; the rest of the list
+  still enqueues and the drop is reported in the run summary and `action.invalid_gate`
+  audit row. Use `pr:<owner/repo>#<n>` on project work.
 - `depends_on_previous: true` — resolved at enqueue to the id of the action created
   immediately before this one in the same `next_actions` list. If that predecessor was
   not created (unknown recipient, budget rejection, rejected chain, or itself dropped)

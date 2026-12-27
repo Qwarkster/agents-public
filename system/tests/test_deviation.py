@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agentsctl import db, deviation  # noqa: E402
+from agentsctl import chain_guard, db, deviation  # noqa: E402
 from test_core import OrgTestCase  # noqa: E402
 
 
@@ -2649,15 +2649,25 @@ class EvaluateTests(unittest.TestCase):
             )
         self.assertIn("D5", [item.trigger for item in findings])
 
-    def test_remote_commit_check_maps_only_404_to_missing(self) -> None:
+    def test_remote_commit_check_maps_only_authenticated_404_to_missing(self) -> None:
         def run(stderr: str, code: int = 1):
             return mock.patch(
                 "agentsctl.deviation.subprocess.run",
                 return_value=mock.Mock(returncode=code, stdout="", stderr=stderr),
             )
 
-        with run("gh: Not Found (HTTP 404)"):
+        def authenticated_404():
+            def fake(cmd, **kwargs):
+                if "/commits/" in cmd[2]:
+                    return mock.Mock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+                return mock.Mock(returncode=0, stdout="Qwarkster/agents\n", stderr="")
+
+            return mock.patch("agentsctl.deviation.subprocess.run", side_effect=fake)
+
+        with authenticated_404():
             self.assertIs(deviation._remote_commit_exists("Qwarkster/agents", "3ea1e5ff"), False)
+        with run("gh: Not Found (HTTP 404)"):
+            self.assertIsNone(deviation._remote_commit_exists("Qwarkster/agents", "3ea1e5ff"))
         with run("gh: Bad credentials (HTTP 401)"):
             self.assertIsNone(deviation._remote_commit_exists("Qwarkster/agents", "3ea1e5ff"))
         with mock.patch(
@@ -2665,6 +2675,56 @@ class EvaluateTests(unittest.TestCase):
             return_value=mock.Mock(returncode=0, stdout="3ea1e5ff\n", stderr=""),
         ):
             self.assertIs(deviation._remote_commit_exists("Qwarkster/agents", "3ea1e5ff"), True)
+
+    def test_gh_pr_exists_unauthenticated_404_is_unknown(self) -> None:
+        # Empty/expired token: gh runs anonymously and a private repo answers
+        # HTTP 404 for a real PR; the repo probe 404s too, so stay unknown.
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+
+        with mock.patch("agentsctl.deviation.subprocess.run", side_effect=fake):
+            self.assertIsNone(
+                deviation.gh_pr_exists("https://github.com/Qwarkster/agents/pull/1595")
+            )
+        self.assertEqual(calls[0][2], "repos/Qwarkster/agents/pulls/1595")
+        self.assertEqual(calls[1][2], "repos/Qwarkster/agents")
+
+    def test_gh_pr_exists_authenticated_404_is_missing(self) -> None:
+        def fake(cmd, **kwargs):
+            if "/pulls/" in cmd[2]:
+                return mock.Mock(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+            return mock.Mock(returncode=0, stdout="Qwarkster/agents\n", stderr="")
+
+        with mock.patch("agentsctl.deviation.subprocess.run", side_effect=fake):
+            self.assertIs(
+                deviation.gh_pr_exists("https://github.com/Qwarkster/agents/pull/999999"),
+                False,
+            )
+
+    def test_gh_pr_exists_401_is_unknown_without_repo_probe(self) -> None:
+        with mock.patch(
+            "agentsctl.deviation.subprocess.run",
+            return_value=mock.Mock(
+                returncode=1, stdout="", stderr="gh: Bad credentials (HTTP 401)"
+            ),
+        ) as patched:
+            self.assertIsNone(
+                deviation.gh_pr_exists("https://github.com/Qwarkster/agents/pull/1595")
+            )
+        self.assertEqual(patched.call_count, 1)
+
+    def test_gh_pr_exists_found_is_true(self) -> None:
+        with mock.patch(
+            "agentsctl.deviation.subprocess.run",
+            return_value=mock.Mock(returncode=0, stdout="1595\n", stderr=""),
+        ):
+            self.assertIs(
+                deviation.gh_pr_exists("https://github.com/Qwarkster/agents/pull/1595"),
+                True,
+            )
 
     def test_failed_run_is_never_a_deviation(self) -> None:
         self.assertEqual(deviation.evaluate(Result(status="failed"), message()), [])
@@ -2794,6 +2854,104 @@ class RecordTests(OrgTestCase):
             self.assertIn(f"{label}:", body)
         self.assertIn("trigger: D1", body)
         self.assertEqual(deviation.open_count(self.conn), 1)
+
+    def _deep_chain(self, depth: int) -> str:
+        parent = self.enqueue(type="task", subject="origin work")
+        for _ in range(depth - 1):
+            parent = self.enqueue(
+                type="task", subject=f"work about work {_}", reply_to=parent, **{"from": "main"}
+            )
+        return parent
+
+    def test_review_item_is_self_rooted_at_depth_zero(self) -> None:
+        source = self._deep_chain(7)
+        self.assertEqual(chain_guard.depth(self.conn, source), 7)
+        message = self.message_row(source)
+        deviation.record(
+            self.conn, self.org, self.mailbox,
+            run_id="run_self_root", message=message, agent="triage",
+            result=Result(), findings=[deviation.Finding("D5", "e", "o")],
+        )
+        item = self.conn.execute(
+            "SELECT * FROM messages WHERE idempotency_key = ?",
+            ("deviation:run_self_root",),
+        ).fetchone()
+        self.assertIsNotNone(item)
+        self.assertIsNone(item["reply_to"])
+        self.assertEqual(item["root_id"], item["id"])
+        self.assertEqual(json.loads(item["refs_json"])["root_message"], source)
+        # depth() walks the message named by reply_to: None means the item is a
+        # root, so it sits at depth 0 regardless of the source's chain depth.
+        self.assertEqual(chain_guard.depth(self.conn, item["reply_to"]), 0)
+
+    def test_reply_to_review_item_is_depth_one(self) -> None:
+        source = self._deep_chain(7)
+        deviation.record(
+            self.conn, self.org, self.mailbox,
+            run_id="run_reply_depth", message=self.message_row(source), agent="triage",
+            result=Result(), findings=[deviation.Finding("D5", "e", "o")],
+        )
+        item = self.conn.execute(
+            "SELECT * FROM messages WHERE idempotency_key = ?",
+            ("deviation:run_reply_depth",),
+        ).fetchone()
+        verdict = chain_guard.verdict(
+            self.conn,
+            sender="reviewer",
+            msg_type="report",
+            reply_to=item["id"],
+            chain_policy={
+                "enabled": True,
+                "max_depth": 6,
+                "max_tasks_from_report": 1,
+                "exempt_types": ("question",),
+            },
+        )
+        self.assertTrue(verdict["allowed"])
+        self.assertEqual(verdict["depth"], 1)
+
+    def test_ordinary_chained_replies_still_hit_max_depth(self) -> None:
+        policy = {
+            "enabled": True,
+            "max_depth": 6,
+            "max_tasks_from_report": 1,
+            "exempt_types": ("question",),
+        }
+        deepest = self._deep_chain(7)
+        refused = chain_guard.verdict(
+            self.conn, sender="main", msg_type="task", reply_to=deepest, chain_policy=policy
+        )
+        self.assertFalse(refused["allowed"])
+        self.assertEqual(refused["reason"], chain_guard.REASON_DEPTH)
+        self.assertEqual(refused["depth"], 7)
+        short = self._deep_chain(3)
+        allowed = chain_guard.verdict(
+            self.conn, sender="main", msg_type="task", reply_to=short, chain_policy=policy
+        )
+        self.assertTrue(allowed["allowed"])
+        self.assertEqual(allowed["depth"], 3)
+
+    def test_reopen_cap_escalation_is_self_rooted(self) -> None:
+        import dataclasses
+
+        org = dataclasses.replace(self.org, deviation={"max_reopens": 1})
+        source = self._deep_chain(7)
+        message = self.message_row(source)
+        for run_id in ("run_cap_root_a", "run_cap_root_b"):
+            deviation.record(
+                self.conn, org, self.mailbox,
+                run_id=run_id, message=message, agent="triage",
+                result=Result(), findings=[deviation.Finding("D5", "e", "o")],
+            )
+        escalation = self.conn.execute(
+            "SELECT * FROM messages WHERE idempotency_key = ?",
+            (f"deviation-reopen-cap:{source}",),
+        ).fetchone()
+        self.assertIsNotNone(escalation)
+        self.assertIsNone(escalation["reply_to"])
+        self.assertEqual(escalation["root_id"], escalation["id"])
+        self.assertEqual(json.loads(escalation["refs_json"])["root_message"], source)
+        self.assertEqual(chain_guard.depth(self.conn, escalation["reply_to"]), 0)
 
     def test_two_triggers_on_one_run_share_one_item(self) -> None:
         message_id = self.enqueue(type="task")

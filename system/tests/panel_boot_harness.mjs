@@ -65,6 +65,8 @@ function el(sel) {
 }
 
 const store = new Map();
+const bootSeed = process.argv[3] || "";
+if (bootSeed) store.set("agents.dock.v1", bootSeed);
 const calls = [];
 const document = {
   querySelector: el,
@@ -149,6 +151,15 @@ setTimeout(() => {
   calls.forEach((c) => {
     if (c.headers.indexOf("X-Agents-Token") === -1) problems.push("no token header on " + c.url);
   });
+  if (bootSeed && bootSeed.indexOf("project-dash:") >= 0) {
+    const scoped = ["/api/projects/services?project=agents",
+                    "/api/prs?project=agents",
+                    "/api/metrics?days=7",
+                    "/api/messages?state=running"];
+    scoped.forEach((p) => {
+      if (!urls.some((u) => u.startsWith(p))) problems.push("never fetched " + p);
+    });
+  }
   // A synchronous throw is already reported above; the banner is only the
   // visible symptom of the same failure.
   if (problems.length) {

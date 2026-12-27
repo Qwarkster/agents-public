@@ -24,13 +24,13 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlsplit, urlparse
 
 from . import (artifacts, attribution, backlog, db, deploy as deploy_mod,
                docs as project_docs, email_intake, help_center, inbox, ingress,
-               location, logs, logstream, low_power, metrics, notes, outbox, preflight,
-               project_services, providers, restart as restart_mod, routing, runner,
-               untrusted)
+               location, logs, logstream, low_power, metrics, metrics_router, notes, outbox, panel_router,
+               preflight, pr_events, project_services, providers, restart as restart_mod, routing, runner,
+               run_telemetry, tailscale, tools_inventory, untrusted)
 from .config import Org, Settings
 from .inbox import Mailbox
 from .models import PRIORITIES, Envelope, ValidationError
@@ -43,6 +43,10 @@ _PROCESS_BUILDS: dict[str, str] = {}
 _PROCESS_BUILDS_LOCK = threading.Lock()
 ID_PATTERN = r"[A-Za-z0-9_\-]+"
 ARTIFACT_ID_PATTERN = r"art-\d{8}-[0-9a-f]{6}"
+# LAN browsers get the token via ?token=… once; the cookie lets subresource
+# requests (the split panel's <script>/<link> assets) authenticate too.
+PANEL_COOKIE = "agents_panel_token"
+PANEL_COOKIE_MAX_AGE = 30 * 24 * 60 * 60
 
 # ``/api/messages?q=…`` searches the same text a reader sees: subject, body,
 # message id, the agents on either end and the refs blob. Every whitespace-
@@ -169,6 +173,63 @@ def index_html(home: Path) -> str:
     return text.replace("</head>", meta + "</head>", 1) if "</head>" in text else text
 
 
+def _run_duration_seconds(started_at, ended_at) -> float | None:
+    """Wall-clock seconds for one run; None when missing, malformed or negative."""
+    if not started_at or not ended_at:
+        return None
+    try:
+        start = datetime.fromisoformat(str(started_at).strip().replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(ended_at).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    seconds = (end - start).total_seconds()
+    return seconds if seconds >= 0 else None
+
+
+def _run_timing_from_rows(rows) -> dict | None:
+    """Newest run id/timestamps and its own wall-clock seconds."""
+    latest = None
+    latest_key = None
+    for row in rows:
+        key = (str(row["started_at"] or ""), str(row["id"] or ""))
+        if latest_key is None or key >= latest_key:
+            latest = row
+            latest_key = key
+    if latest is None:
+        return None
+    seconds = _run_duration_seconds(latest["started_at"], latest["ended_at"])
+    return {
+        "run_id": latest["id"],
+        "run_started_at": latest["started_at"],
+        "run_ended_at": latest["ended_at"],
+        "duration_seconds": round(seconds, 3) if seconds is not None else None,
+    }
+
+
+def run_timings(conn, message_ids: list[str]) -> dict[str, dict]:
+    """Map each message id to its additive History run timing fields."""
+    if not message_ids:
+        return {}
+    marks = ",".join("?" for _ in message_ids)
+    grouped: dict[str, list] = {}
+    for row in conn.execute(
+        f"SELECT id, message_id, started_at, ended_at FROM runs"
+        f" WHERE message_id IN ({marks}) ORDER BY COALESCE(started_at, '') ASC, id ASC",
+        message_ids,
+    ):
+        grouped.setdefault(row["message_id"], []).append(row)
+    out: dict[str, dict] = {}
+    for message_id, rows in grouped.items():
+        timing = _run_timing_from_rows(rows)
+        if timing is not None:
+            out[message_id] = timing
+    return out
+
+
 def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
     """Per-agent queue view in one grouped query per table, never per-agent scans."""
     counts: dict[str, dict[str, int]] = {}
@@ -193,13 +254,15 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
         ORDER BY recipient ASC, created_at ASC, id ASC
         """,
         (limit,),
-    )
+    ).fetchall()
+    timings = run_timings(conn, [row["id"] for row in rows])
     now = db.iso()
     for row in rows:
         not_before = row["not_before"]
         deferred_until = not_before if not_before and str(not_before) > now else None
         refs = db.loads(row["refs_json"], {})
         defer_reason = inbox.defer_reason(refs) if deferred_until else None
+        timing = timings.get(row["id"]) or {}
         items.setdefault(row["recipient"], []).append(
             {
                 "id": row["id"],
@@ -213,6 +276,10 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
                 "deferred": deferred_until is not None,
                 "deferred_until": deferred_until,
                 "defer_reason": defer_reason,
+                "run_id": timing.get("run_id"),
+                "run_started_at": timing.get("run_started_at"),
+                "run_ended_at": timing.get("run_ended_at"),
+                "duration_seconds": timing.get("duration_seconds"),
             }
         )
     out = []
@@ -494,16 +561,41 @@ class Handler(BaseHTTPRequestHandler):
         peer = self.client_address[0] if self.client_address else None
         return ip_is_loopback(peer)
 
-    def _panel_ok(self, query) -> bool:
-        expected = self.settings.get("AGENTS_WEB_TOKEN")
-        if not expected or self._peer_loopback():
-            return True
+    def _panel_provided(self, query) -> str:
         provided = self.headers.get("X-Agents-Token") or (query.get("token") or [""])[0]
         if not provided:
             scheme, _, value = (self.headers.get("Authorization") or "").partition(" ")
             if scheme.lower() == "bearer":
                 provided = value.strip()
+        return str(provided) if provided else ""
+
+    def _panel_cookie_token(self) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name == PANEL_COOKIE:
+                return unquote(value.strip())
+        return ""
+
+    def _panel_ok(self, query) -> bool:
+        expected = self.settings.get("AGENTS_WEB_TOKEN")
+        if not expected or self._peer_loopback():
+            return True
+        provided = self._panel_provided(query) or self._panel_cookie_token()
         return bool(provided) and hmac.compare_digest(str(provided), str(expected))
+
+    def _panel_cookie_header(self, query) -> str | None:
+        expected = self.settings.get("AGENTS_WEB_TOKEN")
+        if not expected or self._peer_loopback():
+            return None
+        provided = self._panel_provided(query)
+        if not provided or not hmac.compare_digest(provided, str(expected)):
+            return None
+        if provided == self._panel_cookie_token():
+            return None
+        return (
+            f"{PANEL_COOKIE}={quote(provided, safe='')}; Path=/; "
+            f"Max-Age={PANEL_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax"
+        )
 
     def _authorized(self, query) -> bool:
         if self._panel_ok(query):
@@ -536,12 +628,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _html(self, text: str | bytes) -> None:
+    def _html(self, text: str | bytes, headers: dict[str, str] | None = None) -> None:
         body = text.encode("utf-8") if isinstance(text, str) else text
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -602,16 +696,38 @@ class Handler(BaseHTTPRequestHandler):
             if caller is None:
                 return
         try:
-            if parsed.path in ("/", "/index.html"):
-                return self._html(index_html(self.settings.home))
-            if parsed.path == "/static/index.html":
-                # Raw asset, byte-identical to static/index.html, so staleness probes
-                # can compare served bytes and size against the checkout.
-                try:
-                    raw = (STATIC_DIR / "index.html").read_bytes()
-                except OSError:
-                    raw = INDEX_HTML.encode("utf-8")
-                return self._html(raw)
+            if panel_router.uses_split_assets():
+                if parsed.path in ("/", "/index.html"):
+                    cookie = self._panel_cookie_header(query)
+                    return self._html(
+                        panel_router.shell_html(build_stamp(self.settings.home)),
+                        {"Set-Cookie": cookie} if cookie else None,
+                    )
+                if parsed.path.startswith("/static/panel/"):
+                    name = parsed.path.removeprefix("/static/panel/")
+                    path = panel_router.asset_path(name)
+                    if path is None:
+                        return self._error(404, f"unknown panel asset: {name}")
+                    try:
+                        raw = path.read_bytes()
+                    except OSError:
+                        return self._error(404, f"unknown panel asset: {name}")
+                    return self._bytes(raw, panel_router.content_type(name))
+            else:
+                if parsed.path in ("/", "/index.html"):
+                    cookie = self._panel_cookie_header(query)
+                    return self._html(
+                        index_html(self.settings.home),
+                        {"Set-Cookie": cookie} if cookie else None,
+                    )
+                if parsed.path == "/static/index.html":
+                    # Raw asset, byte-identical to static/index.html, so staleness probes
+                    # can compare served bytes and size against the checkout.
+                    try:
+                        raw = (STATIC_DIR / "index.html").read_bytes()
+                    except OSError:
+                        raw = INDEX_HTML.encode("utf-8")
+                    return self._html(raw)
             if parsed.path == "/api/health":
                 return self._json(health_payload(self.settings.home))
             if parsed.path == "/api/providers":
@@ -621,6 +737,9 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/api/help/section":
                 slug = (query.get("slug") or [""])[0]
                 return self._json(help_center.section_payload(self.settings.home, slug))
+            if parsed.path in ("/api/tools", "/api/capabilities"):
+                area = (query.get("area") or [""])[0]
+                return self._json(tools_inventory.inventory_payload(self.settings.home, area))
             if parsed.path == "/api/email":
                 return self._json(self._email())
             if parsed.path == "/api/metrics":
@@ -681,10 +800,19 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 after = int((query.get("after") or ["0"])[0])
                 return self._json(self._events(match.group(1), after))
+            match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/usage", parsed.path)
+            if match:
+                return self._json(self._run_usage(match.group(1)))
+            match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/timing", parsed.path)
+            if match:
+                return self._json(self._run_timing(match.group(1)))
             match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/stream", parsed.path)
             if match:
                 after = int((query.get("after") or ["0"])[0])
                 return self._stream(match.group(1), after)
+            match = re.fullmatch(rf"/api/runs/({ID_PATTERN})", parsed.path)
+            if match:
+                return self._json(self._run(match.group(1)))
             return self._error(404, f"no route for {parsed.path}")
         except (project_docs.DocError, help_center.HelpError) as exc:
             return self._error(exc.status, str(exc))
@@ -702,11 +830,39 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(500, f"{type(exc).__name__}: {exc}")
 
     # -- POST ------------------------------------------------------------
+    def _peer_post(self, path: str) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._error(400, "invalid Content-Length")
+        if length > tailscale.MAX_BODY_BYTES:
+            return self._error(413, "body too large")
+        raw = self.rfile.read(length) if length else b""
+        conn = self._conn()
+        try:
+            status, payload = tailscale.handle_post(
+                self.settings,
+                self._org(),
+                path,
+                self.headers,
+                raw,
+                conn=conn,
+                remote=(self.client_address[0] if self.client_address else ""),
+            )
+        finally:
+            conn.close()
+        return self._json(payload, status)
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
+        if tailscale.is_peer_path(parsed.path):
+            # Tailnet peer traffic authenticates with its own per-peer secret,
+            # never with the human panel token or the external-caller secret.
+            return self._peer_post(parsed.path)
         caller = None
-        if not self._panel_ok(query):
+        pr_event_route = parsed.path in pr_events.ENDPOINTS
+        if not pr_event_route and not self._panel_ok(query):
             # Caller identity is enough for the ingress: submit (contract F15) and
             # cancel. Every other POST route stays panel-token only.
             service_cancel = re.fullmatch(rf"/api/runs/({ID_PATTERN})/cancel", parsed.path)
@@ -719,6 +875,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(403, "cross-origin write refused")
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
+        if pr_event_route:
+            try:
+                event_payload = json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                return self._error(400, "invalid JSON body")
+            if not isinstance(event_payload, dict):
+                return self._error(400, "JSON body must be an object")
+            return self._pr_event(raw, event_payload, query)
         ingest = re.fullmatch(rf"/api/logs/({ID_PATTERN})/ingest", parsed.path)
         if ingest:
             try:
@@ -847,7 +1011,9 @@ class Handler(BaseHTTPRequestHandler):
             # the panel never falls back to the built-in hours while the
             # config is valid.
             metrics.configure_peak_window(getattr(self._org(), "peak_window", None))
-            payload = metrics.snapshot(conn, days=days, home=self.settings.home)
+            payload = metrics_router.snapshot(
+                conn, days=days, home=self.settings.home
+            )
             org = self._org()
             if low_power.enabled(org):
                 payload.setdefault("cost", {})["low_power"] = low_power.status(
@@ -855,6 +1021,9 @@ class Handler(BaseHTTPRequestHandler):
                     getattr(org, "peak_window", None),
                     enabled=low_power.enabled(org),
                     default_percentage=low_power.default_percentage(org),
+                    default_agents=low_power.default_agents(
+                        org, self.settings.max_parallel
+                    ),
                 )
             return payload
         finally:
@@ -883,25 +1052,32 @@ class Handler(BaseHTTPRequestHandler):
                         "dead": states.get("dead", 0),
                     }
                 )
-            active = [
-                dict(row)
-                for row in conn.execute(
-                    """
-                    SELECT r.id AS run_id, r.agent, r.message_id, r.started_at, r.session_id,
-                           r.heartbeat_at, m.subject
-                    FROM runs r JOIN messages m ON m.id = r.message_id
-                    WHERE r.status = 'running'
-                    ORDER BY r.started_at DESC
-                    """
-                )
-            ]
+            active = []
+            for row in conn.execute(
+                """
+                SELECT r.id AS run_id, r.agent, r.message_id, r.started_at, r.session_id,
+                       r.heartbeat_at, m.subject, r.status, r.mode, r.tokens_json
+                FROM runs r JOIN messages m ON m.id = r.message_id
+                WHERE r.status = 'running'
+                ORDER BY r.started_at DESC
+                """
+            ).fetchall():
+                entry = dict(row)
+                run = {
+                    "id": entry["run_id"],
+                    "status": entry.pop("status", "running"),
+                    "mode": entry.pop("mode", None),
+                    "tokens_json": entry.pop("tokens_json", None),
+                }
+                entry.update(run_telemetry.for_run(conn, self.settings, run))
+                active.append(entry)
             messages = [
                 dict(row)
                 for row in conn.execute(
                     """
                     SELECT id, state, category, recipient, type, subject, priority, created_at,
                            attempts, max_attempts, project
-                    FROM messages ORDER BY created_at DESC LIMIT 30
+                    FROM messages ORDER BY created_at DESC LIMIT 150
                     """
                 )
             ]
@@ -1156,9 +1332,35 @@ class Handler(BaseHTTPRequestHandler):
             deploy_state = deploy_mod.panel_state(self.settings)
         except Exception:  # noqa: BLE001 - header state must never 500
             deploy_state = None
+        active = []
+        conn = None
+        try:
+            conn = self._conn()
+            for row in conn.execute(
+                "SELECT id, agent, status, mode, tokens_json, started_at FROM runs "
+                "WHERE status = 'running' ORDER BY started_at DESC"
+            ).fetchall():
+                entry = {
+                    "run_id": row["id"],
+                    "agent": row["agent"],
+                    "status": row["status"],
+                }
+                entry.update(run_telemetry.for_run(conn, self.settings, {
+                    "id": row["id"],
+                    "status": row["status"],
+                    "mode": row["mode"],
+                    "tokens_json": row["tokens_json"],
+                }))
+                active.append(entry)
+        except Exception:  # noqa: BLE001 - header state must never 500
+            active = []
+        finally:
+            if conn is not None:
+                conn.close()
         return {"ts": db.iso(),
                 "restart_pending": restart_mod.pending_state(self.settings),
-                "deploy": deploy_state}
+                "deploy": deploy_state,
+                "active": active}
 
     def _prs(self, query) -> dict:
         project = (query.get("project") or [""])[0].strip() or None
@@ -1180,6 +1382,9 @@ class Handler(BaseHTTPRequestHandler):
                     getattr(org, "peak_window", None),
                     enabled=low_power.enabled(org),
                     default_percentage=low_power.default_percentage(org),
+                    default_agents=low_power.default_agents(
+                        org, self.settings.max_parallel
+                    ),
                 )
             except Exception:  # pragma: no cover - never fail the panel on state I/O
                 capacity = self.settings.max_parallel
@@ -1234,20 +1439,38 @@ class Handler(BaseHTTPRequestHandler):
         return result
 
     def _low_power(self, payload: dict) -> dict:
-        """Set the manual cap: ``{"percentage": 100|50|25}``.
+        """Set the manual cap: ``{"agents": N}`` with N in ``0..max_agents``.
 
-        A numeric ``mode`` field (``"50"``/``"50%"``) is accepted as an alias;
-        the removed ``auto``/``on``/``off`` words are rejected with 400.
+        Legacy ``{"percentage": 100|50|25}`` and a numeric ``mode`` field
+        (``"50"``/``"50%"``) are accepted as aliases and mapped to absolute
+        agent counts at the current normal cap; the removed ``auto``/``on``/
+        ``off`` words are rejected with 400.
         """
         org = self._org()
-        value = payload.get("percentage") if "percentage" in payload else payload.get("mode")
-        return low_power.set_percentage(
-            self.settings,
-            value,
-            getattr(org, "peak_window", None),
-            enabled=low_power.enabled(org),
-            default_percentage=low_power.default_percentage(org),
-        )
+        kwargs = {
+            "enabled": low_power.enabled(org),
+            "default_percentage": low_power.default_percentage(org),
+            "default_agents": low_power.default_agents(
+                org, self.settings.max_parallel
+            ),
+        }
+        if "agents" in payload:
+            return low_power.set_agents(
+                self.settings, payload["agents"],
+                getattr(org, "peak_window", None), **kwargs
+            )
+        if "percentage" in payload:
+            return low_power.set_percentage(
+                self.settings, payload["percentage"],
+                getattr(org, "peak_window", None), **kwargs
+            )
+        if "mode" in payload:
+            return low_power.set_percentage(
+                self.settings, payload["mode"],
+                getattr(org, "peak_window", None), **kwargs
+            )
+        normal_cap = max(1, int(self.settings.max_parallel))
+        raise ValueError(f"agents must be an integer between 0 and {normal_cap}")
 
     def _queue_defer(self, message_id: str, payload: dict) -> dict:
         deferred = payload.get("deferred")
@@ -1377,6 +1600,11 @@ class Handler(BaseHTTPRequestHandler):
                     "status": item.status,
                     "created_at": item.created_at,
                     "agent_message_id": item.agent_message_id,
+                    **(
+                        {"transport": item.transport}
+                        if item.transport != "email"
+                        else {}
+                    ),
                 }
                 for item in items
             ]
@@ -1463,10 +1691,10 @@ class Handler(BaseHTTPRequestHandler):
                 (*params, limit, offset),
             ).fetchall()
             total = conn.execute(f"SELECT COUNT(*) FROM messages {where}", params).fetchone()[0]
-            run_ids = self._latest_run_ids(conn, [row["id"] for row in rows])
+            timings = run_timings(conn, [row["id"] for row in rows])
             payload = {
                 "messages": [
-                    self._message_row(row, run_ids.get(row["id"])) for row in rows
+                    self._message_row(row, timings.get(row["id"])) for row in rows
                 ],
                 "total": total,
                 "limit": limit,
@@ -1520,37 +1748,21 @@ class Handler(BaseHTTPRequestHandler):
                 run = db.row_to_dict(run_row)
                 run["result"] = db.loads(run.pop("result_json", None), None)
                 run["tokens"] = db.loads(run.pop("tokens_json", None), {})
+                run.update(run_telemetry.for_run(conn, self.settings, run))
                 runs.append(run)
-            latest = max(
-                runs,
-                key=lambda run: (run.get("started_at") or "", run.get("id") or ""),
-                default=None,
-            )
-            latest_id = latest["id"] if latest else None
-            return {"message": self._message_row(row, latest_id), "runs": runs}
+            timing = _run_timing_from_rows(runs)
+            return {"message": self._message_row(row, timing), "runs": runs}
         finally:
             conn.close()
 
-    @staticmethod
-    def _latest_run_ids(conn, message_ids: list[str]) -> dict[str, str]:
-        """Map each message id to its newest run id, for the History timeline link."""
-        if not message_ids:
-            return {}
-        marks = ",".join("?" for _ in message_ids)
-        latest: dict[str, str] = {}
-        for run_row in conn.execute(
-            f"SELECT id, message_id FROM runs WHERE message_id IN ({marks})"
-            " ORDER BY COALESCE(started_at, '') ASC, id ASC",
-            message_ids,
-        ):
-            latest[run_row["message_id"]] = run_row["id"]
-        return latest
-
-    def _message_row(self, row, run_id: str | None = None) -> dict:
+    def _message_row(self, row, timing: dict | None = None) -> dict:
         payload = db.row_to_dict(row)
         payload["cc"] = db.loads(payload.pop("cc_json", "[]"), [])
         payload["refs"] = db.loads(payload.pop("refs_json", "{}"), {})
-        payload["run_id"] = run_id
+        payload["run_id"] = timing.get("run_id") if timing else None
+        payload["run_started_at"] = timing.get("run_started_at") if timing else None
+        payload["run_ended_at"] = timing.get("run_ended_at") if timing else None
+        payload["duration_seconds"] = timing.get("duration_seconds") if timing else None
         return payload
 
     def _events(self, run_id: str, after: int) -> dict:
@@ -1566,7 +1778,67 @@ class Handler(BaseHTTPRequestHandler):
             run = db.row_to_dict(run_row)
             run["result"] = db.loads(run.pop("result_json", None), None)
             run["tokens"] = db.loads(run.pop("tokens_json", None), {})
-            return {"run": run, "events": [self._event_row(row) for row in rows]}
+            run.update(run_telemetry.for_run(conn, self.settings, run))
+            events = [self._event_row(row) for row in rows]
+            events = run_telemetry.enrich_events(conn, self.settings, run, events)
+            return {"run": run, "events": events, "timing": run.get("timing")}
+        finally:
+            conn.close()
+
+    def _run(self, run_id: str) -> dict:
+        """One run payload with the additive turn/usage/timing telemetry."""
+        conn = self._conn()
+        try:
+            run_row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise LookupError(f"run not found: {run_id}")
+            run = db.row_to_dict(run_row)
+            run["result"] = db.loads(run.pop("result_json", None), None)
+            run["tokens"] = db.loads(run.pop("tokens_json", None), {})
+            run.update(run_telemetry.for_run(conn, self.settings, run))
+            return {"run": run}
+        finally:
+            conn.close()
+
+    def _run_timing(self, run_id: str) -> dict:
+        """Compact timing summary for one run (phases, turns, tool stats)."""
+        conn = self._conn()
+        try:
+            run_row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise LookupError(f"run not found: {run_id}")
+            run = {
+                "id": run_row["id"],
+                "status": run_row["status"],
+                "mode": run_row["mode"],
+                "started_at": run_row["started_at"],
+                "ended_at": run_row["ended_at"],
+                "tokens": db.loads(run_row["tokens_json"], {}),
+            }
+            telemetry = run_telemetry.for_run(conn, self.settings, run)
+            return {
+                "run_id": run_row["id"],
+                "status": run_row["status"],
+                "duration_ms": telemetry.get("duration_ms"),
+                "timing": telemetry.get("timing"),
+            }
+        finally:
+            conn.close()
+
+    def _run_usage(self, run_id: str) -> dict:
+        """Safe usage snapshot for one run (live file or stored tokens)."""
+        conn = self._conn()
+        try:
+            run_row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise LookupError(f"run not found: {run_id}")
+            telemetry = run_telemetry.for_run(conn, self.settings, {
+                "id": run_row["id"],
+                "status": run_row["status"],
+                "mode": run_row["mode"],
+                "tokens": db.loads(run_row["tokens_json"], {}),
+            })
+            return telemetry["usage"]
         finally:
             conn.close()
 
@@ -1599,6 +1871,51 @@ class Handler(BaseHTTPRequestHandler):
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         lines = [line for line in text.splitlines() if line.strip()]
         return self._json(source.ingest(lines), 202)
+
+    def _pr_event(self, raw, payload: dict, query) -> None:
+        """Accept a GitHub pull_request delivery (HMAC) or a local panel call."""
+        signature = self.headers.get(pr_events.SIGNATURE_HEADER)
+        if signature:
+            if not pr_events.verify_signature(self.settings, raw, signature):
+                return self._json(
+                    {
+                        "error": {
+                            "code": "invalid_signature",
+                            "message": "webhook signature is invalid",
+                        }
+                    },
+                    401,
+                )
+        elif not self._panel_ok(query):
+            return self._json(
+                {
+                    "error": {
+                        "code": "unauthenticated",
+                        "message": "panel token or a valid webhook signature is required",
+                    }
+                },
+                401,
+            )
+        event_name = (self.headers.get(pr_events.EVENT_HEADER) or "").strip() or None
+        delivery_id = (self.headers.get(pr_events.DELIVERY_HEADER) or "").strip() or None
+        conn = self._conn()
+        try:
+            result = pr_events.handle_event(
+                conn,
+                self.settings,
+                self._org(),
+                payload,
+                mailbox=Mailbox(self.settings.mail_dir),
+                event=event_name,
+                delivery_id=delivery_id,
+            )
+        except (ValidationError, ValueError) as exc:
+            return self._error(400, str(exc))
+        except Exception as exc:  # pragma: no cover - defensive
+            return self._error(500, f"{type(exc).__name__}: {exc}")
+        finally:
+            conn.close()
+        return self._json(result, 202 if result.get("dispatched") else 200)
 
     def _log_stream(self, source_id: str, query) -> None:
         source = logs.registry(self.settings.home).get(source_id)
@@ -1672,6 +1989,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = self._conn()
         deadline = time.monotonic() + float(self.settings.get("AGENTS_WEB_STREAM_SECONDS") or 1800)
         idle = 0.0
+        last_usage = None
         try:
             while time.monotonic() < deadline:
                 rows = conn.execute(
@@ -1680,6 +1998,9 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchall()
                 batch = [self._event_row(row) for row in rows]
                 if batch:
+                    batch = run_telemetry.enrich_events(
+                        conn, self.settings, {"id": run_id}, batch
+                    )
                     after = batch[-1]["seq"]
                     idle = 0.0
                     self.wfile.write(f"data: {json.dumps(batch, default=str)}\n\n".encode("utf-8"))
@@ -1690,9 +2011,31 @@ class Handler(BaseHTTPRequestHandler):
                         idle = 0.0
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
-                run = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+                run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
                 if run is None:
                     break
+                # The header updates from this named frame without reloading the
+                # run or replaying the whole event history. A plain EventSource
+                # onmessage handler ignores it, so existing clients are unchanged.
+                telemetry = run_telemetry.for_run(conn, self.settings, {
+                    "id": run_id,
+                    "status": run["status"],
+                    "mode": run["mode"],
+                    "tokens": db.loads(run["tokens_json"], {}),
+                })
+                frame = json.dumps({
+                    "run_id": run_id,
+                    "status": run["status"],
+                    "turns": telemetry["turns"],
+                    "subagent_turns": telemetry.get("subagent_turns", 0),
+                    "turn_id": telemetry["turn_id"],
+                    "usage": telemetry["usage"],
+                    "timing": telemetry.get("timing"),
+                }, default=str, sort_keys=True)
+                if frame != last_usage:
+                    last_usage = frame
+                    self.wfile.write(f"event: usage\ndata: {frame}\n\n".encode("utf-8"))
+                    self.wfile.flush()
                 if run["status"] != "running" and not batch:
                     break
                 time.sleep(0.75)
@@ -2057,6 +2400,17 @@ def serve(settings: Settings, org: Org, host: str = "127.0.0.1", port: int = 878
     httpd.daemon_threads = True
     token_note = " (token required for LAN peers)" if settings.get("AGENTS_WEB_TOKEN") else ""
     print(f"web panel: http://{host}:{port}/{token_note}", file=sys.stderr)
+    peer_httpd = None
+    if tailscale.enabled(settings):
+        try:
+            peer_httpd = tailscale.start_server(settings, org)
+            print(
+                f"peer transport: http://{peer_httpd.server_address[0]}:"
+                f"{peer_httpd.server_address[1]}/api/peer/messages",
+                file=sys.stderr,
+            )
+        except Exception as exc:  # a peer bind failure must not take down the panel
+            print(f"peer transport: not started: {exc}", file=sys.stderr)
     settings.ensure_dirs()
     lock_path = settings.runtime_dir / restart_mod.WEB_LOCK
     state_path = settings.runtime_dir / restart_mod.WEB_STATE
@@ -2104,6 +2458,9 @@ def serve(settings: Settings, org: Org, host: str = "127.0.0.1", port: int = 878
                     state_path.unlink()
             except (OSError, ValueError):
                 pass
+        if peer_httpd is not None:
+            peer_httpd.shutdown()
+            peer_httpd.server_close()
         httpd.server_close()
         lock_handle.close()
     return 0

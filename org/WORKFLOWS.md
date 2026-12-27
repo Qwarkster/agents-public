@@ -65,8 +65,8 @@ Each site owns a fixed set of projects, and the registry records it:
 
 | Site | Owns |
 |---|---|
-| `home` | `Qwarkster/agents` (the org repo; its code, docs and PRs belong to home), every project whose `projects.<slug>.site` is `home` (the registry, `system/config/org.json`, is the source of truth), and `upstream-app-home` (`example-org/UpstreamApp`, home development checkout for work outside business hours and separate production-like test instance on `7001`, test-only, `pr_triage: false`, lead `pm`; not assigned new UpstreamApp work during the office business-hours window; existing tasks unchanged) |
-| `office` | `upstream-app` (`example-org/UpstreamApp`, all new development during business hours (exclusive office window Mon-Fri 08:00-18:00 America/New_York), production instance, production deploy authority, PR merge authority to `nextdev`) and `showcase-local` (`example-org/showcase`, maintenance scope, lead `pm`) |
+| `home` | `Qwarkster/agents` (the org repo; its code, docs and PRs belong to home), every project whose `projects.<slug>.site` is `home` (the registry, `system/config/org.json`, is the source of truth), and `upstream-app-home` (`example-org/UpstreamApp`, home development checkout for work outside business hours and separate production-like test instance on `7001`, test-only, lead `pm`; `pr_triage: true` with no `exclusive_window` and home `pm` owning triage and merges to `nextdev` through the 2026-12-23 office closure handoff ending 2027-01-04 08:00 America/New_York, reopen switch 2027-01-04T13:00Z, `pr_triage: false` otherwise; not assigned new UpstreamApp work during the office business-hours window; existing tasks unchanged) |
+| `office` | `upstream-app` (`example-org/UpstreamApp`, all new development during business hours (exclusive office window Mon-Fri 08:00-18:00 America/New_York), production instance, production deploy authority, PR merge authority to `nextdev` outside the 2026-12-23 office closure handoff) and `showcase-local` (`example-org/showcase`, maintenance scope, lead `pm`) |
 
 - **Field names.** Ownership is `projects.<slug>.site` (optional; unset means the local
   site), with `projects.<slug>.managed_by` accepted as a legacy alias for it (the two may
@@ -304,16 +304,21 @@ all **new** UpstreamApp work is delegated to `office` agents only and home agent
 (including `upstream-app-home`) must not be assigned it; existing tasks are not changed
 or interrupted. Outside business hours
 `home` is permitted to develop `upstream-app-home` (`example-org/UpstreamApp`,
-`/home/user/projects/UpstreamApp`, site `home`, `pr_triage: false`), with local setup
-and tests against home Postgres and its separate production-like test instance on
-`7001` (test-only, live outbound integrations off/mocked). The office entry `upstream-app` remains the production
-instance and the production deploy authority; `office` `pm` merges UpstreamApp PRs to
-`nextdev` (which auto-deploys), home `pm` does not merge them, home changes go through
-a branch/PR and home pulls `origin/nextdev` to stay in sync, DB sync is one-way
-office→home snapshots only (office is truth; home never writes the office DB), and DB
-dumps, keys and secrets are never in git. Home disables and documents the office-network
-integrations for its instances, and the home production-like test instance on `7001`
-keeps them off/mocked.
+`/home/user/projects/UpstreamApp`, site `home`, `pr_triage: false` outside the office
+closure window), with local setup and tests against home Postgres and its separate
+production-like test instance on `7001` (test-only, live outbound integrations
+off/mocked). The office entry `upstream-app` remains the production instance and the
+production deploy authority; outside the closure exception below `office` `pm` merges
+UpstreamApp PRs to `nextdev` (which auto-deploys) and home `pm` does not merge them.
+During the 2026-12-23 office closure handoff (`msg_17980365864835d08da`), through
+2027-01-04 08:00 America/New_York, `upstream-app-home` has `pr_triage: true` with no
+`exclusive_window`, home `pm` owns UpstreamApp PR triage and merges to `nextdev`, and
+office keeps production deploy authority; the reopen switch at 2027-01-04T13:00Z
+restores office triage/merge. Home changes go through a branch/PR and home pulls
+`origin/nextdev` to stay in sync, DB sync is one-way office→home snapshots only (office
+is truth; home never writes the office DB), and DB dumps, keys and secrets are never in
+git. Home disables and documents the office-network integrations for its instances, and
+the home production-like test instance on `7001` keeps them off/mocked.
 
 **Lead-run gate when the lane is down (documented fallback).** The independent lane is the
 default, not the only path. When a lane dies **2/2** on the provider-400
@@ -802,7 +807,7 @@ Agents have no SMTP egress. Never try to send mail from a run; queue it:
 
 ```bash
 ./agentsctl outbox send --agent <you> --subject "..." --body "..." [--reply-to <msg_id>]
-./agentsctl outbox loopback --to <peer address>       # peer-mail heartbeat ping
+./agentsctl outbox loopback --to <peer name or address>  # peer-mail heartbeat ping
 ./agentsctl outbox loopback status [--json]           # per-peer last sent/received + stale
 ```
 
@@ -962,7 +967,7 @@ reuses the original root id so history stays on one thread.
 | Merge decision | project lead (`pm` or configured) | policy-evaluated PR → merge or delegate | merged only when policy says ready |
 | Review with one GitHub account | `reviewer` (independent run) | independent run posts a `Review:` verdict comment; lead merges under policy | verdict comment posted; blocking issues fixed; no formal GitHub approval expected |
 | Pre-merge gate when a review is wanted but the lane is down | project lead (`pm`) | lead runs the suite in a private worktree detached at the PR head, cites green/red logs → fresh-session verdict-only review → lead merges on the test evidence | verdict marker at that head; gate logs cited |
-| Site deploy/restart after a merge | `pm` | `pm` PR triage tick → one `ops` task naming project + site + commit → human approval recorded (`needs_input`) naming that commit → `ops` runs the deploy and verifies | approval record names the deployed commit and the site serves it (or a later one); no approval record means no deploy |
+| Site deploy/restart after a merge | `pm` | `pm` triage step (scheduled tick or PR-submission trigger) → one `ops` task naming project + site + commit → human approval recorded (`needs_input`) naming that commit → `ops` runs the deploy and verifies | approval record names the deployed commit and the site serves it (or a later one); no approval record means no deploy |
 | Merge touching `system/agentsctl/**` or `system/agentsctl/static/**` | `pm` (merge authority) | policy-evaluated PR → merge → fast-forward the site checkout, restart `agentsctl.service`, prove the live panel serves the merged file → record HEAD and the proof in the merge/closing note | live panel serves the merged blob (`origin/main:<path>` hash match) and HEAD + proof are recorded; until then the merge is not closed (merge policy itself unchanged) |
 | Stale deployment (site behind `main`) | `pm` | contributor reports site + expected commit + observed build to `pm` → `pm` decides and queues `ops` | `pm` has accepted and queued, or explained why no deploy is owed |
 | Tick moved a site's deploy branch | `pm` | a lead tick merges work onto the branch the project deploys from → close only with the project's deploy question naming the post-merge tip sha in `questions[]`, or a cited human approval naming that sha | the result carries the ask or the approval for that sha; a merge and silence are not approvals. Whether a question is owed, and on which branch, are the project's own deploy conditions |
@@ -1107,6 +1112,46 @@ If a genuine GitHub approval is ever required, the human ask is one line: *invit
 account (e.g. an `agents-reviewer` bot) as a collaborator with write access on the project
 repo, and authenticate `reviewer` runs as it.* Do not attempt that from an agent run.
 
+### PR submission events trigger the next `pm` triage step (2026-12-22)
+
+A pull-request submission does not wait for the next scheduled `pm` tick. When a PR is
+**opened, reopened, synchronized (`synchronize`) or marked ready for review
+(`ready_for_review`)** in a project `pm` leads at this host's site with PR triage enabled
+(the same project selection as the scheduled tick), a caller or webhook relay delivers
+the event to `POST /api/pr/events` (aliases `/api/pr-events`, `/api/github/events`) or
+`./agentsctl pr event`, which enqueues the next `pm` triage step promptly for that
+PR/project. The step runs the same `pm` triage loop
+(`agents/pm/AGENTS.md` "Triage loop") — event or tick, a triage step is one loop.
+
+- **Dedupe.** One PR event never produces a second concurrent triage task for the same
+  PR/project: while a triage task for that PR, or a broad triage task covering the
+  project (including the scheduled tick), is queued or running, further events are
+  absorbed as duplicates (no second task is queued). A repeat event for the same PR
+  within `pr_events.dedupe_seconds` (default 300) after a finished triage task is
+  dropped as a duplicate; a recently finished broad tick does not absorb a new event,
+  so a newly opened PR does not wait for the next backstop tick. The GitHub
+  `X-GitHub-Delivery` id is stored as the task's idempotency key, so an exact delivery
+  replay returns the original task.
+- **Backstop.** The scheduled `pm` **PR triage tick** (`system/config/schedules.json`, every
+  20 minutes on `home`) stays enabled as the fallback: a PR a missed event left
+  untriaged is picked up by the next tick. Nothing is removed from the tick. The tick's
+  guard (`./agentsctl pr has-work --lead pm --skip-queued`) skips a 20-minute slot
+  while `pm` already has a queued, claimed or running PR-triage task (a scheduled
+  `PR triage tick` or a PR-event `PR triage: ...` task) for a project in this site's
+  lead scan, so ticks do not stack behind a slow `pm` run; the next slot after `pm`
+  drains picks up any untriaged PR.
+- **Merge policy is unchanged.** An event triggers triage only. It grants no merge
+  authority and relaxes no gate: the project lead still merges under `merge_policy`
+  after live `./agentsctl pr status --project <slug> --json` reports `ready=true` at the
+  head and `./agentsctl guard merge <project> --pr <n>` exits 0; no auto-merge bypass,
+  and contributors still never merge or queue deploys.
+- **Out of scope.** Events for a project whose `lead` is not `pm`, whose `site` is
+  another location, or whose `pr_triage` is `false` are ignored, exactly as the
+  scheduled tick ignores them. `upstream-app-home` has `pr_triage: true` (no
+  `exclusive_window`) during the 2026-12-23 office closure handoff through 2027-01-04
+  08:00 America/New_York, so its PRs are triaged by home `pm` until the reopen switch
+  at 2027-01-04T13:00Z.
+
 ### Model and role config merges
 
 A PR that changes one role's `model` or `reasoning_effort` (or its profile) is a role
@@ -1130,7 +1175,7 @@ decision, not a release:
 
 A **site** (the `:8787` agentsctl panel on `home`/`office`, and any future deployment) is
 deployed or restarted by agents through exactly one dispatch path per site, outside the
-UpstreamApp exception: `pm` queues one `ops` task during its PR triage tick, naming the
+UpstreamApp exception: `pm` queues one `ops` task during a `pm` triage step, naming the
 **project**, the **site** and the **commit** to serve. For UpstreamApp, `office` owns its
 deploy loop under the UpstreamApp project's own docs. `pm` checks
 `./agentsctl ls --state queued,claimed,running` first and adds no second task for the same
@@ -1178,7 +1223,11 @@ is never emitted.
 executed by the `office` `ops` run under the UpstreamApp project's own docs; no `home` agent
 runs the office production deploy script, and a home-side office production deploy request
 is routed to the office owner rather than executed. Home's `upstream-app-home` is a
-development checkout (`pr_triage: false`) and never the office production deploy target.
+development checkout (`pr_triage: false` outside the 2026-12-23 office closure handoff)
+and never the office production deploy target; during the closure handoff (through
+2027-01-04 08:00 America/New_York) it has `pr_triage: true`, no `exclusive_window`, and
+home `pm` owns its PR triage and merges to `nextdev` while office keeps production
+deploy authority; the reopen switch at 2027-01-04T13:00Z restores office triage/merge.
 Separately, the home site runs a production-like test instance on `7001` under a home
 systemd user service with a release-layout deploy process; home `ops` owns its
 deploy/restore tasks (test-only; seeded once from an office `app_production` snapshot
@@ -1210,8 +1259,64 @@ when it is not. Only queue with `./agentsctl restart request --reason "…" --by
 when the flag is absent. Duplicate asks are harmless — they coalesce into the first
 request (earliest `requested_at`, first requester kept, later reasons appended as
 notes) — but checking first keeps the queue and the audit trail clean. The supervisor
-consumes the flag once, between runs, and logs who asked; a run must never restart
-the daemon itself.
+stops all new dispatch while the flag is pending, lets in-flight runs finish normally
+(or reach their handoff point), and consumes the flag once no run is active; it logs
+who asked and never SIGTERMs an active run to satisfy a restart. A run must never
+restart the daemon itself.
+
+## Memory hygiene: durable facts only (2026-12-23)
+
+Audit: `shared/artifacts/2026-12/art-20261223-296275/memory-system-audit-2026-12-23.md`
+(art-20261223-296275), office request msg_1797995839629d0e5dc and office shared
+policy `org.memory-policy`. These rules bind every agent; `resources` owns them and
+`ops` enforces them in the write path, garden and prune. Shared policy fact:
+`policy.memory-durable-facts-only`.
+
+1. **Durable facts, conventions, decisions and gotchas only.** `./agentsctl memory
+   write` and `result.memories` hold facts a future run needs, not narration.
+   Standups, triage ticks, run outcomes, healthy checks and dated status belong in
+   the journal (`./agentsctl memory note`, written by the supervisor after every
+   run) or in `result.json`, never in a fact. Writing a fact for a run outcome
+   duplicates the journal and result, and unique timestamped keys defeat dedupe: the
+   audit measured 393 `standup.*`, 665 `*triage*`, 145 `tick`, 697
+   `self-improvement*` rows and 4,006 keys containing a `2026-MM-DD` date, e.g.
+   `standup.2026-11-17T20-18Z`, `pr.triage-healthy-2026-11-16` and
+   `self-improvement.si-193-tick-2026-12-19`. The 6-hourly garden merged and
+   expired 0 rows while its scan grew 9,863 → 10,657 rows.
+2. **Timestamped status keys require a TTL; non-status dated keys stay durable.**
+   Timestamped status keys (`standup.*`, `*triage*`, `tick`,
+   `self-improvement*`) require `expires_at` (or `--ttl-days` on write): default
+   TTL 90 days from `updated_at` per office `org.memory-policy`. A status key
+   belongs in the journal or result, never a fact; when one is kept in the memory
+   store, this TTL is mandatory. Non-status dated keys stay durable, and durable
+   decisions, policies, conventions and stable org facts (`decision.*`,
+   `policy.*`) carry no expiry. Garden deletes an expired row unless a live ticket
+   or in-progress backlog row still cites it. No row had `expires_at` at the
+   audit (0 of 10,660), so nothing expired; ops' write validation and `memory
+   forget` (`msg_1797994080013621e4a`) require or derive it for timestamped
+   status keys, and existing rows are backfilled only by the approved cleanup
+   plan.
+3. **Only memory files live under `agents/*/memory`.** `agents/*/memory` holds
+   durable memory only: `facts.md`, `human_answers.json`, `state.json`,
+   `journal/YYYY-MM-DD.md` and `briefs/`; the parsed `facts.md.parsed.json`
+   cache lives under `runtime/cache/memory/`. Scratch patches, completion
+   emails, notes, evidence, reports and
+   deploy outputs belong in `agents/<agent>/artifacts/` or `runtime/artifacts/`;
+   `agents/*/memory` is in `retention.never_remove`, so anything dropped there
+   is never pruned or reclaimed. Cleanup inventory and safe moves:
+   `docs/memory-cleanup-plan-2026-12-23.md`.
+4. **Cleanup and pruning need human approval.** No existing fact is deleted,
+   edited or expired without recorded human approval
+   (`gate.approval.memory-cleanup-2026-12-23`). The cleanup ticket (`ops`, queued
+   by `resources` from the policy PR) archives before it changes anything: the
+   stale timestamped status rows (`standup.*`, `*triage*`, `tick`,
+   `self-improvement*`; about 1,730 from the audit, 1,843 at the 2026-12-23
+   recheck) go to a JSONL archive and are backfilled with `expires_at` =
+   `updated_at` + 90 days through the write path or an audited backfill script.
+   Removal with ops' `memory forget` needs separate approval; never direct SQLite
+   edits. The 75-entry `agents/main/memory/human_answers.json` is archived and
+   trimmed to the recent entries; stray files move out without deletion. Rows cited
+   by a live ticket or decision are kept by garden.
 
 ## Work hygiene: no work about work (2026-11-30)
 
@@ -1228,7 +1333,8 @@ every agent; `resources` owns them.
    window:** a one-line correction to a just-merged PR — a word fix, a citation, a count,
    a stale path — batches into the next org-doc PR under rule 4 instead of opening its own
    bookkeeping PR. Only a content-bearing change to the invariant earns a PR of its own.
-   *Enforcement:* pm closes it at its triage tick and names the next org-doc PR it should
+   *Enforcement:* pm closes it at its next triage step (scheduled tick or
+   PR-submission trigger) and names the next org-doc PR it should
    have joined; reviewer rejects a base that duplicates an open PR or that only corrects a
    merged PR's own text.
 2. **One verdict per unchanged head sha (one reviewer run per (PR, sha)).** A second
@@ -1247,7 +1353,8 @@ every agent; `resources` owns them.
    with that claim id instead of enqueuing (rule 9). Read the head out of the claim's
    `subject`/`message`: `claims --json` exposes `claim_id`, `subject`, `target`,
    `message_id` and `runs`, never the body, and `target` can be `{}`. Merge requests are
-   **one ticket per `(PR, head)`**, coalesced into `pm`'s next scheduled triage tick: a
+   **one ticket per `(PR, head)`**, coalesced into `pm`'s next triage step (scheduled
+   tick or PR-submission trigger): a
    second "merge #N"
    message at the same head is answered with the first ticket's id, never a fresh `pm`
    run.
@@ -1258,7 +1365,8 @@ every agent; `resources` owns them.
    S6 dispatch guard rejects a reviewer enqueue at a verdicted head.
 3. **Close competing or duplicate PRs before review.** The lead closes the later PR (or
    asks the author to fold the diff) and no reviewer run is spent on both. *Enforcement:*
-   pm triage tick, before dispatching the review.
+   pm triage step (scheduled tick or PR-submission trigger), before dispatching the
+   review.
 4. **Bundle related org-doc edits.** Edits implied by an open PR ride that PR; unrelated
    org-doc edits batch into at most one PR per day. *Enforcement:* author at PR open;
    reviewer flags a sibling PR in the same area.
@@ -1314,7 +1422,8 @@ every agent; `resources` owns them.
    body are identical to one already delivered, and skip any task whose `(PR, head,
    action)` already has a live claim or in-flight ticket — reply with the claim or ticket
    id instead of enqueuing. Merge requests coalesce: **one merge ticket per `(PR, head)`**,
-   consumed at `pm`'s next scheduled tick. The registry is `intent_claims`
+   consumed at `pm`'s next triage step (scheduled tick or PR-submission trigger). The
+   registry is `intent_claims`
    (`./agentsctl claims --json`), which records one claim per normalized intent while its
    message is queued/claimed/running; the claim ends when that message finishes. It is
    **advisory** in this slice (`AGENTSCTL_CLAIM_MODE=advisory`): it audits
@@ -1365,6 +1474,13 @@ every agent; `resources` owns them.
      `question`-type messages are exempt. The measured case: msg_179618377177958fed5 (a
      local-model question) became #1100, then #1097/#1101/#1102 status tasks, 14 queued
      meta-tasks at 2026-12-02T04:11Z, 12 of them cancelled.
+12. **Leave your private worktree clean (2026-12-23).** After commit, push and PR, a run
+     leaves `agents/<agent>/worktrees/<task>` with no uncommitted edits — revert pure
+     tracked deletions — or queues its removal with `./agentsctl worktree remove
+     <message-id> --branch` / `./agentsctl worktree request`. Never leave a dirty tree
+     behind. *Enforcement:* the worktree cleanup sweep (`worktree scrub-clones` / `sweep`)
+     keeps dirty clones and bundles tips not reachable from a live ref; `ops` reports
+     leftovers it sees.
 
 The cap in rule 6 was a brake, not a target — **retired 2026-12-05**; the numbers below
 are history, not a budget. Pre-rule baseline, 24h to
@@ -1707,7 +1823,7 @@ fires; any other exit skips the tick, advances `next_run`, and records
 
 ```json
 {"agent": "pm", "every": "20m", "enabled": true,
- "guard": "./agentsctl pr has-work --lead pm", "...": "..."}
+ "guard": "./agentsctl pr has-work --lead pm --skip-queued", "...": "..."}
 ```
 
 Cheap guards available:
@@ -1716,6 +1832,13 @@ Cheap guards available:
   owned by this host's `AGENTS_LOCATION`; projects owned by another site are skipped.
   It lists every open PR for a repo in one `gh` call and reports the real count
   (`repos[].open`) plus each number, so a ready PR is never hidden behind another.
+- `./agentsctl pr has-work --lead pm --skip-queued` — the same scan, but exits 1
+  (JSON `skipped: "in-flight-triage"` with the blocking task's id/state/subject/project)
+  before any `gh` call while `pm` already has a queued, claimed or running PR-triage
+  task (`PR triage tick` or PR-event `PR triage: ...`) for a project in this site's lead
+  scan. `sched_pr_triage` uses it so at most one triage task is in flight; the next slot
+  after `pm` drains runs the backstop. Opt-in and requires `--lead`: without
+  `--skip-queued`, `pr has-work --lead` keeps its old exit codes.
 - `./agentsctl work has-work` — 0 when queued, needs_input, dead or failed work exists.
 - `./agentsctl acknowledge <id>` — close a `user_review` report/question to `done`
   (idempotent; also the panel Done button via `POST /api/messages/{id}/review`).
@@ -1744,8 +1867,23 @@ Cheap guards available:
   `./agentsctl backlog`, `./agentsctl backlog doctor` and the dashboard report
   the same error, and `./agentsctl update` clears a leftover bookkeeping
   autostash conflict upstream-wins so the shared checkout never sits unmerged.
+  The guard also fails loudly (exit 2, JSON `schedule_error`) when
+  `sched_self_improvement` in `system/config/schedules.json` is missing,
+  disabled or not `every: 15m`; its JSON audits `backlog_ready` against the
+  25-`ready` floor (waived only while `rewrite.freeze` is active, warning-only
+  when unfrozen) and lists open rows missing a `docs/behaviour-contract.md`
+  section citation in `backlog_uncited_contract`. `./agentsctl backlog add`
+  refuses an uncited new row.
   The depth-3 pipeline keeps 3 ops SI tasks in flight from the queued tasks
   without waiting on row-close docs.
+  During the rewrite-phase freeze (`rewrite.freeze` active, decision
+  `rewrite.option-c-scope-and-freeze-2026-12-22`) the same guard exits 0 at
+  depth 3 too, and the tick reads the freeze (`rewrite_freeze` in JSON,
+  `./agentsctl memory page --key rewrite.freeze`) to dispatch a rewrite slice
+  instead of picking or refilling SI feature rows; it is a deliberate
+  rewrite-phase pause, not a runaway correction, and it still fails (exit 2) on
+  a malformed freeze state fact. Track 4 records `rewrite.freeze`
+  `active=false` and the human-requested 15m/depth-3 SI cadence resumes.
 - `./agentsctl work has-work --json` splits the signal: `attention` counts
   queued/dead/failed work, `open_gates` lists the `needs_input` rows already in
   the human's queue, and `only_open_gates` is true when there is no new work and
@@ -1843,6 +1981,22 @@ in the run is not lost. Memories and the journal entry are written once, from th
 `result.json`, which is the run's contract and is written once; a mid-run handoff is
 optional and its `next_actions` need not be repeated there (D1/D3 accept the applied
 handoff, `deviation._applied_handoff` in agents#1131).
+
+### Every dispatch names its project (2026-12-25)
+
+Every `next_action` for `agents`-org work (Track 1–4 / rewrite, panel, schedules,
+ops-tooling) MUST set `"project": "agents"` explicitly at the top level of the action. A
+reply or child inherits its parent's `project` when the action has none
+(`system/agentsctl/runner.py:2253`, `:2550`), so one missing or wrong tag propagates
+down the thread. Never rely on text inference for the org repo:
+`project_scope.infer_project` excludes `agents`
+(`system/agentsctl/project_scope.py:101`, `:109`, `:120`), so org work stays untagged,
+and a passing
+mention of another project's name mis-tags it (e.g. "raspberry project" tagged
+msg_17981846314388dad01 `raspberry`). `inputs.project` is informational only until ops'
+runner fallback lands; the action's top-level `project` is what the supervisor reads.
+Evidence: human report msg_17982214393337ae078,
+`agents/main/memory/journal/2026-12-25.md`.
 
 ### Peer notification is its own task (2026-11-24)
 

@@ -20,8 +20,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentsctl import db, inbox, runner, web  # noqa: E402
-from agentsctl.config import Org, Settings  # noqa: E402
-from agentsctl.models import Envelope  # noqa: E402
+from agentsctl.config import AgentConfig, Org, Settings  # noqa: E402
+from agentsctl.models import AgentResult, Envelope  # noqa: E402
 from system.tests.web_peers import LanPeer  # noqa: E402
 
 AGENTS = {"alpha": {"role": "Alpha role"}, "beta": {"role": "Beta role"}}
@@ -124,6 +124,42 @@ class WebAnswerTests(unittest.TestCase):
         queued = self.enqueue()
         status, _ = self.post(f"/api/messages/{queued}/review", {})
         self.assertEqual(status, 409)
+
+    def test_review_acknowledgement_keeps_original_completion_time_and_history_order(self) -> None:
+        first = self.enqueue(state="user_review", type="report", subject="first report")
+        untouched = self.enqueue(state="done", type="task", subject="untouched work")
+        second = self.enqueue(state="user_review", type="report", subject="second report")
+        stamps = {
+            first: "2026-12-24T10:00:00Z",
+            untouched: "2026-12-24T10:30:00Z",
+            second: "2026-12-24T11:00:00Z",
+        }
+        for ident, stamp in stamps.items():
+            self.conn.execute(
+                "UPDATE messages SET completed_at = ? WHERE id = ?", (stamp, ident)
+            )
+        self.conn.commit()
+        # A single acknowledgement keeps the report's original finish time.
+        status, body = self.post(f"/api/messages/{first}/review", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(first)["completed_at"], stamps[first])
+        # Clearing the remaining review rows (the panel's Clear reviews loop)
+        # leaves every row on its own timeline and never moves untouched work.
+        status, body = self.post(f"/api/messages/{second}/review", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(second)["completed_at"], stamps[second])
+        self.assertEqual(self.row(untouched)["completed_at"], stamps[untouched])
+        status, _, raw = self.get("/api/messages?state=done&order=history")
+        self.assertEqual(status, 200)
+        history = json.loads(raw)
+        self.assertEqual(
+            [item["id"] for item in history["messages"]],
+            [second, untouched, first],
+        )
+        self.assertEqual(
+            [item["completed_at"] for item in history["messages"]],
+            [stamps[second], stamps[untouched], stamps[first]],
+        )
 
     # -- answer route ----------------------------------------------------
     def test_answer_requeues_thread_for_same_agent(self) -> None:
@@ -288,6 +324,48 @@ class WebAnswerTests(unittest.TestCase):
         self.assertFalse(
             runner.is_external_sender(self.org, {"sender": "alpha", "notify_email": "all"})
         )
+
+    def test_runs_result_exposes_recommendation_and_omits_absent_field(self) -> None:
+        for suffix, recommendation in (
+            ("with", "Approve as proposed."),
+            ("without", None),
+        ):
+            with self.subTest(suffix=suffix):
+                message_id = self.enqueue(subject=f"decide {suffix}")
+                run_id = f"run_reco_{suffix}"
+                self.conn.execute(
+                    "INSERT INTO runs(id, message_id, agent, status, started_at) "
+                    "VALUES (?, ?, 'alpha', 'running', ?)",
+                    (run_id, message_id, db.iso()),
+                )
+                self.conn.commit()
+                result = AgentResult(
+                    status="needs_input",
+                    summary="One decision is needed.",
+                    questions=["Approve the plan?"],
+                    recommendation=recommendation,
+                )
+                runner._finish_run(
+                    self.conn,
+                    self.settings,
+                    run_id,
+                    "completed",
+                    0,
+                    None,
+                    {},
+                    None,
+                    AgentConfig(name="alpha", role="Alpha role"),
+                    result,
+                )
+                self.conn.commit()
+                status, _, raw = self.get(f"/api/messages/{message_id}")
+                self.assertEqual(status, 200, raw)
+                stored = json.loads(raw)["runs"][0]["result"]
+                self.assertEqual(stored["questions"], ["Approve the plan?"])
+                if recommendation is None:
+                    self.assertNotIn("recommendation", stored)
+                else:
+                    self.assertEqual(stored["recommendation"], recommendation)
 
     # -- /static/index.html ----------------------------------------------
     def test_static_index_serves_checkout_bytes(self) -> None:

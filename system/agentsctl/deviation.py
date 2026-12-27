@@ -1098,14 +1098,38 @@ def _fetch_main_once(repo: Path | None = None) -> None:
         return
 
 
+def _gh_repo_readable(slug: str) -> bool:
+    """True when the current ``gh`` credentials can read ``slug``.
+
+    GitHub answers 404 on a private repo both for a missing object and for a
+    caller who is anonymous or not entitled to the repo. An empty/expired token
+    makes ``gh`` run anonymously, so a 404 on an existing PR or commit is
+    ambiguous, not a miss (D5 false-positive storm, 2026-12-24). Probing the
+    repo itself proves the caller can see it; any other outcome stays unknown.
+    """
+    if not REPO_REF.fullmatch(slug):
+        return False
+    try:
+        probe = subprocess.run(
+            ["gh", "api", f"repos/{slug}", "--jq", ".full_name"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0 and bool(str(probe.stdout or "").strip())
+
+
 def _remote_commit_exists(slug: str, sha: str) -> bool | None:
     """Ask GitHub whether ``slug`` (owner/repo) has ``sha``; ``None`` when unknown.
 
     The local object store lags the remote and is the wrong repo for a
     cross-repo citation, so a squash-merge made after the last fetch looked
-    missing (deviation run_1795673050176977f66). Only a definitive 404 is a
-    miss; transport, auth and rate-limit failures stay unknown so an
-    unverifiable citation is never reported as missing.
+    missing (deviation run_1795673050176977f66). Only an authenticated caller's
+    404 is a miss; transport, auth, unentitled and rate-limit failures stay
+    unknown so an unverifiable citation is never reported as missing.
     """
     try:
         completed = subprocess.run(
@@ -1119,7 +1143,10 @@ def _remote_commit_exists(slug: str, sha: str) -> bool | None:
         return None
     if completed.returncode != 0:
         detail = str(completed.stderr or "").lower()
-        if "404" in detail or "not found" in detail or "no commit found" in detail:
+        if (
+            ("404" in detail or "not found" in detail or "no commit found" in detail)
+            and _gh_repo_readable(slug)
+        ):
             return False
         return None
     return True if str(completed.stdout or "").strip() else None
@@ -1505,8 +1532,11 @@ def _branch_citation(
 def gh_pr_exists(url: str) -> bool | None:
     """True when a cited PR exists, False on a definitive 404, None otherwise.
 
-    Only a 404 is a miss; transport, auth and rate-limit failures stay unknown so
-    an unverifiable PR citation is never reported as a fabrication.
+    Only an authenticated caller's 404 is a miss: an anonymous ``gh`` (empty or
+    expired token) gets a 404 on a private repo for a PR that exists, so the
+    repo probe must prove read access before the citation is called missing.
+    Transport, auth and rate-limit failures stay unknown; an unverifiable PR
+    citation is never reported as a fabrication.
     """
     match = PR_URL_PARTS.search(str(url or ""))
     if match is None:
@@ -1524,7 +1554,7 @@ def gh_pr_exists(url: str) -> bool | None:
         return None
     if proc.returncode != 0:
         detail = str(proc.stderr or "").lower()
-        if "404" in detail or "not found" in detail:
+        if ("404" in detail or "not found" in detail) and _gh_repo_readable(slug):
             return False
         return None
     return True if str(proc.stdout or "").strip() else None
@@ -2265,8 +2295,11 @@ def _escalate_reopen_cap(
                 ),
                 project=_get(message, "project"),
                 priority="urgent",
-                root_id=str(_get(message, "root_id", "") or message_id),
-                reply_to=message_id,
+                # Self-rooted: a deviation item is a fresh review thread, not a
+                # hop on the reviewed message's chain. refs.root_message keeps
+                # the link to the origin for grouping and the ledger.
+                root_id=None,
+                reply_to=None,
                 expects_reply=True,
                 idempotency_key=f"deviation-reopen-cap:{message_id}",
                 refs={
@@ -2341,8 +2374,10 @@ def _open_item(
             body=body,
             project=_get(message, "project"),
             priority="high",
-            root_id=str(_get(message, "root_id", "") or message_id),
-            reply_to=message_id,
+            # Self-rooted: see _escalate_reopen_cap; depth must not inherit the
+            # reviewed message's chain.
+            root_id=None,
+            reply_to=None,
             expects_reply=True,
             idempotency_key=f"deviation:{run_id}",
             refs={

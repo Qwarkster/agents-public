@@ -13,12 +13,12 @@ LIVE_BACKLOG = REPO_ROOT / "org" / "SELF-IMPROVEMENT.md"
 HEADER = "## Backlog\n\n| ID | Area | Item | Size | Status | Notes |\n|---|---|---|---|---|---|\n"
 
 GATES = HEADER + (
-    "| SI-201 | tooling | past gate | S | gated 2026-12-01 | Not before 2026-12-01 |\n"
-    "| SI-202 | tooling | future gate | S | gated 2027-01-01 | Not before 2027-01-01 |\n"
-    "| SI-203 | tooling | undated gate | S | gated | waiting on a human answer |\n"
-    "| SI-204 | tooling | invalid gate date | S | gated 2026-13-99 | bad date |\n"
-    "| SI-205 | tooling | blocked row | S | blocked | PR #99 merged 2026-11-20 |\n"
-    "| SI-206 | tooling | gate today | S | gated 2026-12-12 | Not before 2026-12-12 |\n"
+    "| SI-201 | tooling | past gate | S | gated 2026-12-01 | Not before 2026-12-01; docs/behaviour-contract.md §6 |\n"
+    "| SI-202 | tooling | future gate | S | gated 2027-01-01 | Not before 2027-01-01; docs/behaviour-contract.md §6 |\n"
+    "| SI-203 | tooling | undated gate | S | gated | waiting on a human answer; docs/behaviour-contract.md §6 |\n"
+    "| SI-204 | tooling | invalid gate date | S | gated 2026-13-99 | bad date; docs/behaviour-contract.md §6 |\n"
+    "| SI-205 | tooling | blocked row | S | blocked | PR #99 merged 2026-11-20; docs/behaviour-contract.md §6 |\n"
+    "| SI-206 | tooling | gate today | S | gated 2026-12-12 | Not before 2026-12-12; docs/behaviour-contract.md §6 |\n"
 )
 
 EVIDENCE = HEADER + (

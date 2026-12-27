@@ -29,8 +29,11 @@ system/agentsctl/static/index.html in headless Chromium at 1440x900,
     in the swipe strip, no box paints a page or a frame, the document never
     scrolls horizontally and a pinned % (on a box included) never shrinks a
     page,
-  * a Result panel seeded on another workspace is revealed into a container,
-    focused, and never steals an answer draft.
+  * the retired Result dock panel is gone (and a saved payload naming it still
+    leaves no empty pane), Send work exposes Send work | Respond tabs, and a
+    needs_input message lights the Respond tab with a short ask up front and
+    the full details collapsed, mirroring the cue in the header when Send work
+    is hidden.
 
 Chromium comes from $PANEL_CHROMIUM or the Playwright cache; without a browser
 the check skips (exit 0) instead of failing a host that has none.
@@ -161,8 +164,9 @@ setTimeout(function () {
     out.hasResultPanel = !!document.querySelector(
       '#left .panel[data-panel="result"]');
     out.consoleInFollow = !!document.querySelector('[data-panel="follow"] #d-side');
-    out.resultInDock = !!document.querySelector(
-      '#left .panel[data-panel="result"] #d-main');
+    out.composeTabs = Array.prototype.map.call(
+      document.querySelectorAll("#compose-tabs [data-compose-tab]"),
+      function (el) { return el.dataset.composeTab; });
     // On the mobile gate a box is display:contents chrome, so the measured
     // units are the panel pages; on desktop they are the box sections.
     out.sections = out.mobile ? [] : Array.prototype.filter.call(
@@ -381,20 +385,25 @@ setTimeout(function () {
 }, 1200);
 </script>"""
 
-# Reveal/focus coverage. The Result panel now lives inside a container, so the
-# page seeds it on another workspace (therefore off-view) and exercises the real
-# reveal path: show it here inside a container, move focus only when it was
-# off-view, and never past the answer draft/focus guard.
+# Retired Result panel + Respond tab coverage. The saved payload still names
+# the retired "result" id (order, placement and a container that held only
+# it): the dock must drop it without leaving an empty pane. Then a needs_input
+# message lights the Respond tab and renders the short ask with details
+# collapsed, and the header mirrors the cue while Send work is hidden.
 REVEAL_SEED = """<script>
 try {
   localStorage.setItem("agents.dock.v1", JSON.stringify({
-    workspace: "w1",
-    placement: { result: "w2" }
+    rev: 8, workspace: "w1",
+    order: ["follow", "result", "inbox", "outbox", "notes"],
+    placement: { follow: "w1", result: "w2", inbox: "w1", outbox: "w1",
+                 notes: "w1" },
+    boxes: ["box1", "box2"],
+    boxPlacement: { box1: "w1", box2: "w2" },
+    boxParent: { follow: "box1", inbox: "box1", outbox: "box1",
+                 notes: "box1", result: "box2" },
+    hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} },
+    notesSeen: true
   }));
-  // Both width keys exist so the migration has to retire the legacy one
-  // without touching the value the human already chose under the new key.
-  localStorage.setItem("agents.result.panelWidth.v1", "45");
-  localStorage.setItem("agents.result.overlayWidth.v1", "70");
 } catch (e) {}
 </script>"""
 
@@ -402,75 +411,48 @@ REVEAL_SCENARIO = r"""
 <script>
 setTimeout(function () {
   var out = {};
-  function onScreen(el) {
-    // resultPanelInView() is the state predicate; at <=900px the stacked dock
-    // is a long page, so "shown" only means rendered, not above the fold.
-    if (!el || el.classList.contains("hidden-panel")) return false;
-    var r = el.getBoundingClientRect();
-    return r.width > 1 && r.height > 1;
-  }
   try {
-    var panel = document.querySelector('#left .panel[data-panel="result"]');
-    out.panelFound = !!panel;
-    out.hasReveal = typeof revealResultPanel === "function";
-    out.hasInView = typeof resultPanelInView === "function";
-    out.hasGuard = typeof answerBlocksFollow === "function";
-    out.legacyRemoved = localStorage.getItem(
-      "agents.result.overlayWidth.v1") === null;
-    if (out.hasReveal && out.hasInView && out.hasGuard && panel) {
-      // Positive: seeded on w2 while w1 is active, so it is off-view.
-      out.offViewBootHidden = panel.classList.contains("hidden-panel");
-      out.offViewBootInView = resultPanelInView();
-      revealResultPanel();
-      out.offViewShown = onScreen(panel);
-      out.offViewInView = resultPanelInView();
-      out.offViewFocused = document.activeElement === panel;
-      // The gate dissolves boxes, so on mobile the painted page itself is the
-      // revealed container; on desktop it is the box the panel was placed in.
-      var mobile = document.body.classList.contains("mobile-shell");
-      var shownBox = panel.closest(".box");
-      out.offViewInBox = mobile
-        ? panel.classList.contains("mobile-page") && onScreen(panel)
-        : !!shownBox && shownBox.classList.contains("panel") &&
-          !shownBox.classList.contains("hidden-panel") &&
-          shownBox.getBoundingClientRect().width > 1;
-      // Hidden: hide the now-visible panel, then reveal it back.
-      hidePanel("result");
-      out.hiddenBeforeReveal = panel.classList.contains("hidden-panel") &&
-                               !resultPanelInView();
-      revealResultPanel();
-      out.hiddenShown = onScreen(panel);
-      out.hiddenInView = resultPanelInView();
-      out.hiddenFocused = document.activeElement === panel;
-      var backBox = panel.closest(".box");
-      out.hiddenInBox = mobile
-        ? panel.classList.contains("mobile-page") && onScreen(panel)
-        : !!backBox && !backBox.classList.contains("hidden-panel");
-      // Negative: an unsaved answer draft must survive reveal untouched.
-      var answer = document.querySelector("#d-answer");
-      var wrap = document.createElement("div");
-      wrap.className = "answer-box";
-      var input = document.createElement("textarea");
-      input.value = "half-written answer";
-      wrap.appendChild(input);
-      answer.appendChild(wrap);
-      answerMessageId = "probe-answer";
-      input.focus();
-      out.guardActive = answerBlocksFollow();
-      // Off-view again, with the draft still in the (now hidden) form: this is
-      // the state a poll-driven reveal can reach while the human is answering.
-      assignPanel("result", "w2");
-      out.draftBefore = input.value;
-      var scrollBefore = document.scrollingElement.scrollTop;
-      revealResultPanel();
-      out.guardShown = onScreen(panel);
-      out.guardInView = resultPanelInView();
-      out.guardStoleFocus = document.activeElement === panel;
-      out.guardKeptDraft = input.value === out.draftBefore;
-      out.guardKeptScroll = document.scrollingElement.scrollTop === scrollBefore;
-      answerMessageId = null;
-      answer.innerHTML = "";
-    }
+    out.resultPanelGone = !document.querySelector('#left .panel[data-panel="result"]');
+    out.orphanBoxDropped = (dock.boxes || []).indexOf("box2") < 0;
+    out.resultNotInOrder = (dock.order || []).indexOf("result") < 0;
+    out.composeTabs = Array.prototype.map.call(
+      document.querySelectorAll("#compose-tabs [data-compose-tab]"),
+      function (el) { return el.dataset.composeTab; });
+    out.respondEmptyServed = !!document.querySelector("#respond-empty");
+    var msg = { id: "msg_probe", state: "needs_input", subject: "Probe task",
+                body: "Long body text with background and links.", attempts: 1,
+                created_at: "2026-12-26T00:00:00Z" };
+    state.overview = { supervisor: {}, agents: [], active: [], messages: [msg],
+                       stale_after: 0, counts: {} };
+    respondSelectedMessage = msg;
+    respondSelectedId = msg.id;
+    respondDetails.set(msg.id, { attempts: 1, full: msg,
+      result: { status: "blocked", summary: "Why it is blocked.",
+                explanation: "More explanation text.",
+                questions: ["Short ask? Detail after.", "Second question?"] } });
+    renderRespond();
+    var tab = document.querySelector("#compose-tab-respond");
+    var badge = document.querySelector("#respond-badge");
+    var cue = document.querySelector("#respond-cue");
+    out.tabNeeds = !!(tab && tab.classList.contains("needs"));
+    out.tabCurrent = tab ? (tab.getAttribute("aria-current") || "") : "";
+    out.badge = badge ? badge.textContent : "";
+    out.badgeShown = !!(badge && !badge.hidden);
+    out.cue = cue ? cue.textContent : "";
+    out.cueShown = !!(cue && !cue.hidden);
+    var ask = document.querySelector("#d-answer .answer-ask");
+    out.ask = ask ? ask.textContent : "";
+    var details = document.querySelector("#d-answer details");
+    out.detailsOpen = details ? details.hasAttribute("open") : null;
+    out.detailsText = details ? details.textContent : "";
+    out.hasAnswerForm = !!document.querySelector("#d-answer textarea");
+    // Attention stays in the header when Send work is hidden on this workspace.
+    hidePanel("compose");
+    var add = document.querySelector("#dock-add-panel");
+    out.hiddenCue = !!(add && add.classList.contains("needs"));
+    hidePanel("compose");
+    showPanel("compose");
+    out.restoredCue = !!(add && add.classList.contains("needs"));
   } catch (e) { out.error = String(e && e.stack || e); }
   var pre = document.createElement("pre");
   pre.id = "scenario";
@@ -590,10 +572,14 @@ def check_dock(tag, data, desktop, failures):
     if data["persistedHasHeights"] or data["dockHasHeights"]:
         failures.append("%s: heights map still persisted or held in state"
                         % tag)
-    if not data["hasResultPanel"]:
-        failures.append("%s: Result dock panel is not rendered" % tag)
-    if not (data["consoleInFollow"] and data["resultInDock"]):
-        failures.append("%s: console/result are not separate dock panels" % tag)
+    if data["hasResultPanel"]:
+        failures.append("%s: the retired Result dock panel is still rendered"
+                        % tag)
+    if not data["consoleInFollow"]:
+        failures.append("%s: the Following console is not rendered" % tag)
+    if data.get("composeTabs") != ["send", "respond"]:
+        failures.append("%s: Send work tabs are %r"
+                        % (tag, data.get("composeTabs")))
     if data["duplicates"]:
         failures.append("%s: a panel painted twice %r"
                         % (tag, data["duplicates"]))
@@ -934,62 +920,47 @@ def check_width_control(tag, data, desktop, failures):
 
 
 def check_result_reveal(tag, data, desktop, failures):
-    """Reveal shows an off-view Result panel in a container, never a draft."""
-    if not data.get("panelFound"):
-        failures.append("%s reveal: Result dock panel is not rendered" % (tag,))
-    if not (data.get("hasReveal") and data.get("hasInView") and
-            data.get("hasGuard")):
-        failures.append("%s reveal: revealResultPanel/resultPanelInView/"
-                        "answerBlocksFollow missing" % (tag,))
+    """Retired Result tolerance + Respond tab ask/attention in the real page."""
+    if data.get("error"):
+        failures.append("%s respond: probe error %s" % (tag, data["error"]))
         return ""
-    if not data.get("legacyRemoved"):
-        failures.append("%s reveal: agents.result.overlayWidth.v1 survived "
-                        "migration while the new key existed" % (tag,))
-    if not data.get("offViewBootHidden") or data.get("offViewBootInView"):
-        failures.append("%s reveal: the seeded off-workspace panel started "
-                        "in view, so the reveal path was not exercised" % (tag,))
-    if not data.get("offViewShown") or not data.get("offViewInView"):
-        failures.append("%s reveal: reveal did not bring the off-workspace "
-                        "panel into view" % (tag,))
-    if not data.get("offViewInBox"):
-        failures.append("%s reveal: the revealed panel is not painted inside "
-                        "a container" % (tag,))
-    if not data.get("offViewFocused"):
-        failures.append("%s reveal: reveal did not move focus to the panel "
-                        "it brought into view" % (tag,))
-    if not data.get("hiddenBeforeReveal"):
-        failures.append("%s reveal: hidePanel did not hide the panel" % (tag,))
-    if not data.get("hiddenShown") or not data.get("hiddenInView"):
-        failures.append("%s reveal: reveal did not show the hidden panel" % (tag,))
-    if not data.get("hiddenInBox"):
-        failures.append("%s reveal: the re-shown panel is not inside a "
-                        "container" % (tag,))
-    if not data.get("hiddenFocused"):
-        failures.append("%s reveal: reveal did not focus the shown panel" % (tag,))
-    if not data.get("guardActive"):
-        failures.append("%s reveal: an unsaved answer did not trip "
-                        "answerBlocksFollow()" % (tag,))
-    if not data.get("guardShown") or not data.get("guardInView"):
-        failures.append("%s reveal: the answer guard also blocked showing "
-                        "the panel" % (tag,))
-    if data.get("guardStoleFocus"):
-        failures.append("%s reveal: reveal stole focus from an answer draft"
-                        % (tag,))
-    if not data.get("guardKeptDraft"):
-        failures.append("%s reveal: reveal rebuilt or cleared the answer draft"
-                        % (tag,))
-    if desktop and not data.get("guardKeptScroll"):
-        failures.append("%s reveal: reveal moved the page under an answer "
-                        "draft" % (tag,))
-    return ("reveal: off-view shown=%s inView=%s inBox=%s focus=%s; hidden "
-            "shown=%s inBox=%s; guard active=%s shown=%s stoleFocus=%s "
-            "keptDraft=%s legacyGone=%s"
-            % (data.get("offViewShown"), data.get("offViewInView"),
-               data.get("offViewInBox"), data.get("offViewFocused"),
-               data.get("hiddenShown"), data.get("hiddenInBox"),
-               data.get("guardActive"), data.get("guardShown"),
-               data.get("guardStoleFocus"), data.get("guardKeptDraft"),
-               data.get("legacyRemoved")))
+    expect = (
+        ("resultPanelGone", True, "retired Result panel still renders"),
+        ("orphanBoxDropped", True, "container that held only Result survives"),
+        ("resultNotInOrder", True, "retired result id survives in dock.order"),
+        ("composeTabs", ["send", "respond"], "Send work tabs missing"),
+        ("respondEmptyServed", True, "Respond empty state is not served"),
+        ("tabNeeds", True, "Respond tab does not demand attention"),
+        ("tabCurrent", "true", "Respond tab lacks aria-current"),
+        ("badge", "1", "Respond badge count is wrong"),
+        ("badgeShown", True, "Respond badge is hidden"),
+        ("cueShown", True, "Respond cue is hidden"),
+        ("ask", "Short ask?", "headline is not the short question"),
+        ("detailsOpen", False, "details are open by default"),
+        ("hasAnswerForm", True, "answer textarea missing"),
+        ("hiddenCue", True, "header cue missing when Send work is hidden"),
+        ("restoredCue", False, "header cue stuck after Send work is shown"),
+    )
+    for key, want, why in expect:
+        got = data.get(key)
+        if got != want:
+            failures.append("%s respond: %s (%s=%r, want %r)"
+                            % (tag, why, key, got, want))
+    details = data.get("detailsText") or ""
+    for needed in ("Long body text with background and links.",
+                   "Why it is blocked.", "More explanation text.",
+                   "Second question?"):
+        if needed not in details:
+            failures.append("%s respond: details missing %r" % (tag, needed))
+    cue = data.get("cue") or ""
+    if "1 waiting" not in cue:
+        failures.append("%s respond: cue text is %r" % (tag, cue))
+    return ("retired result gone=%s orphanDropped=%s tabs=%r ask=%r "
+            "detailsOpen=%s hiddenCue=%s restoredCue=%s"
+            % (data.get("resultPanelGone"), data.get("orphanBoxDropped"),
+               data.get("composeTabs"), data.get("ask"),
+               data.get("detailsOpen"), data.get("hiddenCue"),
+               data.get("restoredCue")))
 
 
 def find_chromium():
@@ -1045,7 +1016,7 @@ def main():
         print("  WIDTH EVIDENCE " + width_evidence)
         reveal = measure(browser, reveal_page, size, "scenario", 8000)
         reveal_evidence = check_result_reveal(size, reveal, desktop, failures)
-        print("  REVEAL EVIDENCE " + reveal_evidence)
+        print("  RESPOND EVIDENCE " + reveal_evidence)
     if failures:
         for line in failures:
             print("FAIL:", line)

@@ -58,6 +58,12 @@ AUDIT_ACTION = "message.project"
 AUDIT_REVERT = "message.project.revert"
 BACKFILL_ACTOR = "agentsctl:project-backfill"
 
+#: Audited re-tag of named rows, separate from the backfill so each revert
+#: path only ever undoes its own writes.
+AUDIT_RETAG = "message.project.retag"
+AUDIT_RETAG_REVERT = "message.project.retag.revert"
+RETAG_ACTOR = "agentsctl:project-retag"
+
 # A path token ends at whitespace, sentence punctuation or a closing bracket. It
 # must not be followed by a path character (``/``, ``-``, ``.``, a word char), or
 # ``/projects/showcase-local`` and ``delve.worktrees`` would match their shorter
@@ -222,7 +228,11 @@ class Resolver:
         return set(self._basenames.get(name.rsplit("/", 1)[-1], ()))
 
     def refs_signals(self, refs: object) -> set[str]:
-        """Slugs named by repositories in ``refs`` (PR URLs, repo:<owner/repo>)."""
+        """Slugs named by repositories or a declared project in ``refs``.
+
+        ``inputs.project`` is how older dispatchers carried the project when
+        the ``next_actions`` contract omitted a top-level field.
+        """
         if not isinstance(refs, dict):
             return set()
         repos: set[str] = set()
@@ -240,6 +250,13 @@ class Resolver:
         found: set[str] = set()
         for repo in repos:
             found |= self.repo_signal(repo)
+        inputs = refs.get("inputs")
+        if isinstance(inputs, dict):
+            declared = inputs.get("project")
+            if isinstance(declared, str):
+                slug = self._slug_by_lower.get(declared.strip().lower())
+                if slug:
+                    found.add(slug)
         return found
 
     def worktree_signal(self, worktree: object) -> set[str]:
@@ -528,9 +545,11 @@ def _scan(conn, settings, resolver: Resolver, report: Backfill, *, apply: bool) 
             report.whitespace += 1
         else:
             report.untagged += 1
+        refs = db.loads(row["refs_json"], {})
         found = resolver.resolve(
             subject=row["subject"] or "",
             body=row["body"] or "",
+            refs=refs,
             branch=row["branch"],
             worktree=row["worktree"],
         )
@@ -653,6 +672,248 @@ def _revert(conn, settings, report: Backfill) -> Backfill:
             )
             report.reverted += 1
     return report
+
+
+@dataclass
+class RetagUpdate:
+    message_id: str
+    previous: str | None
+    previous_source: str
+    subject: str = ""
+    detail: str = ""
+
+
+@dataclass
+class Retag:
+    """Counters for one audited re-tag dry run, apply or revert."""
+
+    mode: str
+    project: str
+    reason: str = ""
+    requested: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    reverted: int = 0
+    skipped: int = 0
+    updates: list[RetagUpdate] = field(default_factory=list)
+    backup: str | None = None
+    errors: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        sample = []
+        for item in self.updates[:SAMPLE_SIZE]:
+            target = self.project if self.mode != "revert" else item.previous
+            sample.append(
+                {
+                    "id": item.message_id,
+                    "from": item.previous if self.mode != "revert" else self.project,
+                    "to": target,
+                    "subject": (item.subject or "")[:60],
+                }
+            )
+        return {
+            "mode": self.mode,
+            "project": self.project,
+            "reason": self.reason,
+            "requested": self.requested,
+            "updated": self.updated,
+            "unchanged": self.unchanged,
+            "reverted": self.reverted,
+            "skipped": self.skipped,
+            "pending": len(self.updates),
+            "sample": sample,
+            "errors": self.errors,
+            "backup": self.backup,
+        }
+
+
+def _source_marker(refs: object) -> str:
+    if isinstance(refs, dict):
+        stored = str(refs.get(SOURCE_KEY) or "").strip().lower()
+        if stored in (SOURCE_EXPLICIT, SOURCE_INFERRED):
+            return stored
+    return SOURCE_NONE
+
+
+def retag(
+    conn,
+    settings,
+    *,
+    project: str,
+    message_ids: list[str],
+    apply: bool = False,
+    revert: bool = False,
+    reason: str = "",
+) -> Retag:
+    """Audited re-tag of explicit messages, one transaction with a backup.
+
+    Forward mode moves each named message to ``project``. Revert mode undoes
+    the latest retag toward ``project`` while the row still carries it; a hand
+    edit after the retag wins. Both modes snapshot the database first and audit
+    every changed row.
+    """
+    if apply and revert:
+        raise ValueError("apply and revert are mutually exclusive")
+    target = str(project or "").strip()
+    if not target:
+        raise ValueError("project is required")
+    report = Retag(
+        mode="revert" if revert else ("apply" if apply else "dry-run"),
+        project=target,
+        reason=str(reason or ""),
+    )
+    ids = [str(item).strip() for item in message_ids if str(item).strip()]
+    report.requested = len(ids)
+    if revert:
+        return _retag_revert(conn, settings, report, ids)
+    if not ids:
+        return report
+    for message_id in ids:
+        row = conn.execute(
+            "SELECT project, refs_json, subject FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if row is None:
+            report.errors.append(f"{message_id}: not found")
+            continue
+        current = row["project"]
+        if str(current or "").strip() == target:
+            report.unchanged += 1
+            continue
+        report.updates.append(
+            RetagUpdate(
+                message_id=message_id,
+                previous=current,
+                previous_source=_source_marker(db.loads(row["refs_json"], {})),
+                subject=row["subject"] or "",
+                detail=f"retag to {target}",
+            )
+        )
+    if not apply or not report.updates:
+        return report
+    report.backup = str(snapshot_db(settings, label="project-retag"))
+    with db.transaction(conn):
+        for update in report.updates:
+            row = conn.execute(
+                "SELECT project, refs_json FROM messages WHERE id = ?", (update.message_id,)
+            ).fetchone()
+            if row is None or str(row["project"] or "") != str(update.previous or ""):
+                report.skipped += 1
+                continue
+            refs = db.loads(row["refs_json"], {})
+            refs = dict(refs) if isinstance(refs, dict) else {}
+            refs[SOURCE_KEY] = SOURCE_EXPLICIT
+            conn.execute(
+                "UPDATE messages SET project = ?, refs_json = ?, updated_at = ? WHERE id = ?",
+                (target, db.dumps(refs), db.iso(), update.message_id),
+            )
+            db.audit(
+                conn,
+                RETAG_ACTOR,
+                AUDIT_RETAG,
+                update.message_id,
+                {
+                    "from": update.previous,
+                    "to": target,
+                    "source": SOURCE_EXPLICIT,
+                    "from_source": update.previous_source,
+                    "why": report.reason or "operator retag",
+                },
+            )
+            report.updated += 1
+    return report
+
+
+def _retag_revert(conn, settings, report: Retag, ids: list[str]) -> Retag:
+    for message_id in ids:
+        audit = conn.execute(
+            "SELECT detail_json FROM audit WHERE action = ? AND target = ? ORDER BY id DESC LIMIT 1",
+            (AUDIT_RETAG, message_id),
+        ).fetchone()
+        if audit is None:
+            report.skipped += 1
+            continue
+        detail = db.loads(audit["detail_json"], {}) or {}
+        if not isinstance(detail, dict) or str(detail.get("to") or "") != report.project:
+            report.skipped += 1
+            continue
+        row = conn.execute(
+            "SELECT project, refs_json, subject FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if row is None:
+            report.errors.append(f"{message_id}: not found")
+            continue
+        if str(row["project"] or "").strip() != report.project:
+            report.skipped += 1
+            continue
+        report.updates.append(
+            RetagUpdate(
+                message_id=message_id,
+                previous=detail.get("from"),
+                previous_source=str(detail.get("from_source") or ""),
+                subject=row["subject"] or "",
+                detail=f"revert retag from {report.project}",
+            )
+        )
+    if not report.updates:
+        return report
+    report.backup = str(snapshot_db(settings, label="project-retag-revert"))
+    with db.transaction(conn):
+        for update in report.updates:
+            row = conn.execute(
+                "SELECT project, refs_json FROM messages WHERE id = ?", (update.message_id,)
+            ).fetchone()
+            if row is None or str(row["project"] or "").strip() != report.project:
+                report.skipped += 1
+                continue
+            refs = db.loads(row["refs_json"], {})
+            refs = dict(refs) if isinstance(refs, dict) else {}
+            if update.previous_source in (SOURCE_EXPLICIT, SOURCE_INFERRED):
+                refs[SOURCE_KEY] = update.previous_source
+            else:
+                refs.pop(SOURCE_KEY, None)
+            conn.execute(
+                "UPDATE messages SET project = ?, refs_json = ?, updated_at = ? WHERE id = ?",
+                (update.previous, db.dumps(refs), db.iso(), update.message_id),
+            )
+            db.audit(
+                conn,
+                RETAG_ACTOR,
+                AUDIT_RETAG_REVERT,
+                update.message_id,
+                {
+                    "from": report.project,
+                    "to": update.previous,
+                    "source": update.previous_source or SOURCE_NONE,
+                },
+            )
+            report.reverted += 1
+    return report
+
+
+def format_retag(report: Retag) -> str:
+    lines = [
+        f"project retag: {report.mode}  project {report.project}  requested {report.requested}"
+    ]
+    if report.mode == "revert":
+        lines.append(f"reverted: {report.reverted}  skipped: {report.skipped}")
+    else:
+        lines.append(
+            f"updated: {report.updated}  unchanged: {report.unchanged}  skipped: {report.skipped}"
+        )
+    if report.reason:
+        lines.append(f"reason: {report.reason}")
+    if report.backup:
+        lines.append(f"backup: {report.backup}")
+    for error in report.errors:
+        lines.append(f"error: {error}")
+    if report.updates:
+        lines.append("sample:")
+        for item in report.updates[:SAMPLE_SIZE]:
+            target = report.project if report.mode != "revert" else item.previous
+            lines.append(
+                f"  {item.message_id}  {item.previous!r} -> {target!r}  {(item.subject or '')[:60]}"
+            )
+    return "\n".join(lines)
 
 
 def format_report(report: Backfill) -> str:

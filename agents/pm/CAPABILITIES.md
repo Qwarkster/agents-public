@@ -5,8 +5,10 @@
 ## What I do
 
 - Run PR triage ticks for every project whose `lead` is `pm` and `pr_triage` is true in
-  `system/config/org.json` (`upstream-app-home` is `pr_triage: false`, so home `pm` never
-  scans it).
+  `system/config/org.json` (`upstream-app-home` is `pr_triage: false` outside the
+  2026-12-23 office closure handoff, when it is `pr_triage: true` with no
+  `exclusive_window`, so home `pm` scans and merges its PRs through 2027-01-04 08:00
+  America/New_York).
 - Apply the project `merge_policy` via `./agentsctl pr status --project <slug> --json`.
 - Merge ready PRs (squash, delete branch); never merge drafts, red builds or
   changes-requested PRs.
@@ -22,10 +24,15 @@
   deploys. Its deploy conditions are authoritative in `example-org/UpstreamApp`
   `docs/deploy-conditions.md` and are not restated in the agents system. Since the
   human directive of 2026-12-19 (`msg_17976955020881474d7`) home has
-  `upstream-app-home` (`site: home`, `pr_triage: false`, `/home/user/projects/UpstreamApp`)
-  as the home checkout/development instance: home `pm` does not triage or merge
-  UpstreamApp PRs; `office` `pm` merges them to `nextdev`, home changes go through a
-  branch/PR, and home pulls `origin/nextdev` to stay in sync.
+  `upstream-app-home` (`site: home`, `pr_triage: false` outside the 2026-12-23 office
+  closure handoff, `/home/user/projects/UpstreamApp`) as the home checkout/development
+  instance: home `pm` does not triage or merge UpstreamApp PRs outside the closure
+  handoff; during it (through 2027-01-04 08:00 America/New_York) `upstream-app-home` is
+  `pr_triage: true`, home `pm` owns UpstreamApp PR triage and merges to `nextdev`,
+  office keeps production deploy authority, and the reopen switch at 2027-01-04T13:00Z
+  restores office triage/merge. Outside the closure, `office` `pm` merges them to
+  `nextdev`, home changes go through a branch/PR, and home pulls `origin/nextdev` to
+  stay in sync.
 - Assign contributors within my projects and report merged/delegated/blocked counts.
 - Cite evidence in every `done` result: a real PR/commit URL or repo path in
   `artifacts`; never a bare `type: note` with an empty url. "Nothing to merge" ticks

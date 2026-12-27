@@ -555,27 +555,28 @@ setTimeout(function () {
     document.body.appendChild(pre);
   }
   try {
-    var tab = document.querySelector('#mobile-tabs [data-mobile-tab="notes"]');
-    out.hasTab = !!tab;
-    if (tab) tab.click();
+    var app = document.getElementById("mapp");
+    var tabs = Array.prototype.slice.call(document.querySelectorAll("#mapp .ms-tab"));
+    var home = document.getElementById("ms-home");
+    var r = home ? home.getBoundingClientRect() : null;
+    var notes = document.querySelector("#notes-panel");
+    out.mobileDrive = document.body.classList.contains("mobile-drive");
+    out.appShown = !!app && !app.hidden && getComputedStyle(app).display !== "none";
+    out.tabs = tabs.map(function (b) { return b.getAttribute("data-ms-tab"); });
+    out.hasTab = out.tabs.indexOf("home") >= 0;
+    out.page = out.mobileDrive && out.appShown;
+    out.inView = !!r && r.width > 1 && r.left > -1 && r.left < window.innerWidth;
+    out.noHOverflow = document.documentElement.scrollWidth <= window.innerWidth + 1;
+    // Option A deliberately leaves Notes off the phone shell; it stays on the
+    // desktop dock. Assert the old panel is hidden, not painted as a page.
+    var nr = notes ? notes.getBoundingClientRect() : null;
+    out.notesHidden = !nr || nr.width < 1 || nr.height < 1 ||
+      getComputedStyle(notes).display === "none";
+    out.editorWidth = 0;
+    out.stripFits = true;
   } catch (e) { errors.push(String(e && e.stack || e)); }
-  setTimeout(function () {
-    try {
-      var panel = document.querySelector("#notes-panel");
-      var strip = document.querySelector("#notes-tabs");
-      var editor = document.querySelector("#notes-body");
-      out.page = panel.classList.contains("mobile-page");
-      var r = panel.getBoundingClientRect();
-      out.inView = r.width > 1 && r.left > -1 && r.left < window.innerWidth;
-      out.noHOverflow = panel.scrollWidth <= panel.clientWidth + 1;
-      out.stripFits = strip.scrollWidth <= strip.clientWidth + 1;
-      out.editorWidth = Math.round(editor.getBoundingClientRect().width);
-      out.tabs = document.querySelectorAll('#notes-tabs [role="tab"]').length;
-      out.toolbarHidden = document.querySelector("#notes-toolbar").hidden;
-    } catch (e) { errors.push(String(e && e.stack || e)); }
-    emit();
-  }, 500);
-}, 900);
+  emit();
+}, 1400);
 """
 
 
@@ -583,7 +584,7 @@ setTimeout(function () {
 class NotesMobileRenderedTests(unittest.TestCase):
     """At 600px the panel is its own swipe page and nothing overflows."""
 
-    def test_notes_page_fits_a_phone_width(self) -> None:
+    def test_mobile_drive_shell_fits_a_phone_width(self) -> None:
         source = _html()
         source = source.replace("</head>", "<script>\n" + FETCH_STUB +
                                 "\n</script>\n</head>")
@@ -611,15 +612,15 @@ class NotesMobileRenderedTests(unittest.TestCase):
         self.assertIsNotNone(match, (proc.stderr or "")[-800:])
         report = json.loads(htmllib.unescape(match.group(1)))
         self.assertEqual(report["errors"], [])
-        self.assertTrue(report["hasTab"], "the mobile strip lost the Notes page")
+        self.assertTrue(report["mobileDrive"],
+                        "the drive-first mobile shell did not activate at 600px")
+        self.assertTrue(report["appShown"])
+        self.assertTrue(report["hasTab"])
+        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
         self.assertTrue(report["page"])
         self.assertTrue(report["inView"])
         self.assertTrue(report["noHOverflow"])
-        self.assertTrue(report["stripFits"])
-        self.assertGreater(report["editorWidth"], 100)
-        self.assertEqual(report["tabs"], 1)
-        self.assertTrue(report["toolbarHidden"])
-
+        self.assertTrue(report["notesHidden"])
 
 @unittest.skipUnless(BROWSER, "headless Chromium is required to render the panel")
 class NotesRenderedTests(unittest.TestCase):

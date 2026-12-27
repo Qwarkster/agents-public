@@ -17,6 +17,8 @@ lose a run to a mis-shaped ``artifacts`` entry).
 present (missing or ``null`` means "use the default"); entries of the wrong
 shape are dropped. An entry that is present but lacks ``to``/``type`` would
 never enqueue, so it is named in the warnings instead of killing the run.
+``recommendation`` is an optional string (the advised answer for a human
+decision); a non-string is coerced like ``summary`` and named in the warnings.
 
 SI-087 adds a separate, *warn-only* lint for artifact paths.
 :func:`lint_artifacts` reports a ``type: file`` artifact (or any local-path
@@ -205,6 +207,10 @@ def shape_warnings(data: Any) -> list[str]:
 
     warnings: list[str] = []
 
+    recommendation = data.get("recommendation")
+    if recommendation is not None and not isinstance(recommendation, str):
+        warnings.append("recommendation must be a string (coerced)")
+
     for field_name in LIST_FIELDS:
         value = data.get(field_name)
         if value is None:
@@ -219,6 +225,21 @@ def shape_warnings(data: Any) -> list[str]:
                 warnings.append(f"{field_name}[{index}] must be an object (dropped)")
             elif field_name == "questions" and not isinstance(item, (str, dict)):
                 warnings.append(f"questions[{index}] must be a string (dropped)")
+
+    memories = data.get("memories")
+    if isinstance(memories, list):
+        from . import memory as memory_store
+
+        for index, item in enumerate(memories):
+            if not isinstance(item, dict):
+                continue
+            key = item.get("key")
+            value = item.get("value")
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            problem = memory_store.fact_shape_error(key, value)
+            if problem:
+                warnings.append(f"memories[{index}]: {problem} (dropped)")
 
     actions = data.get("next_actions")
     if isinstance(actions, list):
@@ -428,7 +449,7 @@ def _names_sha(text: str, sha: str) -> bool:
 def missing_deploy_asks(
     data: Any,
     *,
-    deploy_targets: Sequence[Mapping[str, str]] = (),
+    deploy_targets: Sequence[Mapping[str, Any]] = (),
     pr_facts: Iterable[Mapping[str, Any]] = (),
     human_ids: Iterable[str] = (),
 ) -> list[dict]:
@@ -436,11 +457,13 @@ def missing_deploy_asks(
 
     ``deploy_targets`` are ``{"slug", "repo", "branch"}`` rows for the
     projects that must end a merge with a deploy ask (recorded per project as
-    ``deploy_branch`` in ``system/config/org.json``). ``pr_facts`` are the
-    live ``gh pr view`` readings for the PRs the result names as artifacts.
-    A merge is discharged only by a ``questions[]`` entry naming the merge
-    sha, or by any field citing a human message id (``human_ids``) that names
-    the sha. Returns one row per unsatisfied merge.
+    ``deploy_branch`` in ``system/config/org.json``). A row with
+    ``standing_approval`` true is covered by a standing human approval and
+    never produces an ask. ``pr_facts`` are the live ``gh pr view`` readings
+    for the PRs the result names as artifacts. A merge is discharged only by
+    a ``questions[]`` entry naming the merge sha, by any field citing a human
+    message id (``human_ids``) that names the sha, or by a standing-approval
+    target. Returns one row per unsatisfied merge.
     """
     if not isinstance(data, dict) or not deploy_targets:
         return []
@@ -463,6 +486,8 @@ def missing_deploy_asks(
         repo = str(fact.get("repo") or "").lower()
         target = by_repo.get(repo)
         if target is None:
+            continue
+        if target.get("standing_approval"):
             continue
         if str(fact.get("state") or "").upper() != "MERGED":
             continue
@@ -631,6 +656,8 @@ def repair_prompt(errors: list[str], *, result_path: str, agent: str) -> str:
         '- "summary": a non-empty string that stands alone\n'
         '- "artifacts", "questions", "next_actions", "memories": lists '
         "(objects for artifacts/next_actions/memories, strings for questions)\n"
+        '- optional "recommendation": a string with the advised answer when a '
+        "question is asked (omit it when there is none)\n"
         '- every next_actions entry needs a non-empty "to" and "type"\n'
         f"{verify_hint}{schema_hint}"
         "- chain fields are optional: \"depends_on\" (list of msg:/pr:/repo:/approval: "

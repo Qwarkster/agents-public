@@ -59,21 +59,35 @@ alert_due() {
 # refuse ("sending as 'human' needs --operator"), which silently disabled every
 # update alert before 2026-12-13. Only a delivered alert records the fingerprint,
 # so a failed enqueue retries on the next hourly tick instead of going quiet.
+# The idempotency key carries the alert epoch: `agentsctl send` dedupes a
+# repeated key even when the earlier message was cancelled (or already done),
+# so a bare `update-fail-$fp` let a re-alert after REALERT_S collide with the
+# 2026-12-16 cancelled alert and queue nothing.
 enqueue_alert() {
   local fp="$1" subject="$2" body="$3" priority="$4" reason="$5"
+  local key="update-fail-$fp-$(date +%s)"
   if ./agentsctl send --to "$ALERT_TO" --from scheduler --type task --priority "$priority" \
-      --subject "$subject" --idempotency-key "update-fail-$fp" --body-file "$body" >>"$LOG" 2>&1; then
+      --subject "$subject" --idempotency-key "$key" --body-file "$body" >>"$LOG" 2>&1; then
     printf '%s %s\n' "$fp" "$(date +%s)" >"$FP_FILE"
-    log "alert-enqueued to=$ALERT_TO fp=$fp reason=$reason"
+    log "alert-enqueued to=$ALERT_TO fp=$fp key=$key reason=$reason"
     return 0
   fi
   rm -f "$FP_FILE"
-  log "FAIL could not enqueue alert to=$ALERT_TO fp=$fp reason=$reason"
+  log "FAIL could not enqueue alert to=$ALERT_TO fp=$fp key=$key reason=$reason"
   return 1
 }
 
 cd "$ORG_ROOT" 2>/dev/null || { log "FAIL no org root at $ORG_ROOT"; exit 1; }
 [ -x ./agentsctl ] || { log "FAIL no ./agentsctl in $ORG_ROOT"; exit 1; }
+
+# A queued restart already owns the next exit: do not fast-forward, build or
+# activate another release (or queue a second restart) while the supervisor
+# drains in-flight runs. The supervisor stops dispatch for the pending request.
+if [ -f "$ORG_ROOT/runtime/restart.request" ]; then
+  head_now="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  log "idle restart-pending head=$head_now; waiting for the supervisor to drain and restart"
+  exit 0
+fi
 
 web_state() {
   systemctl --user show "$WEB_UNIT" -p MainPID -p ActiveEnterTimestamp 2>/dev/null | tr '\n' ' '

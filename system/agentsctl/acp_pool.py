@@ -216,6 +216,12 @@ class AcpPool:
 
     def release(self, entry: PoolEntry, *, broken: bool = False) -> None:
         with entry.lock:
+            discard = getattr(entry.session, "discard_pending_events", None)
+            if callable(discard):
+                try:
+                    discard()
+                except Exception:
+                    pass
             entry.busy = False
             entry.run_id = None
             entry.session_id = None

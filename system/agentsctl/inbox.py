@@ -1224,11 +1224,13 @@ def enqueue(
     # Dispatch guard: project-repo work must not be enqueued untagged. When the
     # request names exactly one registered repository or checkout, tag it so the
     # runner creates/reuses that project's worktree instead of the org root.
+    # The org repo is inferable from explicit repo/path signals too; the runner
+    # still treats an inferred org-repo tag as a hint, never a checkout gate.
     if not envelope.project and envelope.type == "task" and org is not None:
         inferred = project_scope.infer_project(
             org, envelope.subject, envelope.body, envelope.refs
         )
-        if inferred and not project_scope.is_org_repo(org, inferred):
+        if inferred:
             envelope.project = inferred
             envelope.refs = {**envelope.refs, "project_source": "inferred"}
     # SI-134: a task whose stated scope exceeds the run's turn budget is
@@ -1569,6 +1571,7 @@ def sweep_gates(conn: sqlite3.Connection, now: str | None = None) -> dict:
     outcome = {"released": [], "escalated": [], "anchored": anchored}
     for row in rows:
         result = gates.verdict(conn, row, now=now)
+        resolved = gates.resolved_repos(result["deps"], gates.project_of(row))
         if result["state"] == "ready":
             released_at = now or db.iso()
             updated = conn.execute(
@@ -1578,7 +1581,13 @@ def sweep_gates(conn: sqlite3.Connection, now: str | None = None) -> dict:
                 (released_at, released_at, row["id"]),
             )
             if updated.rowcount == 1:
-                db.audit(conn, "supervisor", "message.gate_released", row["id"], {"deps": result["deps"]})
+                db.audit(
+                    conn,
+                    "supervisor",
+                    "message.gate_released",
+                    row["id"],
+                    {"deps": result["deps"], "resolved": resolved},
+                )
                 outcome["released"].append(row["id"])
         elif result["state"] == "escalate":
             set_state(conn, row["id"], "needs_input", error=gates.escalation_reason(result))
@@ -1589,8 +1598,10 @@ def sweep_gates(conn: sqlite3.Connection, now: str | None = None) -> dict:
                 row["id"],
                 {
                     "deps": result["deps"],
+                    "resolved": resolved,
                     "results": result["results"],
                     "deadline": result["deadline"],
+                    "cancelled": result.get("cancelled") or [],
                 },
             )
             outcome["escalated"].append(row["id"])
@@ -1692,6 +1703,15 @@ def set_state(
 ) -> None:
     now_ts = db.iso()
     completed = now_ts if state in {"done", "user_review", "needs_input", "failed", "dead", "cancelled"} else None
+    if state == "done":
+        # Acknowledging a user_review report closes it without changing when
+        # the report actually finished: keep the completion stamp recorded on
+        # entry so a bulk "clear reviews" leaves each row on its own timeline.
+        current = conn.execute(
+            "SELECT state, completed_at FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        if current is not None and current["state"] == "user_review":
+            completed = current["completed_at"] or now_ts
     if code is not None:
         code = validate_cancel_code(code)
     # Never clobber a reason/code recorded by whichever actor cancelled the

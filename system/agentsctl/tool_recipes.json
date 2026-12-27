@@ -105,7 +105,7 @@
       "id": "outbox-loopback",
       "area": "email",
       "when": "Heartbeat a peer site through the outbox before relying on peer mail.",
-      "command": "./agentsctl outbox loopback --to <peer address>",
+      "command": "./agentsctl outbox loopback --to <peer name or address>",
       "output": "a queued loopback token with its message id",
       "source": "org/WORKFLOWS.md#outbound-email",
       "detect": ["ping -c", "openssl s_client"]
@@ -172,6 +172,15 @@
       "output": "one JSON confirmation with the stored key",
       "source": "org/WORKFLOWS.md; agentsctl memory help",
       "detect": ["cat >> shared/memory/facts.md", "echo >> shared/memory/facts.md"]
+    },
+    {
+      "id": "memory-note",
+      "area": "memory",
+      "when": "Journal a run outcome, handoff note or dated status in today's journal (not a durable fact).",
+      "command": "./agentsctl memory note \"<text>\"",
+      "output": "appends a timestamped entry to agents/<agent>/memory/journal/YYYY-MM-DD.md",
+      "source": "org/WORKFLOWS.md#memory-hygiene-durable-facts-only-2026-12-23; system/agentsctl/prompts.py",
+      "detect": ["memory/journal"]
     },
     {
       "id": "project-new",

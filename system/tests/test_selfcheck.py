@@ -133,6 +133,7 @@ class SelfCheckTestCase(unittest.TestCase):
                 "actions-policy",
                 "office-registry",
                 "doc-drift",
+                "memory-warnings",
                 "routing-warn",
             ],
         )
@@ -730,6 +731,42 @@ class SelfCheckTestCase(unittest.TestCase):
         )
         self.assertTrue(persisted["ok"])
         self.assertEqual(persisted["failures"], [])
+
+    def test_memory_garden_warnings_surface_in_selfcheck(self) -> None:
+        self._repo()
+        self._tick()
+        conn = db.connect(self.settings.db_path)
+        db.init_db(conn, fast=True)
+        db.audit(
+            conn,
+            "memory-gardener",
+            "memory.garden",
+            None,
+            {
+                "warnings": [
+                    {
+                        "kind": "facts_bytes",
+                        "scope": "shared",
+                        "path": str(self.home / "shared" / "memory" / "facts.md"),
+                        "bytes": 2 * 1024 * 1024,
+                        "limit": 1024 * 1024,
+                    }
+                ]
+            },
+        )
+        conn.close()
+        with self._alive():
+            report = selfcheck.verify(self.settings, fix=False, announce=False)
+        self.assertTrue(report["ok"], report["failures"])
+        check = next(c for c in report["checks"] if c["name"] == "memory-warnings")
+        self.assertIs(check["ok"], True, check)
+        self.assertIn("WARN facts_bytes", check["detail"])
+        self.assertIn("shared/memory/facts.md", check["detail"])
+        persisted = json.loads(
+            (self.settings.runtime_dir / selfcheck.STATE_FILE).read_text(encoding="utf-8")
+        )
+        row = next(c for c in persisted["checks"] if c["name"] == "memory-warnings")
+        self.assertIn("WARN facts_bytes", row["detail"])
 
     def test_routing_warn_count_is_reported_for_the_week(self) -> None:
         self._repo()

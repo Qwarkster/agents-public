@@ -67,18 +67,24 @@ class OtSearchRemovedTests(unittest.TestCase):
             for agent in caller["agents"]:
                 self.assertIn(agent, RAW["agents"], f"{caller_id} -> {agent}")
 
-    def test_upstream_app_home_is_the_home_checkout_and_not_triaged(self) -> None:
-        # 2026-12-19 human directive msg_17976955020881474d7: home has a dev
-        # checkout; office keeps production deploy and merge authority.
+    def test_upstream_app_home_is_triaged_during_office_closure(self) -> None:
+        # 2026-12-23 office closure handoff msg_17980365864835d08da: home owns
+        # OT-Python triage and merges to nextdev until 2027-01-04 08:00.
         home = RAW["projects"]["upstream-app-home"]
         self.assertEqual(home["repo"], "example-org/UpstreamApp")
         self.assertEqual(home["site"], "home")
+        # The tracked path stays the scrubbed placeholder; hosts alias the
+        # checkout or supply it through a site-local registry.
         self.assertEqual(home["path"], "../UpstreamApp")
         self.assertEqual(home["lead"], "pm")
-        self.assertFalse(home["pr_triage"])
+        self.assertTrue(home["pr_triage"])
+        self.assertNotIn("exclusive_window", home)
+        self.assertEqual(home["deploy_branch"], "nextdev")
+        self.assertTrue(home["deploy_standing_approval"])
         office = RAW["projects"]["upstream-app"]
         self.assertEqual(office["site"], "office")
         self.assertEqual(office["deploy_branch"], "nextdev")
+        self.assertNotIn("deploy_standing_approval", office)
         self.assertEqual(office["lead"], "pm")
 
     def test_upstream_app_ai_lane_is_untouched(self) -> None:

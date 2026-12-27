@@ -45,12 +45,18 @@ run for the request command, lane choice, waiting/resume contract and deadline.
    delegate a deploy request to `web`. Only an explicit human revocation stops automatic
    deploy, so a revocation is the one case that becomes `needs_input`.
 
-   **Home never triages or merges UpstreamApp PRs** (human `msg_17976955020881474d7`,
-   2026-12-19): home has `upstream-app-home` (`site: home`, `pr_triage: false`,
-   `/home/user/projects/UpstreamApp`) as its home checkout/development instance, so
-   `pr has-work --lead pm` on home excludes it. `office` `pm` is the UpstreamApp merge
-   authority to `nextdev` (auto-deploy); a home change is a branch/PR that `office` `pm`
-   merges, then home pulls `origin/nextdev` to stay in sync, as with `agents`. DB sync
+   **Home never triages or merges UpstreamApp PRs outside the office closure handoff**
+   (human `msg_17976955020881474d7`, 2026-12-19): home has `upstream-app-home`
+   (`site: home`, `pr_triage: false`, `/home/user/projects/UpstreamApp`) as its home
+   checkout/development instance, so `pr has-work --lead pm` on home normally excludes
+   it. Exception: during the 2026-12-23 office closure handoff
+   (`msg_17980365864835d08da`), through 2027-01-04 08:00 America/New_York,
+   `upstream-app-home` has `pr_triage: true` with no `exclusive_window`, and home `pm`
+   owns UpstreamApp PR triage and merges to `nextdev`; office keeps production deploy
+   authority and the reopen switch at 2027-01-04T13:00Z restores office triage/merge.
+   Outside the closure, `office` `pm` is the UpstreamApp merge authority to `nextdev`
+   (auto-deploy); a home change is a branch/PR that `office` `pm` merges, then home
+   pulls `origin/nextdev` to stay in sync, as with `agents`. DB sync
    is one-way office→home snapshots only; DB dumps, keys and secrets are never committed.
    Home disables and documents the office-network integrations for its instance.
 

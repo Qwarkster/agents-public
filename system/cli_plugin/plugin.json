@@ -1,0 +1,5 @@
+{
+  "name": "agents-runner-notices",
+  "version": "0.1.0",
+  "description": "Delivers queued runner notices (turn budget, loop guard, guard and hint warnings) to job-mode Copilot CLI runs in-band via postToolUse additionalContext."
+}

@@ -516,6 +516,34 @@ class ExternalContractTest(unittest.TestCase):
         self.assertTrue(payload["failure"]["retryable"])
         self.assertFalse(payload["requires_human_review"])
 
+    def test_needs_input_payload_carries_optional_recommendation(self):
+        response = self.accept()
+        message_id = response["task_id"]
+        inbox.set_state(self.conn, message_id, "needs_input")
+        self.add_run(
+            message_id,
+            {
+                "status": "needs_input",
+                "summary": "blocked",
+                "questions": ["Which repo?"],
+                "recommendation": "Use upstream-app-home.",
+            },
+        )
+        payload = external.terminal_payload(self.conn, message_id)
+        self.assertEqual(payload["recommendation"], "Use upstream-app-home.")
+        self.assertEqual(payload["result"]["recommendation"], "Use upstream-app-home.")
+        # Absent recommendation adds neither key, keeping the old payload bytes.
+        other = self.accept(caller_task_id="no-recommendation")
+        plain_id = other["task_id"]
+        inbox.set_state(self.conn, plain_id, "needs_input")
+        self.add_run(
+            plain_id,
+            {"status": "needs_input", "summary": "blocked", "questions": ["Which repo?"]},
+        )
+        plain = external.terminal_payload(self.conn, plain_id)
+        self.assertNotIn("recommendation", plain)
+        self.assertNotIn("recommendation", plain["result"])
+
     def test_failed_and_cancelled_payloads_are_distinguishable(self):
         failed = self.accept(caller_task_id="failed")
         inbox.set_state(self.conn, failed["task_id"], "failed", error="agent crashed")

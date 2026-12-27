@@ -432,7 +432,10 @@ class PeakRelevanceTests(unittest.TestCase):
         base = OrgTestCase(methodName="runTest")
         base.setUp()
         self.addCleanup(base.tearDown)
-        peak_at = datetime(2026, 11, 23, 2, 0, tzinfo=timezone.utc)
+        current = datetime.now(timezone.utc)
+        peak_at = (current - timedelta(days=current.weekday() + 7)).replace(
+            hour=2, minute=0, second=0, microsecond=0
+        )
         message_id = base.enqueue(subject="peak cost run")
         base.conn.execute(
             "INSERT INTO runs(id, message_id, agent, status, credits, tokens_json,"
