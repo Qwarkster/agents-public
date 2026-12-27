@@ -460,43 +460,30 @@
   </header>
   <div id="ms-banner" class="ms-banner" role="status" aria-live="polite" hidden></div>
   <main id="ms-main" class="ms-main" tabindex="-1">
-    <section id="ms-home" class="ms-screen ms-active" aria-labelledby="ms-home-title">
-      <h1 id="ms-home-title" tabindex="-1">Home</h1>
-      <p class="ms-lead">What is running, what needs you, and the controls to drive it.</p>
+    <section id="ms-home" class="ms-screen ms-active" aria-label="Home" tabindex="-1">
       <div id="ms-home-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-queue" class="ms-screen" aria-labelledby="ms-queue-title" hidden>
-      <h1 id="ms-queue-title" tabindex="-1">Queue</h1>
-      <p class="ms-lead">Running, failed and queued work. Cancel, retry, dismiss or defer.</p>
+    <section id="ms-queue" class="ms-screen" aria-label="Queue" tabindex="-1" hidden>
       <div id="ms-queue-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-waiting" class="ms-screen" aria-labelledby="ms-waiting-title" hidden>
-      <h1 id="ms-waiting-title" tabindex="-1">Waiting on you</h1>
-      <p class="ms-lead">Runs waiting on your answer. Answering resumes the task.</p>
+    <section id="ms-waiting" class="ms-screen" aria-label="Waiting on you" tabindex="-1" hidden>
       <div id="ms-waiting-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-send" class="ms-screen" aria-labelledby="ms-send-title" hidden>
-      <h1 id="ms-send-title" tabindex="-1">Send work</h1>
-      <p class="ms-lead">Pick a project and an agent, say what you need, send.</p>
+    <section id="ms-send" class="ms-screen" aria-label="Send work" tabindex="-1" hidden>
       <form id="ms-send-form" novalidate>
         <div class="ms-field">
-          <span class="ms-field-label" id="ms-project-label">Project</span>
-          <div class="ms-chip-row" id="ms-project-chips" role="group"
-               aria-labelledby="ms-project-label"></div>
-          <p class="ms-field-hint">Optional — ties the task to a project.</p>
+          <label class="ms-field-label" for="ms-project">Project</label>
+          <select id="ms-project" name="project" class="select-ctl"></select>
         </div>
         <div class="ms-field">
           <label class="ms-field-label" for="ms-agent">Send to</label>
-          <select id="ms-agent" name="to" class="select-ctl" aria-describedby="ms-agent-hint"></select>
-          <p class="ms-field-hint" id="ms-agent-hint"></p>
+          <select id="ms-agent" name="to" class="select-ctl"></select>
         </div>
         <div class="ms-field">
           <label class="ms-field-label" for="ms-task">Task</label>
           <textarea id="ms-task" name="task" rows="4"
                     placeholder="What do you need? One or two sentences is enough."
-                    aria-describedby="ms-task-hint ms-task-error"></textarea>
-          <p class="ms-field-hint" id="ms-task-hint">First line becomes the subject;
-            the rest becomes the body.</p>
+                    aria-describedby="ms-task-error"></textarea>
           <p class="ms-field-error" id="ms-task-error" role="alert" hidden>Add a task before sending.</p>
         </div>
         <div class="ms-field">

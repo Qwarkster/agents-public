@@ -1662,7 +1662,7 @@ initPanelRefresh();
 // same mobile gate as before. Every control calls a real backend route; the
 // controls whose backend primitive does not exist (pause/resume of a run,
 // cancel/move-up of a queued message) are intentionally absent and named in
-// the Queue screen's footnote. Escaping: every interpolated value passes
+// the Home screen's footnote. Escaping: every interpolated value passes
 // through msEsc before it reaches innerHTML.
 const MS_MQ = "(max-width: 900px), (pointer: coarse) and (max-width: 1024px)";
 const MS_THEME_KEY = "agents.mobile.drive.theme.v1";
@@ -1930,16 +1930,41 @@ function msProjectSlugs(raw) {
   });
   return out.sort();
 }
-function msProjectChipsHTML(slugs, selected) {
+function msProjectOptionsHTML(slugs, selected) {
   const list = Array.isArray(slugs) ? slugs : [];
   const pick = list.indexOf(selected) >= 0 ? selected : "";
-  const chips = list.map((slug) =>
-    '<button type="button" class="ms-chip" data-ms-act="pick-project" data-ms-value="'
-    + msEsc(slug) + '" aria-pressed="' + (slug === pick ? "true" : "false") + '">'
-    + msEsc(slug) + '</button>');
-  chips.push('<button type="button" class="ms-chip" data-ms-act="pick-project" data-ms-value="" aria-pressed="'
-    + (pick === "" ? "true" : "false") + '">No project</button>');
-  return chips.join("");
+  const options = ['<option value="">No project</option>'];
+  list.forEach((slug) => {
+    options.push('<option value="' + msEsc(slug) + '"'
+      + (slug === pick ? " selected" : "") + '>' + msEsc(slug) + '</option>');
+  });
+  return options.join("");
+}
+// Per-agent task counts for the Queue summary: running, queued and failed
+// rows from the live view, plain text rather than badges.
+function msAgentTaskCounts(view) {
+  const v = view && typeof view === "object" ? view : {};
+  const counts = {};
+  const add = (rows) => {
+    (Array.isArray(rows) ? rows : []).forEach((row) => {
+      const agent = String(row && row.agent != null ? row.agent : "").trim();
+      if (!agent) return;
+      counts[agent] = (counts[agent] || 0) + 1;
+    });
+  };
+  add(v.running);
+  add(v.queued);
+  add(v.failed);
+  return Object.keys(counts).map((agent) => ({ agent: agent, count: counts[agent] }))
+    .sort((a, b) => b.count - a.count || a.agent.localeCompare(b.agent));
+}
+function msAgentSummaryHTML(view) {
+  const rows = msAgentTaskCounts(view);
+  if (!rows.length) return "";
+  return '<div class="ms-agent-summary" role="group" aria-label="Tasks by agent">'
+    + rows.map((r) => '<span class="ms-agent-summary-item">'
+      + msEsc(r.agent) + ': ' + msEsc(r.count) + '</span>').join("")
+    + '</div>';
 }
 // One task box becomes the real /api/messages payload: first line is the
 // subject, the remaining lines are the body. Validation is client-side only
@@ -2232,12 +2257,7 @@ function msQueueHTML(view) {
     + ((counts.failed || 0) ? '<span class="ms-stat"><strong class="ms-bad">'
       + msEsc(counts.failed) + '</strong> failed</span>' : '')
     + '</div>'
-    + '<div class="ms-legend" role="note" aria-label="Priority legend">'
-    + '<span class="ms-legend-title">Priority</span>'
-    + '<span class="ms-badge urgent">Urgent</span>'
-    + '<span class="ms-badge high">High</span>'
-    + '<span class="ms-badge low">Low</span>'
-    + '<span>no badge = Normal</span></div>';
+    + msAgentSummaryHTML(v);
   if (running.length) {
     html += '<div class="ms-section"><div class="ms-section-head"><h2>Running</h2></div>'
       + running.map(msRunCardHTML).join("") + '</div>';
@@ -2255,10 +2275,6 @@ function msQueueHTML(view) {
       + '<h2>Queue is empty</h2><p>Nothing running, queued or failed.</p>'
       + '<button type="button" class="ms-btn ms-btn-primary" data-ms-act="nav" data-ms-value="send">'
       + msIcon("plus") + 'Send work</button></div>';
-  }
-  if (queued.length) {
-    html += '<p class="ms-foot-note">Defer holds a queued task until the next off-peak window. '
-      + 'Cancelling or moving up a queued task needs a backend endpoint that does not exist yet.</p>';
   }
   return html;
 }
@@ -2366,19 +2382,11 @@ function msSyncPriority() {
     btn.classList.toggle("on", on);
   });
 }
-function msSyncAgentHint() {
-  const sel = $("#ms-agent");
-  const hint = $("#ms-agent-hint");
-  if (!sel || !hint) return;
-  const view = msDrive.view || {};
-  const agent = (view.agents || []).find((a) => a.name === sel.value);
-  hint.textContent = agent && agent.role ? agent.role + "." : "";
-}
 function msSyncSend(view) {
   const agents = (view && Array.isArray(view.agents)) ? view.agents : [];
   const sel = $("#ms-agent");
   if (sel && agents.length) {
-    const sig = agents.map((a) => a.name + "|" + a.role).join("\u0000");
+    const sig = agents.map((a) => a.name).join("\u0000");
     if (sig !== msDrive.agentSig) {
       msDrive.agentSig = sig;
       const current = sel.value;
@@ -2386,21 +2394,21 @@ function msSyncSend(view) {
       agents.forEach((a) => {
         const opt = document.createElement("option");
         opt.value = a.name;
-        opt.textContent = a.name + (a.role ? " — " + a.role : "");
+        opt.textContent = a.name;
         sel.appendChild(opt);
       });
       const names = agents.map((a) => a.name);
       sel.value = names.indexOf(current) >= 0 ? current : names[0];
     }
-    msSyncAgentHint();
   }
   const slugs = msProjectSlugs(msDrive.projects);
   if (msDrive.sendProject && slugs.indexOf(msDrive.sendProject) < 0) msDrive.sendProject = "";
-  const chips = $("#ms-project-chips");
+  const projectSel = $("#ms-project");
   const projectSig = slugs.join("\u0000") + "\u0000" + msDrive.sendProject;
-  if (chips && projectSig !== msDrive.projectSig) {
+  if (projectSel && projectSig !== msDrive.projectSig) {
     msDrive.projectSig = projectSig;
-    chips.innerHTML = msProjectChipsHTML(slugs, msDrive.sendProject);
+    projectSel.innerHTML = msProjectOptionsHTML(slugs, msDrive.sendProject);
+    projectSel.value = msDrive.sendProject;
   }
 }
 function msRestoreReplyDrafts() {
@@ -2433,8 +2441,8 @@ function msGo(tab, opts) {
     if (main) main.scrollTop = 0;
   }
   if (!(opts && opts.focus === false)) {
-    const heading = document.getElementById("ms-" + target + "-title");
-    if (heading && typeof heading.focus === "function") heading.focus({ preventScroll: true });
+    const screen = document.getElementById("ms-" + target);
+    if (screen && typeof screen.focus === "function") screen.focus({ preventScroll: true });
   }
   if (msDrive.on && Date.now() - msDrive.lastFetch > 1500) msRefresh();
 }
@@ -2477,7 +2485,7 @@ function msRender(force) {
   }));
   const queueView = Object.assign({}, view, { queued: queued });
   const queueSig = JSON.stringify([queueView.counts, queueView.running, queueView.failed,
-    queued.map((q) => q.id + "|" + q.priority + "|" + (q.deferred ? 1 : 0)
+    queued.map((q) => q.id + "|" + q.agent + "|" + q.priority + "|" + (q.deferred ? 1 : 0)
       + "|" + (q.fresh ? 1 : 0) + "|" + (q.deferSupported ? 1 : 0) + "|" + (q.deferrable ? 1 : 0))]);
   if (force || queueSig !== msDrive.sig.queue) {
     msDrive.sig.queue = queueSig;
@@ -2828,13 +2836,6 @@ function msBindEvents() {
     if (!target || !target.closest) return;
     const tabBtn = target.closest("[data-ms-tab]");
     if (tabBtn) { msGo(tabBtn.getAttribute("data-ms-tab")); return; }
-    const projBtn = target.closest("[data-ms-act='pick-project']");
-    if (projBtn) {
-      msDrive.sendProject = projBtn.getAttribute("data-ms-value") || "";
-      msDrive.projectSig = "";
-      msRender();
-      return;
-    }
     const prioBtn = target.closest("[data-ms-priority]");
     if (prioBtn) {
       msDrive.sendPriority = prioBtn.getAttribute("data-ms-priority") || "normal";
@@ -2892,8 +2893,12 @@ function msBindEvents() {
   if (backBtn) backBtn.addEventListener("click", () => setPanelView(false));
   const form = $("#ms-send-form");
   if (form) form.addEventListener("submit", msSubmitSend);
-  const agentEl = $("#ms-agent");
-  if (agentEl) agentEl.addEventListener("change", msSyncAgentHint);
+  const projectEl = $("#ms-project");
+  if (projectEl) {
+    projectEl.addEventListener("change", () => {
+      msDrive.sendProject = String(projectEl.value || "");
+    });
+  }
   const modal = $("#ms-modal");
   if (modal) modal.addEventListener("keydown", msModalKeydown);
   const backdrop = $("#ms-modal-backdrop");
