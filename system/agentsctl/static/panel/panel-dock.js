@@ -2151,10 +2151,13 @@ function initDock() {
     hide.setAttribute("aria-label", "Hide section");
     hide.onclick = (e) => { e.stopPropagation(); hidePanel(id); };
     tools.append(hide);
-    // Artifacts keeps its View/tile buttons in the head row: drop the tools
-    // beside them so one control cluster sits on the right of the header.
+    // Artifacts/PRs keep their controls in the head row and Send work keeps
+    // its tabs there: drop the tools onto that row so one control cluster
+    // sits top-right of the header, pushed right by the row's own flex
+    // (.ph-tools margin-left:auto), instead of crowding the title.
     const toolHost = h2.parentElement &&
-      h2.parentElement.classList.contains("art-head-row") ? h2.parentElement : h2;
+      (h2.parentElement.classList.contains("art-head-row") ||
+       h2.parentElement.classList.contains("compose-head")) ? h2.parentElement : h2;
     toolHost.appendChild(tools);
   });
   document.querySelectorAll("#dock-workspaces [data-workspace]").forEach((btn, index) => {
@@ -2436,52 +2439,130 @@ function renderAnswerBox(m, result) {
   }
 }
 
-// The human asked for a short question statement up front instead of the ask
-// buried at the end of a long explanation. The headline is the first sentence
-// that asks (or the opening sentence), collapsed to one line and capped; the
-// full questions, run summary/explanation and message body stay in <details>.
-const ANSWER_ASK_MAX = 160;
-function answerAskLine(text) {
-  const clean = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  const stripped = clean.replace(/^(?:[-*•]|\d+[.)])\s+/, "");
-  const sentences = [];
-  let rest = stripped;
+// The answer form (human request 2026-12-26): one clearly stated question up
+// front, the run's optional recommendation with an "Accept recommendation"
+// control beside the textarea for the human's own answer, and only the extra
+// reasoning behind a collapsed disclosure. Older runs bury the ask in a
+// paragraph or pack a numbered decision into one cell ("(1) Approve … —
+// recommended: approve; alternatives: amend / hold"): the ask is lifted out
+// and each numbered option becomes a row with its advice. A plain question
+// string is shown in full, never cut to a teaser.
+const ANSWER_DETAIL_MAX = 600;
+function answerCollapse(text) {
+  return String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+}
+function answerSentences(text) {
+  const clean = answerCollapse(text).replace(/^(?:[-*\u2022]|\d+[.)])\s+/, "");
+  const out = [];
+  let rest = clean;
   while (rest) {
     const hit = rest.match(/^.*?[.!?](?=\s|$)/);
-    if (!hit) { sentences.push(rest); break; }
-    const piece = hit[0].trim();
-    if (piece) sentences.push(piece);
+    if (!hit) { out.push(rest); break; }
+    if (hit[0].trim()) out.push(hit[0].trim());
     rest = rest.slice(hit[0].length).trim();
   }
-  const asked = sentences.filter((s) => /\?\s*$/.test(s))[0];
-  let line = (asked || sentences[0] || stripped).trim();
-  if (line.length > ANSWER_ASK_MAX) {
-    line = line.slice(0, ANSWER_ASK_MAX - 1).trimEnd() + "…";
+  return out;
+}
+// Split a prose question into its ask and its context; a one-sentence
+// question or one without an ask stays whole (never cut short).
+function answerQuestionParts(text) {
+  const clean = answerCollapse(text);
+  if (!clean) return { ask: "", detail: "" };
+  const sentences = answerSentences(clean);
+  if (sentences.length <= 1) return { ask: clean, detail: "" };
+  const tail = sentences[sentences.length - 1];
+  const picked = /\?\s*$/.test(tail) ? tail
+    : sentences.filter((s) => /\?\s*$/.test(s))[0];
+  if (!picked) return { ask: clean, detail: "" };
+  const detail = sentences.filter((s) => s !== picked).join(" ").trim();
+  return { ask: picked, detail };
+}
+// A numbered all-in-one decision string: lead-in, then "(1) … (2) …" cells
+// with each cell's option text, advice and alternatives. Returns
+// { preamble, rows } or null for ordinary prose.
+function answerDecisionParts(text) {
+  const clean = answerCollapse(text);
+  if (!clean || !/\(\s*1\s*\)/.test(clean)) return null;
+  const marks = [];
+  const re = /\(\s*(\d{1,2})\s*\)\s*/g;
+  let m;
+  while ((m = re.exec(clean))) marks.push({ at: m.index, end: re.lastIndex, n: Number(m[1]) });
+  let expect = 1;
+  for (const mark of marks) { if (mark.n !== expect) return null; expect += 1; }
+  const preamble = clean.slice(0, marks[0].at).replace(/[\s;:,-]+$/, "").trim();
+  const rows = [];
+  marks.forEach((mark, i) => {
+    const stop = i + 1 < marks.length ? marks[i + 1].at : clean.length;
+    const cell = clean.slice(mark.end, stop).trim();
+    if (!cell) return;
+    const advice = cell.match(/\s+[\u2014\u2013-]{1,2}\s*recommended\s*:\s*(.+?)(?=;\s*alternatives?\s*:|\s*$)/i)
+      || cell.match(/\s*\(\s*recommended\s*(?:[;:]\s*([^)]*))?\)/i);
+    const alt = cell.match(/(?:;\s*|\s+)alternatives?\s*:\s*(.+?)(?=\.\s*$|\s*$)/i);
+    let option = advice ? cell.slice(0, advice.index) : (alt ? cell.slice(0, alt.index) : cell);
+    option = option.replace(/[.;,\s]+$/, "").trim() || cell.replace(/[.;,\s]+$/, "").trim();
+    const row = { option };
+    if (advice) {
+      const rec = (advice[1] || "").replace(/\.$/, "").trim();
+      if (rec && rec.toLowerCase() !== option.toLowerCase()) row.recommendation = rec;
+      else row.recommended = true;
+    }
+    if (alt) {
+      const choices = alt[1].replace(/\.$/, "").split(/\s*(?:\/|,\s*or\s+|,\s*|\s+or\s+)\s*/i)
+        .map((s) => s.trim()).filter(Boolean);
+      if (choices.length) row.alternatives = choices;
+    }
+    rows.push(row);
+  });
+  return rows.length ? { preamble, rows } : null;
+}
+// Optional result.recommendation, else a legacy "recommended: X" tail in a
+// single question, stripped from the ask so it still reads as a question.
+function answerRecommendation(result, questions) {
+  const direct = result && typeof result.recommendation === "string"
+    ? result.recommendation.trim() : "";
+  if (direct) return { text: direct };
+  const qs = Array.isArray(questions) ? questions : [];
+  if (qs.length === 1) {
+    const clean = answerCollapse(qs[0]);
+    const hit = clean.match(/\s*\(?\s*[\u2014\u2013-]*\s*recommended\s*:\s*([^;)]+?)\s*\)?\s*$/i);
+    if (hit && hit[1]) {
+      return { text: hit[1].trim(), stripped: clean.slice(0, hit.index).trim() };
+    }
   }
-  return line;
+  return { text: "" };
 }
 function answerMessageFirstLine(m) {
   const body = m && typeof m.body === "string" ? m.body.trim() : "";
-  if (body) {
-    const first = body.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0];
-    if (first) return first;
-  }
-  return (m && (m.subject || m.id)) || "";
+  const first = body ? body.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0] : "";
+  return first || (m && (m.subject || m.id)) || "";
 }
-
+// Clean one detail paragraph; drop it when it restates the ask or the
+// recommendation. A block identical to the original prompt is dropped.
+function answerDetailText(text, seen) {
+  const clean = answerCollapse(text);
+  if (!clean) return "";
+  const low = clean.toLowerCase();
+  if ((seen.ask && low === seen.ask.toLowerCase()) ||
+      (seen.recommendation && low === seen.recommendation.toLowerCase()) ||
+      (seen.body && low === seen.body.toLowerCase())) return "";
+  if (clean.length > ANSWER_DETAIL_MAX) return clean.slice(0, ANSWER_DETAIL_MAX - 1).trimEnd() + "\u2026";
+  return clean;
+}
+function answerEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
 // One needs_input answer control, shared by the Send work Respond tab
-// (#d-answer) and the outbox panel. The fields, aria labels, question
-// presentation and POST route live here so the two places cannot drift and no
-// second form is built.
+// (#d-answer) and the outbox panel: fields, aria labels, question
+// presentation and POST route live here so the two cannot drift.
 function answerFormElement(m, result, opts) {
   const options = opts || {};
-  const wrap = document.createElement("div");
-  wrap.className = "answer-box";
+  const wrap = answerEl("div", "answer-box");
   wrap.dataset.id = m.id;
-  // A blocked run can end without questions. It still needs an answerable
-  // form (the textarea stays), but prompting for "an answer that was never
-  // asked" is wrong: use a neutral heading and lead with the summary/body.
+  // A blocked run can end without questions: neutral heading, summary as the
+  // reason, no "answer was never asked" list.
   const reported = reportedQuestions(result);
   const known = answerDetails.get(m.id);
   const questions = reported !== null ? reported : (known ? known.questions : []);
@@ -2490,78 +2571,95 @@ function answerFormElement(m, result, opts) {
   const explanation = result && typeof result.explanation === "string"
     ? result.explanation.trim() : "";
   const bodyText = m && typeof m.body === "string" ? m.body.trim() : "";
-  const head = document.createElement("h3");
-  head.textContent = asks ? "Answer required" : "Response needed";
-  wrap.appendChild(head);
+  // The original task prompt repeats the summary on older runs: drop it from
+  // the details entirely; the summary/explanation carry the reasoning.
+  const promptBody = bodyText;
+  wrap.appendChild(answerEl("h3", "", asks ? "Answer required" : "Response needed"));
 
-  // The short ask first: one line, never behind a disclosure.
-  const ask = document.createElement("div");
-  ask.className = "answer-ask";
+  // 1. One clearly stated question up front, in full.
+  const ask = answerEl("div", "answer-ask");
   ask.setAttribute("role", "heading");
   ask.setAttribute("aria-level", "4");
-  let headline = "";
-  if (asks) headline = answerAskLine(questions[0]);
-  else if (summary) headline = answerAskLine(summary);
-  else headline = answerAskLine(answerMessageFirstLine(m));
-  if (!headline) headline = asks ? "Answer required" : "Response needed";
-  ask.textContent = headline;
+  const extra = [];
+  const advice = answerRecommendation(result, questions);
+  const decision = asks ? answerDecisionParts(questions[0]) : null;
+  const bare = advice.stripped && asks && questions.length === 1 ? advice.stripped : questions[0];
+  const parts = asks && !decision ? answerQuestionParts(bare) : null;
+  let lead;
+  if (asks) {
+    lead = decision ? (decision.preamble || "Question") : (parts.ask || "Answer required");
+    if (parts && parts.detail) extra.push(parts.detail);
+  } else {
+    lead = summary || answerMessageFirstLine(m);
+  }
+  ask.textContent = lead;
   wrap.appendChild(ask);
-
-  // Every other reported question stays visible, listed under the headline.
-  if (asks && questions.length > 1) {
-    const more = document.createElement("ol");
-    more.className = "answer-more";
-    more.start = 2;
-    questions.slice(1).forEach((q) => {
-      const li = document.createElement("li");
-      li.textContent = q;
-      more.appendChild(li);
+  // A numbered decision shows one row per option with its advice; otherwise
+  // every other reported question stays visible in full.
+  if (asks && decision) {
+    const list = answerEl("div", "answer-decisions");
+    decision.rows.forEach((row, i) => {
+      const item = answerEl("div", "answer-decision");
+      item.appendChild(answerEl("div", "answer-decision-q",
+        (i + 1) + ". " + row.option + "?"));
+      if (row.recommendation || row.recommended) {
+        item.appendChild(answerEl("div", "answer-decision-rec", row.recommendation
+          ? "Recommended: " + row.recommendation : "Recommended: this option"));
+      }
+      if (row.alternatives && row.alternatives.length) {
+        item.appendChild(answerEl("div", "answer-decision-alt",
+          "Alternatives: " + row.alternatives.join(" / ")));
+      }
+      list.appendChild(item);
     });
+    wrap.appendChild(list);
+  } else if (asks && questions.length > 1) {
+    const more = answerEl("ol", "answer-more");
+    more.start = 2;
+    questions.slice(1).forEach((q) => more.appendChild(answerEl("li", "", q)));
     wrap.appendChild(more);
   }
 
-  // Full verbosity, collapsed by default: the complete questions, the run's
-  // summary/explanation and the message body. textContent keeps it inert.
-  const detailParts = [];
-  if (asks && questions.length) {
-    const full = document.createElement("ol");
-    full.className = "answer-full-questions";
-    questions.forEach((q) => {
-      const li = document.createElement("li");
-      li.textContent = q;
-      full.appendChild(li);
-    });
-    detailParts.push(full);
+  // 2. The optional recommendation, shown with an Accept control beside the
+  // textarea for the human's own answer.
+  const recText = advice.text;
+  if (recText) {
+    const recBox = answerEl("div", "answer-rec");
+    recBox.appendChild(answerEl("div", "answer-rec-label", "Recommendation"));
+    recBox.appendChild(answerEl("div", "answer-rec-text", recText));
+    wrap.appendChild(recBox);
   }
-  if (summary) {
-    const why = document.createElement("div");
-    why.className = "answer-msg";
-    why.textContent = summary;
-    detailParts.push(why);
+
+  // 3. The extra reasoning only, collapsed by default: the lead-in context
+  // that sets up a question and result.explanation when it adds something.
+  // A summary on a question run repeats the proposal, so it stays up front
+  // only when there are no questions.
+  const seen = { ask: lead, recommendation: recText, body: promptBody };
+  const detail = [];
+  const push = (text) => {
+    const t = answerDetailText(text, seen);
+    if (t && detail.indexOf(t) < 0) detail.push(t);
+  };
+  extra.forEach(push);
+  push(explanation);
+  if (!asks && summary) push(summary);
+  // Never offer the original prompt body itself as a detail block.
+  if (promptBody) {
+    const pc = answerCollapse(promptBody).toLowerCase();
+    for (let i = detail.length - 1; i >= 0; i -= 1) {
+      if (answerCollapse(detail[i]).toLowerCase() === pc) detail.splice(i, 1);
+    }
   }
-  if (explanation && explanation !== summary) {
-    const why = document.createElement("div");
-    why.className = "answer-msg";
-    why.textContent = explanation;
-    detailParts.push(why);
-  }
-  if (bodyText && bodyText !== summary) {
-    const body = document.createElement("div");
-    body.className = "answer-msg answer-body";
-    body.textContent = bodyText;
-    detailParts.push(body);
-  }
-  if (detailParts.length) {
-    const details = document.createElement("details");
-    details.className = "answer-details";
-    const label = document.createElement("summary");
-    label.textContent = "Full details";
-    details.appendChild(label);
-    detailParts.forEach((part) => details.appendChild(part));
+  if (detail.length) {
+    const details = answerEl("details", "answer-details");
+    details.appendChild(answerEl("summary", "", "More details"));
+    detail.forEach((t) => details.appendChild(answerEl("div", "answer-msg", t)));
     wrap.appendChild(details);
   }
+
   const input = document.createElement("textarea");
-  input.placeholder = "Type the answer this task is waiting on…";
+  input.placeholder = recText
+    ? "Or type your own answer\u2026" : "Type the answer this task is waiting on\u2026";
   input.setAttribute("aria-label", "Answer for " + m.id);
   const draft = answerDrafts.get(m.id);
   if (draft) {
@@ -2583,25 +2681,12 @@ function answerFormElement(m, result, opts) {
   sendRow.appendChild(input);
   const status = (text, kind) => {
     let line = wrap.querySelector(".answer-status");
-    if (!line) {
-      line = document.createElement("div");
-      wrap.appendChild(line);
-    }
+    if (!line) { line = answerEl("div"); wrap.appendChild(line); }
     line.className = "answer-status " + (kind || "");
     line.textContent = text;
   };
-  const send = document.createElement("button");
-  send.type = "button";
-  send.textContent = "Send answer";
-  sendRow.appendChild(send);
-  wrap.appendChild(sendRow);
-  send.onclick = async () => {
-    const text = input.value.trim();
-    if (!text) {
-      status("Write an answer before sending.", "bad");
-      return;
-    }
-    send.disabled = true;
+  const postAnswer = async (text, button) => {
+    button.disabled = true;
     try {
       const done = await post("/api/messages/" + m.id + "/answer", { body: text });
       const answeredId = (done && done.id) || m.id;
@@ -2609,7 +2694,7 @@ function answerFormElement(m, result, opts) {
       answerDrafts.delete(answeredId);
       if (options.onSent) options.onSent(answeredId, text);
     } catch (err) {
-      send.disabled = false;
+      button.disabled = false;
       const why = err.status === 404
         ? "This message no longer exists; refreshing the list."
         : String(err.message || err);
@@ -2618,7 +2703,29 @@ function answerFormElement(m, result, opts) {
       if (err.status === 404) loadOverview();
     }
   };
-  return { wrap, input, send, status, draft };
+  if (recText) {
+    const accept = document.createElement("button");
+    accept.type = "button";
+    accept.className = "answer-accept";
+    accept.textContent = "Accept recommendation";
+    accept.title = "Send the recommendation as your answer";
+    accept.onclick = () => postAnswer(recText, accept);
+    sendRow.appendChild(accept);
+  }
+  const send = document.createElement("button");
+  send.type = "button";
+  send.textContent = "Send answer";
+  sendRow.appendChild(send);
+  wrap.appendChild(sendRow);
+  send.onclick = () => {
+    const text = input.value.trim();
+    if (!text) {
+      status("Write an answer before sending.", "bad");
+      return;
+    }
+    postAnswer(text, send);
+  };
+  return { wrap, input, send, status, draft, rec: recText };
 }
 
 

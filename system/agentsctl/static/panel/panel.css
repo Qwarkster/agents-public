@@ -781,17 +781,20 @@
   #d-actions { display: flex; gap: 8px; margin: 0; flex-wrap: wrap; }
   #d-actions:empty { display: none; }
   #d-answer:empty { display: none; }
-  .answer-box { border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 6px;
-                padding: 8px 10px; margin-bottom: 8px; background: var(--panel-2); }
+  .answer-box { border: 1px solid var(--line); border-left: 3px solid var(--warn);
+                border-radius: 6px; padding: 10px 12px; margin-bottom: 8px;
+                background: var(--panel-2); font-size: 14px; line-height: 1.5; }
   .answer-box h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px;
                    color: var(--warn); margin: 0 0 6px; font-weight: 600; }
   .answer-box ol { margin: 0 0 8px 18px; padding: 0; }
-  .answer-box li { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .answer-box .answer-msg { color: var(--dim); margin-bottom: 8px; white-space: pre-wrap;
-                            overflow-wrap: anywhere; max-height: 140px; overflow: auto; }
-  .answer-box textarea { width: 100%; min-height: 84px; resize: vertical; background: #0b0f14;
-                         color: var(--fg); border: 1px solid var(--line); border-radius: 6px;
-                         padding: 6px 8px; font: inherit; }
+  .answer-box li { margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .answer-box .answer-msg { color: var(--dim); margin: 0 0 6px; white-space: pre-wrap;
+                            overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; }
+  .answer-box .answer-msg:last-child { margin-bottom: 0; }
+  .answer-box textarea { width: 100%; min-height: 84px; resize: vertical;
+                         background: #0b0f14; color: var(--fg); border: 1px solid var(--line);
+                         border-radius: 6px; padding: 8px 10px; font: inherit;
+                         font-size: 14px; line-height: 1.5; }
   /* The answer's submit rides the textarea row exactly like Send work: the
      textarea keeps the free space, the button stretches to its box so the
      edges align at every width and resize, and it wraps under only when the
@@ -805,25 +808,43 @@
                           min-width: 44px; min-height: 44px; white-space: nowrap; }
   .answer-send > button:focus-visible { outline: 2px solid var(--accent);
                                         outline-offset: 1px; }
+  .answer-send > button.answer-accept { border-color: var(--warn); color: var(--warn);
+                                        font-weight: 600; }
+  .answer-send > button.answer-accept:hover { border-color: var(--warn);
+                                              background: rgba(210, 153, 34, .12); }
   .answer-status { font-size: 12px; overflow-wrap: anywhere; }
   .answer-status.ok { color: var(--ok); }
   .answer-status.bad { color: var(--bad); }
   .answer-box.answered { border-left-color: var(--ok); }
   .answer-box.answered h3 { color: var(--ok); }
   .answer-sent { white-space: pre-wrap; overflow-wrap: anywhere; }
-  /* The ask is up front and one line; the full verbosity sits behind the
-     collapsed <details> disclosure. */
-  .answer-ask { font-weight: 600; line-height: 1.35; margin: 0 0 6px;
+  /* The question is one full statement up front, readable at the panel's
+     body size; the full verbosity sits behind a collapsed disclosure. */
+  .answer-ask { font-size: 15px; font-weight: 600; line-height: 1.45; margin: 0 0 8px;
                 overflow-wrap: anywhere; }
-  .answer-more { margin: 0 0 6px 18px; padding: 0; }
-  .answer-more li { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .answer-details { margin: 0 0 8px; font-size: 12px; color: var(--dim); }
+  .answer-more { margin: 0 0 8px 18px; padding: 0; font-size: 14px; }
+  .answer-more li { margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .answer-decisions { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; }
+  .answer-decision { border: 1px solid var(--line); border-radius: 6px;
+                     padding: 6px 8px; background: var(--panel); }
+  .answer-decision-q { font-size: 14px; font-weight: 600; line-height: 1.4;
+                       overflow-wrap: anywhere; }
+  .answer-decision-rec { margin-top: 4px; font-size: 13px; color: var(--ok);
+                         overflow-wrap: anywhere; }
+  .answer-decision-alt { margin-top: 2px; font-size: 13px; color: var(--dim);
+                         overflow-wrap: anywhere; }
+  /* The optional recommendation: its own block, warning-toned, with the
+     "Accept recommendation" control beside the textarea for the own answer. */
+  .answer-rec { border: 1px solid #5a4422; border-radius: 6px; padding: 8px 10px;
+                margin: 0 0 8px; background: rgba(210, 153, 34, .10); min-width: 0; }
+  .answer-rec-label { font-size: 11px; text-transform: uppercase; letter-spacing: .8px;
+                      color: var(--warn); font-weight: 700; margin-bottom: 4px; }
+  .answer-rec-text { font-size: 14px; line-height: 1.5; white-space: pre-wrap;
+                     overflow-wrap: anywhere; margin-bottom: 8px; }
+  .answer-details { margin: 0 0 8px; font-size: 13px; color: var(--dim); }
   .answer-details > summary { cursor: pointer; color: var(--dim); }
   .answer-details > summary:hover { color: var(--accent); }
   .answer-details[open] > summary { margin-bottom: 6px; }
-  .answer-full-questions { margin: 0 0 6px 18px; padding: 0; }
-  .answer-full-questions li { margin: 2px 0; white-space: pre-wrap;
-                              overflow-wrap: anywhere; }
   button { background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);
            border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
   button:hover { border-color: var(--accent); }
@@ -1027,6 +1048,17 @@
   .compose-head { display: flex; flex-wrap: wrap; align-items: center;
                   gap: 6px 8px; margin-bottom: 8px; min-width: 0; }
   .compose-head h2 { margin: 0; }
+  /* The grip/move/hide tools ride the head row after the tabs and the
+     attention cue, so they sit top-right like every other panel head. The
+     Send work panel is the one head not inside #left, so restate the sticky
+     bar here; the sticky padding strip keeps the tools on the same inset as
+     the body (the head's own margin made the full-width bar overhang it). */
+  @media (min-width: 901px) {
+    body.mode-columns .composer > .compose-head {
+      position: sticky; top: 0; z-index: 2;
+      margin: 0 -12px 8px; padding: 10px 12px 8px;
+      background: var(--panel); }
+  }
   .compose-tabs { display: inline-flex; border: 1px solid var(--line);
                   border-radius: 6px; overflow: hidden; }
   .compose-tab { border: 0; border-radius: 0; padding: 4px 9px; font-size: 12px;
@@ -1476,6 +1508,7 @@
   .prov-status.ok { color: var(--ok); }
   .prov-status.bad { color: var(--bad); }
   .prov-status.warn { color: var(--warn); }
+  .prov-status.dim { color: var(--dim); }
   .prov-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px;
                 border: 1px solid var(--line); }
   .prov-badge.active { border-color: var(--accent); color: var(--accent); }

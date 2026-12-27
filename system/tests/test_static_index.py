@@ -293,6 +293,121 @@ class StaticIndexTests(unittest.TestCase):
                          "Restart queued · web · 5s ago")
         self.assertIn("5s ago", report["fallback"]["title"])
 
+    @unittest.skipUnless(NODE, "node is required to exercise providersRestartModel")
+    def test_providers_restart_model_matches_state_and_restart_pending(self):
+        # One restart truth for the Providers panel: a queued restart wins
+        # over every other flag; apply_pending with no queued restart says
+        # "applied, waiting for the next restart" and never claims a queued
+        # badge (providers.py apply_pending does not queue one).
+        prelude = (
+            'const cases = {\n'
+            '  empty: {},\n'
+            '  healthy: { state: "active", restart_pending: { queued: false } },\n'
+            '  queuedFlag: { state: "active", restart_pending: { queued: true, reason: "provider switch" } },\n'
+            '  queuedState: { state: "pending_restart" },\n'
+            '  appliedWaiting: { state: "apply_pending", restart_pending: { queued: false } },\n'
+            '  envDiffersRequired: { state: "active", restart_required: true },\n'
+            '  envDiffersMismatch: { state: "active", matches_active: false },\n'
+            '  queuedBeatsApply: { state: "apply_pending", restart_pending: { queued: true }, restart_required: true },\n'
+            '  applyBeatsEnv: { state: "apply_pending", restart_required: true, matches_active: false },\n'
+            '};\n'
+            'const out = {};\n'
+            'for (const key of Object.keys(cases)) {\n'
+            '  const rec = providersRestartModel(cases[key]);\n'
+            '  out[key] = { queued: rec.queued, appliedWaiting: rec.appliedWaiting,\n'
+            '    envDiffers: rec.envDiffers,\n'
+            '    message: providersActionMessage("Switched active provider", cases[key]) };\n'
+            '}\n'
+        )
+        body = "console.log(JSON.stringify(out));\n"
+        report = json.loads(self._dock_js("function providersRestartModel",
+                                          "async function providersActivate",
+                                          prelude, body))
+        self.assertEqual(report["empty"],
+                         {"queued": False, "appliedWaiting": False, "envDiffers": False,
+                          "message": "Switched active provider; active now."})
+        self.assertEqual(report["healthy"]["queued"], False)
+        self.assertEqual(report["healthy"]["message"],
+                         "Switched active provider; active now.")
+        self.assertEqual(report["queuedFlag"],
+                         {"queued": True, "appliedWaiting": False, "envDiffers": False,
+                          "message": "Switched active provider; restart queued."})
+        self.assertEqual(report["queuedState"]["queued"], True)
+        self.assertEqual(report["queuedState"]["message"],
+                         "Switched active provider; restart queued.")
+        self.assertEqual(report["appliedWaiting"],
+                         {"queued": False, "appliedWaiting": True, "envDiffers": False,
+                          "message": "Switched active provider; applied to copilot.env. "
+                                     "Activation waits for the next supervisor restart."})
+        self.assertTrue(report["envDiffersRequired"]["envDiffers"])
+        self.assertEqual(report["envDiffersRequired"]["message"],
+                         "Switched active provider; copilot.env differs from the active service.")
+        self.assertTrue(report["envDiffersMismatch"]["envDiffers"])
+        self.assertEqual(report["queuedBeatsApply"],
+                         {"queued": True, "appliedWaiting": False, "envDiffers": False,
+                          "message": "Switched active provider; restart queued."})
+        self.assertEqual(report["applyBeatsEnv"],
+                         {"queued": False, "appliedWaiting": True, "envDiffers": False,
+                          "message": "Switched active provider; applied to copilot.env. "
+                                     "Activation waits for the next supervisor restart."})
+
+    @unittest.skipUnless(NODE, "node is required to exercise restart surfaces")
+    def test_restart_indicator_and_mobile_status_agree_on_queued(self):
+        # The header chip (#restart-indicator, fed by /api/state restart_pending)
+        # and the mobile Home status card (msBuildView) must agree: both say
+        # "Restart queued" iff restart_pending.queued is true, and both stay
+        # quiet for queued:false or a missing field.
+        chip = self._block("// --8<-- restart-chip:pure",
+                           "// --8<-- end restart-chip:pure")
+        mobile = self._block("// --8<-- mobile-drive:pure",
+                             "// --8<-- end mobile-drive:pure")
+        prelude = (
+            "const els = {};\n"
+            'function makeEl(tag) { return { tag, textContent: "", title: "", hidden: true }; }\n'
+            'const $ = (sel) => (els[sel] = els[sel] || makeEl(sel));\n'
+        )
+        body = (
+            'function home(state) {\n'
+            '  const view = msBuildView({ overview: { ts: "2026-12-26T18:00:00Z",\n'
+            '      supervisor: { pid: 4321 } }, queue: { ts: "2026-12-26T18:00:00Z" },\n'
+            '    state }, Date.parse("2026-12-26T18:00:00Z"));\n'
+            '  return { restart: view.restart, html: msHomeHTML(view) };\n'
+            '}\n'
+            'const out = {};\n'
+            'const queued = { queued: true, reason: "deploy <x>", target: "supervisor" };\n'
+            'renderRestartIndicator(queued);\n'
+            'const chipQ = els["#restart-indicator"];\n'
+            'out.queued = { chip: { hidden: chipQ.hidden, text: chipQ.textContent,\n'
+            '  title: chipQ.title }, home: home({ restart_pending: queued }) };\n'
+            'renderRestartIndicator({ queued: false, reason: "old" });\n'
+            'const chipC = els["#restart-indicator"];\n'
+            'out.clear = { chip: { hidden: chipC.hidden, text: chipC.textContent },\n'
+            '  home: home({ restart_pending: { queued: false, reason: "old" } }) };\n'
+            'renderRestartIndicator(undefined);\n'
+            'const chipM = els["#restart-indicator"];\n'
+            'out.missing = { chip: { hidden: chipM.hidden, text: chipM.textContent },\n'
+            '  home: home({}) };\n'
+            'console.log(JSON.stringify(out));\n'
+        )
+        proc = subprocess.run([NODE, "-"], input=chip + "\n" + mobile + "\n" + prelude + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["queued"]["chip"]["hidden"])
+        self.assertEqual(report["queued"]["chip"]["text"],
+                         "Restart queued · supervisor")
+        self.assertIn("deploy <x>", report["queued"]["chip"]["title"])
+        self.assertEqual(report["queued"]["home"]["restart"],
+                         {"queued": True, "reason": "deploy <x>", "target": "supervisor"})
+        self.assertIn("Restart queued: deploy &lt;x&gt;", report["queued"]["home"]["html"])
+        self.assertNotIn("Restart queued: deploy <x>", report["queued"]["home"]["html"])
+        for quiet in ("clear", "missing"):
+            with self.subTest(state=quiet):
+                self.assertTrue(report[quiet]["chip"]["hidden"])
+                self.assertEqual(report[quiet]["chip"]["text"], "")
+                self.assertIsNone(report[quiet]["home"]["restart"])
+                self.assertNotIn("Restart queued", report[quiet]["home"]["html"])
+
     def test_deploy_release_widget_sits_immediately_left_of_the_clock(self):
         header = self._block("<header>", "</header>")
         self.assertIn('id="deploy-release"', header)
@@ -1064,7 +1179,7 @@ class StaticIndexTests(unittest.TestCase):
             '           cueHidden: cue.hidden, alert: panel.classList.contains("needs-alert") } }));\n'
         )
         out = self._dock_js(
-            "function answerAskLine", "// ---- outbox panel",
+            "function answerCollapse", "// ---- outbox panel",
             prelude, body)
         report = json.loads(out)
         self.assertEqual(report["before"], {"tab": "send", "count": 2,
@@ -1129,7 +1244,7 @@ class StaticIndexTests(unittest.TestCase):
             'console.log(JSON.stringify({ shown, beforeAdd, hidden, afterAdd,\n'
             '  quietAdd: add.classList.contains("needs") }));\n'
         )
-        out = self._dock_js("function answerAskLine", "// ---- outbox panel", prelude, body)
+        out = self._dock_js("function answerCollapse", "// ---- outbox panel", prelude, body)
         report = json.loads(out)
         self.assertFalse(report["shown"]["hidden"])
         self.assertFalse(report["beforeAdd"])
@@ -1615,7 +1730,7 @@ class StaticIndexTests(unittest.TestCase):
             '    hasOl: box.querySelectorAll("ol").length,\n'
             '    hasTextarea: !!box.querySelector("textarea"),\n'
             '    mentionsAnswerRequired: box.innerHTML.includes("Answer required"),\n'
-            '    summary: box.querySelector(".answer-msg").textContent,\n'
+            '    summary: box.querySelector(".answer-ask").textContent,\n'
             '  };\n'
             '  // A later poll with no result yet must not replay the old questions.\n'
             '  renderAnswerBox(m, null);\n'
@@ -1629,7 +1744,7 @@ class StaticIndexTests(unittest.TestCase):
         )
         report = json.loads(out)
         self.assertEqual(report["asked"]["heading"], "Answer required")
-        self.assertEqual(report["asked"]["items"], 1)
+        self.assertEqual(report["asked"]["items"], 0)
         # A blocked run with no questions: neutral heading, no question list.
         self.assertEqual(report["blocked"]["heading"], "Response needed")
         self.assertEqual(report["blocked"]["hasOl"], 0)
@@ -1665,30 +1780,176 @@ class StaticIndexTests(unittest.TestCase):
             '    detailsText: details ? details.children.map((c) => c.textContent).join("|") : "",\n'
             '    detailsHasQuestions: details ? details.querySelectorAll("li").map((li) => li.textContent) : [],\n'
             '    hasTextarea: !!box.querySelector("textarea"),\n'
+            '    rec: box.querySelector(".answer-rec"),\n'
             '  }));\n'
             '})();\n'
         )
         report = json.loads(out)
         self.assertEqual(report["heading"], "Answer required")
-        # One line, the ask itself (the question sentence, not the preamble).
+        # The lead-in context is held as detail: the ask line is the question
+        # sentence itself, not the preamble.
         self.assertEqual(report["ask"],
                          "Which release should ship?")
-        self.assertLessEqual(len(report["ask"]), 160)
         # Remaining questions are listed up front rather than hidden.
         self.assertTrue(any("Should the old tag stay live until Monday?" in
                             " ".join(items) for items in report["more"]))
-        # Full verbosity is behind a details disclosure, collapsed by default.
+        # Only the reasoning sits behind the details disclosure: the question's
+        # lead-in context, result.explanation and summary; never the questions
+        # list and never the original task prompt.
         self.assertTrue(report["hasDetails"])
         self.assertFalse(report["open"])
-        self.assertIn("I investigated the failing deploy", report["detailsText"])
-        self.assertIn("Full message body with all the background and links.",
+        self.assertIn("Context paragraph one. The release is blocked on the vendor.",
                       report["detailsText"])
         self.assertIn("Explanation text for the blocked run.", report["detailsText"])
-        self.assertEqual(report["detailsHasQuestions"], [
-            "Context paragraph one. The release is blocked on the vendor. Which release should ship?",
-            "Should the old tag stay live until Monday?",
-        ])
+        self.assertEqual(report["detailsHasQuestions"], [])
+        self.assertNotIn("Full message body with all the background and links.",
+                         report["detailsText"])
+        self.assertNotIn("Which release should ship?", report["detailsText"])
         self.assertTrue(report["hasTextarea"])
+        # No recommendation on this run: no Accept control and no empty block.
+        self.assertIsNone(report["rec"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
+    def test_recommendation_is_offered_with_accept_and_own_answer(self):
+        out = self._answer_js(
+            'async function post(path, body) { posted = { path, body };'
+            ' return { id: "m1", state: "done" }; }\n',
+            '(async () => {\n'
+            '  const m = { id: "m1", state: "needs_input",\n'
+            '    body: "Original task prompt paragraph that restates the proposal." };\n'
+            '  renderAnswerBox(m, { status: "needs_input",\n'
+            '    summary: "Same proposal again in the summary.",\n'
+            '    recommendation: "Approve the Phase 5 amendment as proposed.",\n'
+            '    explanation: "Reasoning: the plan keeps Phase 5 behind its gate.",\n'
+            '    questions: ["Approve the Phase 5 amendment?"] });\n'
+            '  const box = $("#d-answer");\n'
+            '  const snap = {\n'
+            '    ask: box.querySelector(".answer-ask").textContent,\n'
+            '    recText: box.querySelectorAll(".answer-rec-text").map((el) => el.textContent),\n'
+            '    accept: box.querySelector(".answer-accept") && box.querySelector(".answer-accept").textContent,\n'
+            '    hasDetails: !!box.querySelector("details"),\n'
+            '    details: box.querySelector("details") ? box.querySelector("details").children.map((c) => c.textContent).join("|") : "",\n'
+            '  };\n'
+            '  await box.querySelector(".answer-accept").onclick();\n'
+            '  const first = { path: posted && posted.path, body: posted && posted.body.body,\n'
+            '    sent: box.querySelector(".answer-sent") && box.querySelector(".answer-sent").textContent };\n'
+            '  // Own answer path on a fresh message with a recommendation too.\n'
+            '  const m2 = { id: "m2", state: "needs_input", body: "Which release?" };\n'
+            '  renderAnswerBox(m2, { status: "needs_input",\n'
+            '    recommendation: "Ship today.",\n'
+            '    questions: ["Which release?"] });\n'
+            '  const box2 = $("#d-answer");\n'
+            '  const recAt = box2.querySelectorAll(".answer-rec-text").map((el) => el.textContent);\n'
+            '  const placeholder = box2.querySelector("textarea").placeholder;\n'
+            '  box2.querySelector("textarea").value = "Ship tomorrow instead";\n'
+            '  const sendBtn = box2.querySelectorAll("button").filter((b) => b.textContent === "Send answer")[0];\n'
+            '  await sendBtn.onclick();\n'
+            '  console.log(JSON.stringify(Object.assign({ first, recAt, placeholder,\n'
+            '    ownBody: posted && posted.body.body }, snap)));\n'
+            '})();\n'
+        )
+        report = json.loads(out)
+        self.assertEqual(report["ask"], "Approve the Phase 5 amendment?")
+        self.assertEqual(report["recText"], ["Approve the Phase 5 amendment as proposed."])
+        self.assertEqual(report["accept"], "Accept recommendation")
+        # The Accept control sends the recommendation text as the answer.
+        self.assertEqual(report["first"]["path"], "/api/messages/m1/answer")
+        self.assertEqual(report["first"]["body"],
+                         "Approve the Phase 5 amendment as proposed.")
+        self.assertEqual(report["first"]["sent"],
+                         "Approve the Phase 5 amendment as proposed.")
+        # Details hold only the reasoning, never the ask/recommendation again.
+        self.assertTrue(report["hasDetails"])
+        self.assertIn("Reasoning: the plan keeps Phase 5 behind its gate.",
+                      report["details"])
+        self.assertNotIn("Approve the Phase 5 amendment?", report["details"])
+        self.assertNotIn("Approve the Phase 5 amendment as proposed.",
+                         report["details"])
+        # The textarea stays for the human's own answer, even beside a
+        # recommendation, and the fallback placeholder says so.
+        self.assertEqual(report["recAt"], ["Ship today."])
+        self.assertEqual(report["ownBody"], "Ship tomorrow instead")
+        self.assertIn("your own answer", report["placeholder"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
+    def test_old_run_without_recommendation_field_falls_back_to_question_advice(self):
+        out = self._answer_js(
+            'async function post() { throw new Error("unused"); }\n',
+            '(async () => {\n'
+            '  const m = { id: "m1", state: "needs_input", body: "Which release?" };\n'
+            '  renderAnswerBox(m, { status: "needs_input",\n'
+            '    questions: ["Ship release 1.3? (recommended: yes)"] });\n'
+            '  const box = $("#d-answer");\n'
+            '  console.log(JSON.stringify({\n'
+            '    ask: box.querySelector(".answer-ask").textContent,\n'
+            '    rec: box.querySelectorAll(".answer-rec-text").map((el) => el.textContent),\n'
+            '    accept: !!box.querySelector(".answer-accept"),\n'
+            '  }));\n'
+            '  renderAnswerBox(m, { status: "needs_input",\n'
+            '    questions: ["Approve the Phase 5 amendment and dispatch the core chain? Starting point: the proposal at agents/pm/artifacts/x.md."] });\n'
+            '  const box2 = $("#d-answer");\n'
+            '  console.log(JSON.stringify({\n'
+            '    ask: box2.querySelector(".answer-ask").textContent,\n'
+            '    rec: box2.querySelectorAll(".answer-rec-text").map((el) => el.textContent),\n'
+            '    details: box2.querySelector("details") ? box2.querySelector("details").children.map((c) => c.textContent).join("|") : "",\n'
+            '  }));\n'
+            '})();\n'
+        )
+        lines = [line for line in out.strip().splitlines() if line.startswith("{")]
+        first = json.loads(lines[0])
+        # Old runs without result.recommendation still surface bracketed advice.
+        self.assertEqual(first["ask"], "Ship release 1.3?")
+        self.assertEqual(first["rec"], ["yes"])
+        self.assertTrue(first["accept"])
+        second = json.loads(lines[1])
+        # A plain single sentence is the full ask, never cut to a teaser, and a
+        # long question is not duplicated into the details.
+        self.assertEqual(second["ask"], "Approve the Phase 5 amendment and dispatch the core chain?")
+        self.assertIn("Starting point: the proposal at agents/pm/artifacts/x.md.", second["details"])
+        self.assertEqual(second["rec"], [])
+        self.assertNotIn("Approve the Phase 5 amendment", second["details"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
+    def test_numbered_decision_question_becomes_clear_rows_with_advice(self):
+        out = self._answer_js(
+            'async function post() { throw new Error("unused"); }\n',
+            '(async () => {\n'
+            '  const q = "delve Phase 5 (Campaigns and Living State) needs a human decision. "\n'
+            '    + "Proposal: agents/pm/artifacts/x.md. "\n'
+            '    + "(1) Approve the Phase 5 amendment and dispatch the core chain \u2014 recommended: approve as proposed; alternatives: amend scope first / hold. "\n'
+            '    + "(2) Postgres gate: authorize provisioning a dedicated database and run the rehearsal after core (recommended; SQLite stays production), OR defer the gate to Phase 6. "\n'
+            '    + "(3) Optional maps/tokens: hold as separately gated not dispatched now (recommended), OR approve now.";\n'
+            '  const m = { id: "m1", state: "needs_input", body: "Original task prompt." };\n'
+            '  renderAnswerBox(m, { status: "needs_input", summary: "Proposal summary.", questions: [q] });\n'
+            '  const box = $("#d-answer");\n'
+            '  console.log(JSON.stringify({\n'
+            '    ask: box.querySelector(".answer-ask").textContent,\n'
+            '    rows: box.querySelectorAll(".answer-decision").map((row) => ({\n'
+            '      q: row.querySelector(".answer-decision-q").textContent,\n'
+            '      rec: row.querySelector(".answer-decision-rec") && row.querySelector(".answer-decision-rec").textContent,\n'
+            '      alt: row.querySelector(".answer-decision-alt") && row.querySelector(".answer-decision-alt").textContent,\n'
+            '    })),\n'
+            '    details: !!box.querySelector("details"),\n'
+            '  }));\n'
+            '})();\n'
+        )
+        report = json.loads(out)
+        self.assertEqual(report["ask"],
+                         "delve Phase 5 (Campaigns and Living State) needs a human decision. Proposal: agents/pm/artifacts/x.md.")
+        self.assertEqual(len(report["rows"]), 3)
+        self.assertEqual(report["rows"][0]["q"],
+                         "1. Approve the Phase 5 amendment and dispatch the core chain?")
+        self.assertEqual(report["rows"][0]["rec"],
+                         "Recommended: approve as proposed")
+        self.assertEqual(report["rows"][0]["alt"],
+                         "Alternatives: amend scope first / hold")
+        self.assertIn("2. Postgres gate", report["rows"][1]["q"])
+        self.assertEqual(report["rows"][1]["rec"], "Recommended: SQLite stays production")
+        self.assertIsNone(report["rows"][1]["alt"])
+        self.assertIn("3. Optional maps/tokens", report["rows"][2]["q"])
+        self.assertEqual(report["rows"][2]["rec"], "Recommended: this option")
+        # The long question was rendered in full as rows: no duplicate details.
+        self.assertFalse(report["details"])
 
     @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
     def test_answer_sent_entry_is_scoped_to_its_message(self):
