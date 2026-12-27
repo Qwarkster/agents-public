@@ -774,7 +774,7 @@ def deadlocked(
         FROM messages
         WHERE state = 'queued'
           AND COALESCE(json_array_length(refs_json, '$.depends_on'), 0) > 0
-        ORDER BY created_at ASC, id ASC
+        ORDER BY created_at ASC, rowid ASC
         """
     ).fetchall()
     stranded: list[dict] = []

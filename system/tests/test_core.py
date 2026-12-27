@@ -17276,6 +17276,29 @@ class GatedChainCascadeTests(OrgTestCase):
         self.assertEqual(has["chains"][0]["root"], root)
         self.assertEqual(has["chains"][0]["descendant_count"], 2)
 
+    def test_work_doctor_orders_same_millisecond_descendants_by_creation(self) -> None:
+        # Ids carry a millisecond clock plus random hex, so messages created in
+        # the same millisecond sort randomly by id; the chain must follow
+        # insertion (rowid) order.
+        self.write_org()
+        ids = iter([
+            "msg_0000000000013aaaaa",
+            "msg_0000000000012aaaaa",
+            "msg_0000000000011aaaaa",
+        ])
+        real_new_id = db.new_id
+
+        def fake_new_id(prefix: str) -> str:
+            return next(ids) if prefix == "msg" else real_new_id(prefix)
+
+        with mock.patch.object(db, "new_id", side_effect=fake_new_id):
+            head, middle, root = self.chain("dead")
+        code, payload = self.doctor()
+        self.assertEqual(code, 1)
+        chain = payload["chains"][0]
+        self.assertEqual(chain["root"], root)
+        self.assertEqual(chain["descendants"], [middle, head])
+
     def test_healthy_chain_is_unchanged(self) -> None:
         self.write_org()
         tail = self.step("tail work")
