@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import acceptance, acp, cli_notices, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, expansion_profile, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics, notifier, outbox, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, version_pin, wip as wip_store, worktree as worktree_store, restart as restart_mod, restart_resume
+from . import acceptance, acp, cli_notices, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, expansion_profile, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics, notifier, outbox, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, skills as skills_store, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, version_pin, wip as wip_store, worktree as worktree_store, restart as restart_mod, restart_resume
 from .subject import reply_subject, subject_title
 from . import runner_router
 from . import memory as memory_store
@@ -664,6 +664,47 @@ def _working_dir(agent: AgentConfig, project: ProjectConfig | None, settings: Se
     return settings.home
 
 
+BWRAP_CHDIR_RE = re.compile(
+    rb"bwrap: Can't chdir to ([^:\n]+): No such file or directory"
+)
+
+
+def bwrap_chdir_path(text: str | bytes | None) -> str | None:
+    """The missing path named by a ``bwrap: Can't chdir`` tool failure (P5)."""
+    if not text:
+        return None
+    raw = text.encode("utf-8", "replace") if isinstance(text, str) else text
+    match = BWRAP_CHDIR_RE.search(raw)
+    if not match:
+        return None
+    return match.group(1).decode("utf-8", "replace").strip()
+
+
+def ensure_run_workdir(
+    cwd: Path, fallback: Path
+) -> tuple[Path, dict | None]:
+    """Recreate a missing assigned workdir before spawn so bwrap can chdir (P5).
+
+    Returns ``(path, audit_detail)``. An existing directory is untouched
+    (``None`` detail). A vanished directory is recreated when its parent exists;
+    otherwise (or on failure) the run starts in the project checkout/home and
+    the detail records the fallback, audit action ``run.workdir_missing``.
+    """
+    path = Path(cwd)
+    if path.is_dir():
+        return path, None
+    detail = {"path": str(path), "message_id": None}
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if path.is_dir():
+            detail.update(action="recreated")
+            return path, detail
+    except OSError as exc:
+        detail["error"] = str(exc)
+    detail.update(action="fallback", fallback=str(fallback))
+    return Path(fallback), detail
+
+
 def preflight_project_checkout(
     project: ProjectConfig | None, settings: Settings
 ) -> str | None:
@@ -1251,6 +1292,15 @@ def run_env(
     # Normalized so a shell without AGENTS_LOCATION still reports the same site
     # the prompt named, and an invalid value fails loudly instead of silently.
     env["AGENTS_LOCATION"] = location.load(settings).name
+    # Host-visible temp dir: the guard hook runs on the host and inspects body
+    # files the shell wrote inside the sandbox; /tmp in the mount namespace is
+    # a different tree, so point TMPDIR at a granted runtime path (P4).
+    try:
+        tmp_dir = Path(settings.runtime_dir) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmp_dir)
+    except OSError:
+        pass
     return env
 
 
@@ -5411,6 +5461,7 @@ def _execute_job(
         watcher.start()
 
         seq = 0
+        bwrap_recovered = False
         meaningful = 0
         edit_pending: dict[str, dict] = {}
         read_pending: dict[str, bool] = {}
@@ -5633,6 +5684,29 @@ def _execute_job(
                     batch.append((seq, denied))
             if event.get("type") == "tool.execution_complete":
                 # Fires once per completed tool call and must never break the run.
+                if not bwrap_recovered:
+                    missing = bwrap_chdir_path(
+                        json.dumps(event.get("data") or {}, ensure_ascii=False)
+                    )
+                    if missing:
+                        bwrap_recovered = True
+                        action = "recreated"
+                        try:
+                            Path(missing).mkdir(parents=True, exist_ok=True)
+                        except OSError as exc:
+                            action = f"failed: {exc}"
+                        db.audit(
+                            conn,
+                            "supervisor",
+                            "run.workdir_missing",
+                            run_id,
+                            {
+                                "action": action,
+                                "path": missing,
+                                "phase": "tool_failure",
+                                "message_id": message["id"],
+                            },
+                        )
                 post_results = hook_runner.fire(
                     "tool.post", _tool_post_payload(event, tool_names, agent)
                 )
@@ -7119,6 +7193,16 @@ def _run_message(
                     "message_id": message["id"],
                 },
             )
+    cwd_fallback = _working_dir(agent, project, settings)
+    cwd, workdir_recovery = ensure_run_workdir(cwd, cwd_fallback)
+    if workdir_recovery is not None:
+        db.audit(
+            conn,
+            "supervisor",
+            "run.workdir_missing",
+            run_id,
+            {**workdir_recovery, "message_id": message["id"]},
+        )
     repo_work = _repo_work(worktree_info, message, cwd)
     verify_policy = result_guard.verify_policy(org)
     verify_enforced = bool(verify_policy.get("enabled") and verify_policy.get("mode") == "enforce")
@@ -7207,6 +7291,20 @@ def _run_message(
         )
     sandbox = resolve_sandbox(agent, project, settings)
     extra_dirs = resolve_extra_dirs(settings, org)
+    # P1: linked shared skills are exposed to the CLI skill tool through a
+    # run-visible overlay add-dir; profile skills keep precedence (added first).
+    skills_overlay = skills_store.materialize_linked_skills(
+        settings.home, agent.name, getattr(agent, "skills", None), settings.runtime_dir
+    )
+    if skills_overlay is not None and skills_overlay not in extra_dirs:
+        extra_dirs.append(skills_overlay)
+    try:
+        tmp_dir = (Path(settings.runtime_dir) / "tmp").resolve()
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        if tmp_dir not in extra_dirs:
+            extra_dirs.append(tmp_dir)
+    except OSError:
+        pass
     timeout = agent.timeout or settings.run_timeout
 
     if runner_mode == "job":
@@ -7368,6 +7466,7 @@ def _run_message(
         )
 
     env = run_env(settings, agent, profile_dir, project=project)
+    env["AGENTS_RUN_ID"] = run_id
     if worktree_info is not None:
         env["AGENTS_WORKTREE"] = str(worktree_info.path)
         env["AGENTS_BRANCH"] = worktree_info.branch
@@ -7443,6 +7542,7 @@ def _run_message(
             # provider model, so rebuild the provider variables for it while
             # keeping the worktree vars this run already exported.
             attempt_env = run_env(settings, run_agent, profile_dir, project=project)
+            attempt_env["AGENTS_RUN_ID"] = run_id
             if worktree_info is not None:
                 attempt_env["AGENTS_WORKTREE"] = str(worktree_info.path)
                 attempt_env["AGENTS_BRANCH"] = worktree_info.branch

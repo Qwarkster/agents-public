@@ -3581,6 +3581,10 @@ Write exactly one JSON object to this path:
 `result.json` already exists as this run's checkpoint: the supervisor creates it
 at run start and refreshes it after each tool call. Write your result with
 `edit`, not `create` - `create` is for a new path and fails on an existing file.
+Or write it in one call with `./agentsctl finish --status done --summary "..."
+--verify "<runnable command>" [--artifact "type|url|description"] [--journal "..."]
+[--outbox "to|subject|body"]`: it edits the checkpoint safely and validates the
+done repo-work `verify` rule before writing (a refusal exits 2 so you can add it).
 """
 
     prompt = static_prefix + "\n" + CACHE_BREAKPOINT + "\n" + volatile

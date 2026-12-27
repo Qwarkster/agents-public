@@ -434,6 +434,44 @@ def _check_office_registry(settings: Settings) -> dict:
     return _check("office-registry", True, "projects match shipped site allowlist")
 
 
+def _check_project_paths(settings: Settings) -> dict:
+    """Fail when a configured ``projects.<slug>.path`` does not resolve here.
+
+    Catches a HOME/env drift (the 2026-12-22 ``/home/user/projects/agents``
+    incident) before the dispatcher starts failing runs with
+    ``run.checkout_missing`` (P7).
+    """
+    from .config import ConfigError, Org
+
+    if not settings.org_config_path.is_file():
+        return _check("project-paths", None, "skipped: no org config")
+    try:
+        org = Org.load(settings.org_config_path)
+    except ConfigError as exc:
+        return _check("project-paths", False, f"cannot load org config: {exc}")
+    missing: list[str] = []
+    checked = 0
+    for slug in sorted(org.projects):
+        project = org.projects[slug]
+        configured = project.workdir(settings.home)
+        if configured is None:
+            continue
+        checked += 1
+        if not configured.is_dir():
+            missing.append(f"{slug}={configured}")
+    if missing:
+        return _check(
+            "project-paths",
+            False,
+            "projects.<slug>.path does not resolve: " + ", ".join(missing),
+        )
+    return _check(
+        "project-paths",
+        True,
+        f"{checked} configured project path(s) resolve",
+    )
+
+
 SELF_IMPROVEMENT_DOC = Path("org") / "SELF-IMPROVEMENT.md"
 SELF_IMPROVEMENT_SCHEDULE = schedule_store.SELF_IMPROVEMENT_SCHEDULE
 
@@ -1138,6 +1176,7 @@ def verify(
         checks.append(_check_backlog(settings, conn))
         checks.append(_check_actions_policy(settings))
         checks.append(_check_office_registry(settings))
+        checks.append(_check_project_paths(settings))
         checks.append(_check_doc_drift(settings))
         checks.append(_check_memory_warnings(settings, conn))
         checks.append(_check_routing_warn(settings, conn))
