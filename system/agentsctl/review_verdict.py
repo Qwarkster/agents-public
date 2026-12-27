@@ -33,14 +33,21 @@ _VERDICT_SHA_MIN = 7
 
 
 def _verdict_match(body) -> tuple[str, re.Match | None]:
-    """(verdict, first matching marker) for a COMMENTED review body."""
+    """(verdict, earliest matching marker) for a COMMENTED review body.
+
+    Reviewers sometimes quote an older verdict marker in prose (for example
+    ``(`Verdict: request changes <old sha>`)``) while their own verdict leads
+    the body. Searching one pattern across the whole body first let the quoted
+    marker win, so pick the earliest-position match across both patterns.
+    """
     if not isinstance(body, str):
         return "", None
+    best: tuple[str, re.Match | None] = ("", None)
     for pattern, verdict in VERDICT_MARKERS:
         match = pattern.search(body)
-        if match:
-            return verdict, match
-    return "", None
+        if match and (best[1] is None or match.start() < best[1].start()):
+            best = (verdict, match)
+    return best
 
 
 def comment_verdict(body) -> str:

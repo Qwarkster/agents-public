@@ -14,13 +14,13 @@ HEADER = "## Backlog\n\n| ID | Area | Item | Size | Status | Notes |\n|---|---|-
 
 SAME_WORDS = "add duplicate row doctor and check repeated item wording backlog"
 DUPLICATE = HEADER + (
-    f"| SI-401 | verification | {SAME_WORDS} | S | ready | |\n"
-    f"| SI-402 | verification | {SAME_WORDS} | S | pending | appended later |\n"
+    f"| SI-401 | verification | {SAME_WORDS} | S | ready | docs/behaviour-contract.md §6 |\n"
+    f"| SI-402 | verification | {SAME_WORDS} | S | pending | appended later; docs/behaviour-contract.md §6 |\n"
 )
 
 NEAR = HEADER + (
-    "| SI-411 | verification | compare normalised item text across backlog ids and flag repeats | S | ready | |\n"
-    "| SI-412 | verification | compare normalised task text across backlog ids and flag repeats | S | ready | |\n"
+    "| SI-411 | verification | compare normalised item text across backlog ids and flag repeats | S | ready | docs/behaviour-contract.md §6 |\n"
+    "| SI-412 | verification | compare normalised task text across backlog ids and flag repeats | S | ready | docs/behaviour-contract.md §6 |\n"
 )
 
 
@@ -49,8 +49,8 @@ class DuplicateRowTests(unittest.TestCase):
 
     def test_case_and_punctuation_are_normalised(self) -> None:
         text = HEADER + (
-            "| SI-421 | verification | Add duplicate-row doctor; check wording. | S | ready | |\n"
-            "| SI-422 | verification | add duplicate row doctor check wording | S | ready | |\n"
+            "| SI-421 | verification | Add duplicate-row doctor; check wording. | S | ready | docs/behaviour-contract.md §6 |\n"
+            "| SI-422 | verification | add duplicate row doctor check wording | S | ready | docs/behaviour-contract.md §6 |\n"
         )
         report = backlog.doctor(backlog.parse(text), lambda _number: None)
         self.assertEqual([row["id"] for row in report["findings"]], ["SI-422"])

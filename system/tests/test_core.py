@@ -49,7 +49,7 @@ def recent_iso(hours: int = 1) -> str:
     """A UTC stamp inside any rolling window the code under test reads."""
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-from agentsctl import acp_pool, artifacts, attachments as attachments_mod, backlog, backup, body_trim, checkout_guard, cleanup, cli, db, gc, email_intake, gates, inbox, location, memory, metrics, notifier, outbox, project, project_scope, prompts, replay, restart, retention, routing, runlog, runner, scheduler, update as update_mod, worktree  # noqa: E402
+from agentsctl import acp, acp_pool, artifacts, attachments as attachments_mod, backlog, backup, body_trim, checkout_guard, cleanup, cli, db, gc, email_intake, gates, inbox, location, memory, metrics, notifier, outbox, project, project_scope, prompts, replay, restart, retention, routing, runlog, runner, scheduler, update as update_mod, worktree  # noqa: E402
 from agentsctl.supervisor import Supervisor  # noqa: E402
 from agentsctl.config import AgentConfig, ConfigError, LocationWindow, Org, ProjectConfig, ProviderOverride, Settings, office_registry_drift, profile_frontmatter_issue, update_json_atomic, write_json_atomic  # noqa: E402
 from agentsctl import providers  # noqa: E402
@@ -277,6 +277,44 @@ class SupervisorConfigReloadTests(OrgTestCase):
         finally:
             supervisor.close()
 
+    def test_reload_picks_up_a_schedule_store_change(self) -> None:
+        path = self._write_org({"main": {"role": "Chief of Staff"}})
+        store = path.with_name("schedules.json")
+        store.write_text(json.dumps([]), encoding="utf-8")
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            conn = supervisor.bootstrap()
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) AS n FROM schedules WHERE enabled = 1").fetchone()["n"],
+                0,
+            )
+            store.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "sched_store_tick",
+                            "agent": "main",
+                            "every": "20m",
+                            "subject": "tick",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self._touch(store)
+            self.assertTrue(supervisor.reload_org_if_changed(conn))
+            self.assertEqual(
+                [spec.get("id") for spec in supervisor.org.schedules],
+                ["sched_store_tick"],
+            )
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT id FROM schedules WHERE id = 'sched_store_tick'"
+                ).fetchone()
+            )
+        finally:
+            supervisor.close()
+
     def test_growing_reload_writes_no_snapshot(self) -> None:
         path = self._write_org({"main": {"role": "Chief of Staff"}})
         supervisor = Supervisor(self.settings, self.org)
@@ -393,6 +431,139 @@ class SupervisorConcurrencyTests(OrgTestCase):
             release.set()
             supervisor.close()
 
+    def test_longest_queue_wins_freed_slot(self) -> None:
+        """With 4+ agents queued, a freed slot goes to the deepest queue."""
+        names = ["alpha", "beta", "gamma", "delta"]
+        counts = {"alpha": 1, "beta": 1, "gamma": 1, "delta": 3}
+        org = Org(
+            agents={name: AgentConfig(name=name) for name in names},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+        settings = Settings(home=self.home, file_env={"AGENTS_MAX_PARALLEL": "1"}, env={})
+        settings.ensure_dirs()
+        (settings.runtime_dir / "low_power.json").write_text(
+            '{"percentage": 100}', encoding="utf-8"
+        )
+        supervisor = Supervisor(settings, org)
+        release = threading.Event()
+        try:
+            conn = supervisor.bootstrap()
+            ids = {}
+            for name in names:
+                ids[name] = []
+                for i in range(counts[name]):
+                    envelope = Envelope.from_dict(
+                        {"to": name, "type": "task", "subject": f"{name}-{i}"}
+                    )
+                    ids[name].append(inbox.enqueue(conn, envelope, self.mailbox, [name]))
+
+            def hold(_message_id: str):
+                release.wait(5)
+                return mock.Mock(status="completed", message_state="done", run_id="test")
+
+            with mock.patch.object(supervisor, "_run_one", side_effect=hold):
+                self.assertEqual(1, supervisor.dispatch(conn))
+                self.assertIn("delta", supervisor._busy)
+            delta_states = [self.message_row(mid)["state"] for mid in ids["delta"]]
+            self.assertEqual(1, delta_states.count("claimed"))
+            for name in ("alpha", "beta", "gamma"):
+                self.assertEqual("queued", self.message_row(ids[name][0])["state"])
+        finally:
+            release.set()
+            supervisor.close()
+
+    def test_equal_depths_rotate_least_recently_served(self) -> None:
+        """Equal depth keeps LRU order, config order breaking ties."""
+        names = ["alpha", "beta", "gamma", "delta"]
+        org = Org(
+            agents={name: AgentConfig(name=name) for name in names},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+        settings = Settings(home=self.home, file_env={"AGENTS_MAX_PARALLEL": "1"}, env={})
+        settings.ensure_dirs()
+        (settings.runtime_dir / "low_power.json").write_text(
+            '{"percentage": 100}', encoding="utf-8"
+        )
+        supervisor = Supervisor(settings, org)
+        release = threading.Event()
+        try:
+            conn = supervisor.bootstrap()
+            ids = {}
+            for name in names:
+                envelope = Envelope.from_dict({"to": name, "type": "task", "subject": name})
+                ids[name] = inbox.enqueue(conn, envelope, self.mailbox, [name])
+            with supervisor._lock:
+                supervisor._serve_seq = 4
+                supervisor._last_served = {"alpha": 4, "beta": 3, "gamma": 2, "delta": 1}
+
+            order = [agent.name for agent in supervisor._dispatch_order(conn)]
+            self.assertEqual(["delta", "gamma", "beta", "alpha"], order)
+
+            def hold(_message_id: str):
+                release.wait(5)
+                return mock.Mock(status="completed", message_state="done", run_id="test")
+
+            with mock.patch.object(supervisor, "_run_one", side_effect=hold):
+                self.assertEqual(1, supervisor.dispatch(conn))
+                self.assertIn("delta", supervisor._busy)
+            self.assertEqual("claimed", self.message_row(ids["delta"])["state"])
+        finally:
+            release.set()
+            supervisor.close()
+
+    def test_busy_agent_skipped_despite_deepest_queue(self) -> None:
+        """A busy agent with the deepest queue does not consume a freed slot."""
+        names = ["alpha", "beta", "gamma", "delta"]
+        counts = {"alpha": 1, "beta": 1, "gamma": 2, "delta": 5}
+        org = Org(
+            agents={name: AgentConfig(name=name) for name in names},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+        settings = Settings(home=self.home, file_env={"AGENTS_MAX_PARALLEL": "2"}, env={})
+        settings.ensure_dirs()
+        (settings.runtime_dir / "low_power.json").write_text(
+            '{"percentage": 100}', encoding="utf-8"
+        )
+        supervisor = Supervisor(settings, org)
+        release = threading.Event()
+        try:
+            conn = supervisor.bootstrap()
+            ids = {}
+            for name in names:
+                ids[name] = []
+                for i in range(counts[name]):
+                    envelope = Envelope.from_dict(
+                        {"to": name, "type": "task", "subject": f"{name}-{i}"}
+                    )
+                    ids[name].append(inbox.enqueue(conn, envelope, self.mailbox, [name]))
+            with supervisor._lock:
+                supervisor._busy.add("delta")
+                supervisor._active = 1
+
+            def hold(_message_id: str):
+                release.wait(5)
+                return mock.Mock(status="completed", message_state="done", run_id="test")
+
+            with mock.patch.object(supervisor, "_run_one", side_effect=hold):
+                self.assertEqual(1, supervisor.dispatch(conn))
+                self.assertIn("gamma", supervisor._busy)
+            self.assertEqual(
+                ["queued"] * counts["delta"],
+                [self.message_row(mid)["state"] for mid in ids["delta"]],
+            )
+        finally:
+            release.set()
+            supervisor.close()
+
     def test_crashed_worker_releases_its_row(self) -> None:
         from concurrent.futures import Future
 
@@ -447,6 +618,9 @@ class OfficeRegistryDriftTests(unittest.TestCase):
                             "upstream-app": {"repo": "o/ot"},
                             "agents-local": {"path": str(root)},
                             "agents-checkout": {"repo": "o/agents"},
+                            # Accepted: site-local registry names the same shipped
+                            # project differently after the privacy scrub.
+                            "renamed": {"repo": "o/renamed", "shipped_slug": "upstream-app"},
                             "phantom": {"repo": "o/phantom"},
                         }
                     }
@@ -454,6 +628,27 @@ class OfficeRegistryDriftTests(unittest.TestCase):
             )
             self.assertEqual(office_registry_drift(office, shipped), ["phantom"])
             self.assertEqual(office_registry_drift(shipped, shipped), [])
+
+    def test_shipped_slug_alias_does_not_accept_unknown_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "system" / "config").mkdir(parents=True)
+            shipped = root / "system" / "config" / "org.json"
+            shipped.write_text(
+                json.dumps({"projects": {"upstream-app": {"site": "office"}}})
+            )
+            office = root / "office.json"
+            office.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            "good-alias": {"shipped_slug": "upstream-app"},
+                            "bad-alias": {"shipped_slug": "home-only"},
+                        }
+                    }
+                )
+            )
+            self.assertEqual(office_registry_drift(office, shipped), ["bad-alias"])
 
     def test_accepts_a_repo_less_row_only_at_the_shipped_checkout_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -587,6 +782,124 @@ class ShippedRegistryTests(unittest.TestCase):
             if path and str(path).startswith("/home/")
         ]
         self.assertEqual(offending, [])
+
+
+class HostProjectReposOverrideTests(OrgTestCase):
+    """Host-local project repo overrides keep the tracked registry scrubbed.
+
+    After the public-conversion privacy scrub the tracked ``org.json`` carries
+    ``example-org/<slug>`` placeholders. A host restores its real private
+    repos through ``runtime/config/project-repos.json`` (or
+    ``AGENTS_PROJECT_REPOS``) so triage targets real repositories without
+    leaking their names back into the tracked config.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = self.home / "system" / "config" / "org.json"
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(
+            json.dumps(
+                {
+                    "agents": {"pm": {}, "ops": {}},
+                    "projects": {
+                        "placeholder": {"repo": "example-org/placeholder", "lead": "pm"},
+                        "explicit": {"repo": "private-org/explicit", "lead": "pm"},
+                        "office-owned": {
+                            "repo": "example-org/office-owned",
+                            "lead": "pm",
+                            "site": "office",
+                        },
+                    },
+                    "schedules": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _write_override(self, payload, *, path: Path | None = None) -> Path:
+        path = path or (self.home / "runtime" / "config" / "project-repos.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            payload if isinstance(payload, str) else json.dumps(payload),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_host_map_replaces_placeholder_repo_only(self) -> None:
+        self._write_override(
+            {"placeholder": "private-org/placeholder", "explicit": "private-org/other"}
+        )
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+        self.assertEqual(org.project("explicit").repo, "private-org/explicit")
+
+    def test_missing_map_keeps_tracked_registry(self) -> None:
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "example-org/placeholder")
+
+    def test_env_points_at_map_outside_the_default_path(self) -> None:
+        custom = self._write_override(
+            {"placeholder": "private-org/placeholder"},
+            path=self.home / "custom" / "repos.json",
+        )
+        with mock.patch.dict(os.environ, {"AGENTS_PROJECT_REPOS": str(custom)}):
+            org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+
+    def test_copilot_env_points_at_map_relative_to_home(self) -> None:
+        self._write_override(
+            {"placeholder": "private-org/placeholder"},
+            path=self.home / "runtime" / "site-repos.json",
+        )
+        (self.home / "copilot.env").write_text(
+            "AGENTS_PROJECT_REPOS=runtime/site-repos.json\n", encoding="utf-8"
+        )
+        org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+
+    def test_malformed_map_fails_loud(self) -> None:
+        for payload in (
+            "{not json",
+            [],
+            {"placeholder": "no-slash"},
+            {"placeholder": "/x"},
+            {"placeholder": "   "},
+            {"missing": "private-org/x"},
+        ):
+            with self.subTest(payload=payload):
+                self._write_override(payload)
+                with self.assertRaises(ConfigError):
+                    Org.load(self.config)
+
+    def test_has_work_lead_scan_uses_overridden_repos(self) -> None:
+        self._write_override({"placeholder": "private-org/placeholder"})
+        args = argparse.Namespace(
+            home=str(self.home),
+            pr_command="has-work",
+            project=None,
+            repo=None,
+            lead="pm",
+            limit=20,
+            state="open",
+            base=None,
+            search=None,
+            json=True,
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENTS_LOCATION": "home"}), mock.patch.object(
+            cli, "_gh_json", return_value=[]
+        ) as fake_gh, mock.patch("sys.stdout", out):
+            self.assertEqual(cli.cmd_pr(args), 1)
+        self.assertEqual(
+            sorted(call.args[0][3] for call in fake_gh.call_args_list),
+            ["private-org/explicit", "private-org/placeholder"],
+        )
+        payload = json.loads(out.getvalue())
+        self.assertEqual(
+            [item["project"] for item in payload["repos"]],
+            ["placeholder", "explicit"],
+        )
 
 
 class OfficeAgentsBoundaryTests(unittest.TestCase):
@@ -985,6 +1298,10 @@ class SchedulerTests(OrgTestCase):
     def test_shipped_loopback_schedule_is_loaded_and_arms_daily_at_office(self) -> None:
         shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "org.json"
         org = Org.load(shipped)
+        self.assertNotIn("sched_status_update_away_20261219", {s.get("id") for s in org.schedules})
+        self.assertNotIn(
+            "sched_status_update_away_cleanup_20261219", {s.get("id") for s in org.schedules}
+        )
         spec = next(s for s in org.schedules if s.get("id") == "sched_ops_loopback_weekly")
         self.assertEqual(spec["cron"], "0 6 * * *")
         self.assertEqual(spec["tz"], "UTC")
@@ -1006,6 +1323,18 @@ class SchedulerTests(OrgTestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["enabled"], 1)
         self.assertEqual(row["next_run"], "2026-12-01T06:00:00Z")
+
+    def test_schedule_store_keeps_location_and_outside_window(self) -> None:
+        shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "schedules.json"
+        store = json.loads(shipped.read_text(encoding="utf-8"))
+        catch_up = next(s for s in store if s.get("id") == "sched_office_catch_up")
+        self.assertEqual(catch_up["location"], "office")
+        self.assertTrue(catch_up["outside_window"])
+        hourly = next(s for s in store if s.get("id") == "sched_hourly_work_update")
+        self.assertEqual(hourly["location"], "home")
+        self.assertIn("outside_window", next(
+            s for s in store if s.get("id") == "sched_ops_loopback_weekly"
+        ))
 
     def test_seed_recomputes_changed_spec(self) -> None:
         start = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -1109,7 +1438,9 @@ class SchedulerTests(OrgTestCase):
         scheduler.fire_due(
             self.conn, org, self.settings, self.mailbox, now=start + timedelta(hours=3)
         )
-        row = self.conn.execute("SELECT refs_json FROM messages ORDER BY created_at DESC, id DESC").fetchone()
+        # Envelope.created_at is wall-clock at finalize, so both messages can
+        # share a second; rowid is the insertion order the test actually means.
+        row = self.conn.execute("SELECT refs_json FROM messages ORDER BY rowid DESC LIMIT 1").fetchone()
         self.assertNotIn("acceptance_command", json.loads(row["refs_json"]))
 
     def test_disabled_schedule_has_no_next_fire(self) -> None:
@@ -1909,6 +2240,8 @@ class CommandTests(OrgTestCase):
         self.assertIn(str(result_path), prompt)
         self.assertIn("the body text", prompt)
         self.assertIn("next_actions", prompt)
+        self.assertIn("registered project slug", prompt)
+        self.assertIn("Do not put `project`", prompt)
         self.assertIn("never emit type `note` with an empty `url`", prompt)
         self.assertIn("A verified no-work tick may have no deliverable to cite", prompt)
         self.assertIn("agents/<agent>/memory/journal/YYYY-MM-DD.md", prompt)
@@ -2344,6 +2677,10 @@ class CommandTests(OrgTestCase):
             json.dumps({"agents": {"main": {}}, "projects": {}, "schedules": []}),
             encoding="utf-8",
         )
+        (config_dir / "schedules.json").write_text(
+            json.dumps([{"id": "sched_self_improvement", "agent": "main", "every": "15m", "enabled": True}]),
+            encoding="utf-8",
+        )
         (self.home / "org").mkdir(parents=True, exist_ok=True)
         doc = self.home / "org" / "SELF-IMPROVEMENT.md"
         doc.write_text(
@@ -2400,6 +2737,10 @@ class CommandTests(OrgTestCase):
         config_dir.mkdir(parents=True, exist_ok=True)
         (config_dir / "org.json").write_text(
             json.dumps({"agents": {"main": {}}, "projects": {}, "schedules": []}),
+            encoding="utf-8",
+        )
+        (config_dir / "schedules.json").write_text(
+            json.dumps([{"id": "sched_self_improvement", "agent": "main", "every": "15m", "enabled": True}]),
             encoding="utf-8",
         )
         (self.home / "org").mkdir(parents=True, exist_ok=True)
@@ -2570,6 +2911,10 @@ class CommandTests(OrgTestCase):
             json.dumps({"agents": {"main": {}, "ops": {}}, "projects": {}, "schedules": []}),
             encoding="utf-8",
         )
+        (config_dir / "schedules.json").write_text(
+            json.dumps([{"id": "sched_self_improvement", "agent": "main", "every": "15m", "enabled": True}]),
+            encoding="utf-8",
+        )
         (self.home / "org").mkdir(parents=True, exist_ok=True)
         rows = [
             f"| SI-22{index} | tooling | item {index} | S | in_progress | owner ops |"
@@ -2619,10 +2964,10 @@ class CommandTests(OrgTestCase):
 
     def test_shipped_self_improvement_pipeline_depth_is_three(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        shipped = json.loads((root / "system" / "config" / "org.json").read_text(encoding="utf-8"))
+        shipped = json.loads((root / "system" / "config" / "schedules.json").read_text(encoding="utf-8"))
         schedule = next(
             item
-            for item in shipped["schedules"]
+            for item in shipped
             if isinstance(item, dict) and item.get("id") == "sched_self_improvement"
         )
         self.assertIn("--backlog-max-in-progress 3", schedule["guard"])
@@ -3455,6 +3800,78 @@ class MemoryTests(OrgTestCase):
         ).fetchone()["n"]
         self.assertEqual(audited, 0)
 
+    def test_memory_cli_rejects_status_key_and_forgets_round_trip(self) -> None:
+        from agentsctl.config import ConfigError
+
+        def run(args):
+            conn = db.connect(self.settings.db_path)
+            db.init_db(conn, fast=True)
+            try:
+                with mock.patch.object(
+                    cli, "_open", return_value=(self.settings, self.org, conn, self.mailbox)
+                ):
+                    return cli.cmd_memory(args)
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        status_args = types.SimpleNamespace(
+            memory_command="write",
+            agent="main",
+            key="standup.2026-12-23",
+            value="all healthy",
+            scope="agent",
+            confidence=0.7,
+            expires_at=None,
+            ttl_days=None,
+        )
+        with self.assertRaises(ConfigError):
+            run(status_args)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"], 0
+        )
+
+        write_args = types.SimpleNamespace(
+            memory_command="write",
+            agent="main",
+            key="build.tooling-2026-12-23",
+            value="repo uses pnpm",
+            scope="agent",
+            confidence=0.8,
+            expires_at=None,
+            ttl_days=None,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run(write_args)
+        self.assertIn("wrote agent memory", out.getvalue())
+        row = self.conn.execute(
+            "SELECT expires_at FROM memories WHERE key = ?", ("build.tooling-2026-12-23",)
+        ).fetchone()
+        self.assertIsNotNone(row["expires_at"])
+
+        forget_args = types.SimpleNamespace(
+            memory_command="forget",
+            agent="main",
+            key="build.tooling-2026-12-23",
+            scope="agent",
+            json=False,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = run(forget_args)
+        self.assertEqual(code, 0)
+        self.assertIn("forgot", out.getvalue())
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT id FROM memories WHERE key = ?", ("build.tooling-2026-12-23",)
+            ).fetchone()
+        )
+        facts = (self.profile() / "memory" / "facts.md").read_text(encoding="utf-8")
+        self.assertNotIn("build.tooling-2026-12-23", facts)
+
     def test_search_includes_journal_entries(self) -> None:
         memory.journal_append(
             self.profile(),
@@ -3784,6 +4201,43 @@ class RetentionTests(OrgTestCase):
         self.assertIsNone(self.conn.execute("SELECT id FROM runs WHERE id = ?", (run_id,)).fetchone())
         self.assertIsNone(
             self.conn.execute("SELECT id FROM audit WHERE action = 'old.event'").fetchone()
+        )
+
+    def test_prune_removes_dispatch_aliases_for_messages(self) -> None:
+        message_id, *_ = self.make_finished()
+        self.conn.execute(
+            "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES (?, ?, ?)",
+            ("scope:old", message_id, self.old()),
+        )
+
+        report = retention.prune(self.conn, self.settings, days=30)
+
+        self.assertEqual(report["messages"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
+        )
+
+    def test_prune_clears_dispatch_aliases_without_cascade_schema(self) -> None:
+        message_id, *_ = self.make_finished()
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        self.conn.execute("DROP TABLE dispatch_aliases")
+        self.conn.execute(
+            "CREATE TABLE dispatch_aliases ("
+            "key TEXT PRIMARY KEY, "
+            "message_id TEXT NOT NULL REFERENCES messages(id), "
+            "created_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES (?, ?, ?)",
+            ("scope:old", message_id, self.old()),
+        )
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
+        report = retention.prune(self.conn, self.settings, days=30)
+
+        self.assertEqual(report["messages"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
         )
 
     def test_prune_dry_run_changes_nothing(self) -> None:
@@ -6241,7 +6695,7 @@ class RunLimitTests(OrgTestCase):
 
         created = runner._enqueue_actions(
             self.conn,
-            mock.Mock(agents={"main": 1}),
+            mock.Mock(agents={"main": 1}, projects={}, source=""),
             _Agent(),
             {"id": message_id, "project": None, "root_id": message_id},
             result,
@@ -6282,7 +6736,7 @@ class RunLimitTests(OrgTestCase):
 
         created = runner._enqueue_actions(
             self.conn,
-            mock.Mock(agents={"main": 1}),
+            mock.Mock(agents={"main": 1}, projects={}, source=""),
             _Agent(),
             {"id": message_id, "project": None, "root_id": message_id},
             result,
@@ -7596,6 +8050,7 @@ class FakeAcpSession:
         self.started = False
         self.closed = False
         self.initialized = 0
+        self.discarded = 0
 
     def start(self) -> None:
         self.started = True
@@ -7609,6 +8064,9 @@ class FakeAcpSession:
 
     def close(self) -> None:
         self.closed = True
+
+    def discard_pending_events(self) -> None:
+        self.discarded += 1
 
 
 class RunFinishTests(OrgTestCase):
@@ -7729,9 +8187,14 @@ class RunFinishTests(OrgTestCase):
         reviewed = self.enqueue(subject="a report", type="report")
         queued = self.enqueue(subject="still queued")
         inbox.set_state(self.conn, reviewed, "user_review", mailbox=self.mailbox)
+        finished = "2026-12-24T10:00:00Z"
+        self.conn.execute(
+            "UPDATE messages SET completed_at = ? WHERE id = ?", (finished, reviewed)
+        )
         args = argparse.Namespace(home=str(self.home), ids=[reviewed, reviewed])
         self.assertEqual(cli.cmd_acknowledge(args), 0)
         self.assertEqual(self.message_row(reviewed)["state"], "done")
+        self.assertEqual(self.message_row(reviewed)["completed_at"], finished)
         self.assertEqual(self.message_row(queued)["state"], "queued")
         audit = self.conn.execute(
             "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.reviewed'"
@@ -8065,7 +8528,7 @@ class RunFinishTests(OrgTestCase):
             stored.startswith("copilot exited with code 1: log tail | session.error: 400 ")
         )
         self.assertIn("must be passed back", stored)
-        self.assertEqual(metrics.classify_error(stored), "provider")
+        self.assertEqual(metrics.classify_error(stored), "thinking_400")
 
     def test_completed_run_keeps_its_error_free_of_session_events(self) -> None:
         # A recovered session.error says nothing about how a completed run ended.
@@ -8522,6 +8985,27 @@ class RunFinishTests(OrgTestCase):
         self.assertIn("- which repo?", out["body"])
         self.assertIn("Reply to this email with the decision", out["body"])
 
+    def test_needs_input_email_carries_recommendation_without_vague_fallback(self) -> None:
+        settings = self._email_settings()
+        message_id = self.enqueue(subject="choose a database")
+        message = self.message_row(message_id)
+        result = AgentResult(
+            status="needs_input",
+            summary="One decision is needed before work starts.",
+            questions=["Approve the proposed scope?"],
+            recommendation="Approve as proposed.",
+        )
+        runner._queue_email(
+            self.conn, settings, self.org, self.agent, message, result, "needs_input", None, "run_a"
+        )
+        out = self.conn.execute("SELECT body FROM outbox").fetchone()
+        self.assertIn("- Approve the proposed scope?", out["body"])
+        self.assertIn("Recommendation:\nApprove as proposed.", out["body"])
+        self.assertIn("Reply to this email with the decision", out["body"])
+        self.assertNotIn(
+            "No action is needed if the summary already answers it", out["body"]
+        )
+
     def test_notification_idempotency_keys_on_message(self) -> None:
         message_id = self.enqueue()
         message = self.message_row(message_id)
@@ -8683,6 +9167,269 @@ class AcpPoolTests(OrgTestCase):
         self.acquire()
         with self.assertRaises(RuntimeError):
             self.acquire()
+
+    def test_release_discards_pending_thought(self) -> None:
+        entry = self.acquire()
+        self.pool.release(entry)
+        self.assertEqual(entry.session.discarded, 1)
+
+    # -- ACP event mapping (acp.py) --------------------------------------
+    def _acp_session(self, events: list[dict]) -> acp.AcpSession:
+        return acp.AcpSession(
+            ["copilot", "--acp"],
+            cwd=self.home,
+            env={},
+            log_path=self.home / "acp-events.log",
+            on_event=events.append,
+        )
+
+    @staticmethod
+    def _acp_update(session: acp.AcpSession, update: dict) -> None:
+        session._handle_method({"method": "session/update", "params": {"update": update}})
+
+    def test_map_update_completion_inherits_remembered_tool_name(self) -> None:
+        names: dict[str, str] = {}
+        start = acp.map_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "bash",
+                "rawInput": {"command": "ls"},
+            },
+            names,
+        )
+        self.assertEqual(start["type"], "tool.execution_start")
+        self.assertEqual(start["data"]["toolName"], "bash")
+
+        complete = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "ok"}}
+                ],
+            },
+            names,
+        )
+        self.assertEqual(complete["type"], "tool.execution_complete")
+        self.assertEqual(complete["data"]["toolName"], "bash")
+        self.assertTrue(complete["data"]["success"])
+        self.assertEqual(complete["data"]["result"]["content"], "ok")
+
+    def test_map_update_completion_without_start_uses_own_title_or_kind(self) -> None:
+        titled = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-2",
+                "status": "failed",
+                "title": "Read file",
+            },
+            {},
+        )
+        self.assertEqual(titled["data"]["toolName"], "Read file")
+        self.assertFalse(titled["data"]["success"])
+
+        kind = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-3",
+                "status": "completed",
+                "kind": "read",
+            },
+            {},
+        )
+        self.assertEqual(kind["data"]["toolName"], "read")
+
+        anonymous = acp.map_update(
+            {"sessionUpdate": "tool_call_update", "toolCallId": "call-4", "status": "completed"},
+            {},
+        )
+        self.assertNotIn("toolName", anonymous["data"])
+
+    def test_acp_session_completion_without_prior_start_names_the_tool(self) -> None:
+        events: list[dict] = []
+        session = self._acp_session(events)
+        self._acp_update(
+            session,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-9",
+                "title": "bash",
+                "rawInput": {"command": "ls"},
+            },
+        )
+        self._acp_update(
+            session,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-9",
+                "status": "completed",
+                "content": [{"content": {"text": "done"}}],
+            },
+        )
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["tool.execution_start", "tool.execution_complete"],
+        )
+        self.assertEqual(events[1]["data"]["toolName"], "bash")
+
+        # Resumed mid-call: the session never saw the start update, but the
+        # completion itself still carries a title.
+        resumed_events: list[dict] = []
+        resumed = self._acp_session(resumed_events)
+        self._acp_update(
+            resumed,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "orphan",
+                "status": "completed",
+                "title": "Write file",
+                "content": [{"content": {"text": "wrote"}}],
+            },
+        )
+        self.assertEqual(resumed_events[0]["data"]["toolName"], "Write file")
+
+    def test_acp_session_coalesces_consecutive_thought_chunks(self) -> None:
+        events: list[dict] = []
+        session = self._acp_session(events)
+        for chunk in ("first ", "second"):
+            self._acp_update(
+                session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": chunk}}
+            )
+        self.assertEqual(events, [])
+
+        self._acp_update(
+            session, {"sessionUpdate": "agent_message_chunk", "content": {"text": "answer"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "trailing"}}
+        )
+        session._handle_response({"id": 7, "result": {"stopReason": "end_turn"}})
+
+        self.assertEqual(
+            [(event["type"], (event.get("data") or {}).get("content")) for event in events],
+            [
+                ("assistant.thought_delta", "first second"),
+                ("assistant.message_delta", "answer"),
+                ("assistant.thought_delta", "trailing"),
+            ],
+        )
+
+    def test_acp_session_flushes_thought_before_tool_events(self) -> None:
+        events: list[dict] = []
+        session = self._acp_session(events)
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "plan"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "bash"}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "next"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}
+        )
+        self.assertEqual(
+            [event["type"] for event in events],
+            [
+                "assistant.thought_delta",
+                "tool.execution_start",
+                "assistant.thought_delta",
+                "tool.execution_complete",
+            ],
+        )
+        self.assertEqual(events[0]["data"]["content"], "plan")
+        self.assertEqual(events[2]["data"]["content"], "next")
+
+    def test_acp_session_discard_drops_buffered_thought(self) -> None:
+        events: list[dict] = []
+        session = self._acp_session(events)
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "stale"}}
+        )
+        session.discard_pending_events()
+        self._acp_update(
+            session, {"sessionUpdate": "agent_message_chunk", "content": {"text": "fresh"}}
+        )
+        self.assertEqual(
+            [(event["type"], event["data"]["content"]) for event in events],
+            [("assistant.message_delta", "fresh")],
+        )
+
+    def test_coalesced_thought_keeps_transcript_order_and_resume_seq(self) -> None:
+        events: list[dict] = []
+        session = self._acp_session(events)
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "a"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "b"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "bash"}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "c"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_thought_chunk", "content": {"text": "d"}}
+        )
+        self._acp_update(
+            session, {"sessionUpdate": "agent_message_chunk", "content": {"text": "done"}}
+        )
+        session.flush_pending_events()
+
+        message_id = self.enqueue(subject="acp coalesce")
+        run_id = "run_acp_coalesce"
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, started_at) "
+            "VALUES (?, ?, 'main', 'running', ?)",
+            (run_id, message_id, db.iso()),
+        )
+        transcript = self.home / "transcript.jsonl"
+        sink = acp.EventSink(self.settings.db_path, run_id, transcript)
+        for event in events:
+            sink.push(event)
+        sink.close()
+
+        lines = [
+            json.loads(line)
+            for line in transcript.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(
+            [(event["type"], (event.get("data") or {}).get("content")) for event in lines],
+            [
+                ("assistant.thought_delta", "ab"),
+                ("tool.execution_start", None),
+                ("assistant.thought_delta", "c"),
+                ("tool.execution_complete", None),
+                ("assistant.thought_delta", "d"),
+                ("assistant.message_delta", "done"),
+            ],
+        )
+
+        rows = self.conn.execute(
+            "SELECT seq, type FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()
+        self.assertEqual(
+            [row["type"] for row in rows],
+            ["tool.execution_start", "tool.execution_complete"],
+        )
+        seqs = [row["seq"] for row in rows]
+        self.assertLess(seqs[0], seqs[1])
+        # SSE resume reads persisted rows with seq > after: skipping the
+        # ephemeral thought seqs must still return every later durable event.
+        resumed = self.conn.execute(
+            "SELECT type FROM events WHERE run_id = ? AND seq > ? ORDER BY seq",
+            (run_id, seqs[0]),
+        ).fetchall()
+        self.assertEqual([row["type"] for row in resumed], ["tool.execution_complete"])
 
 
 class SteeringTests(OrgTestCase):
@@ -9523,6 +10270,63 @@ class PrStatusProjectSlugTests(OrgTestCase):
             "Verdict: comments only",
         ):
             self.assertEqual(cli.comment_verdict(unmarked), "", unmarked)
+
+    def test_comment_verdict_earliest_marker_wins_over_quoted_verdict(self) -> None:
+        # Reviewers quote an older verdict marker in prose; the marker the review
+        # actually leads with must govern, regardless of which pattern wins the
+        # fixed CHANGES_REQUESTED-first order.
+        head = "577057eb00000000000000000000000000000001"
+        older = "9d90ddaa00000000000000000000000000000002"
+        approve = (
+            f"Verdict: approve {head[:8]}\n\n"
+            f"All blockers are resolved; earlier I wrote (`Verdict: request changes {older[:8]}`)."
+        )
+        self.assertEqual(cli.comment_verdict(approve), "APPROVED")
+        self.assertEqual(cli.verdict_head_sha(approve), head[:8])
+        changes = (
+            f"Verdict: request changes {head[:8]}\n\n"
+            f"My (`Verdict: approve {older[:8]}`) does not apply to this head."
+        )
+        self.assertEqual(cli.comment_verdict(changes), "CHANGES_REQUESTED")
+        self.assertEqual(cli.verdict_head_sha(changes), head[:8])
+
+    def test_status_approval_quoting_older_marker_is_ready(self) -> None:
+        # OT-Python#268 review 6500145457: the approve led with the exact head
+        # but quoted an older request-changes marker in paragraph 2, so pr status
+        # parsed CHANGES_REQUESTED for the older sha and blocked the merge.
+        head = "577057eb00000000000000000000000000000001"
+        older = "9d90ddaa00000000000000000000000000000002"
+        body = (
+            f"Verdict: approve {head[:8]}\n\n"
+            f"Fixed. (`Verdict: request changes {older[:8]}`) was for the prior head."
+        )
+        pr = self._pr(
+            headRefOid=head,
+            reviews=[self._review(body, "2026-12-24T19:07:39Z", head)],
+        )
+        row = self._status_row(pr)
+        self.assertEqual(row["review_verdict"], "APPROVED")
+        self.assertEqual(row["review_verdict_sha"], head[:8])
+        self.assertEqual(row["review_verdict_head"], "current")
+        self.assertTrue(row["ready"], row["reasons"])
+
+    def test_status_changes_requested_quoting_approve_marker_still_blocks(self) -> None:
+        head = "577057eb00000000000000000000000000000001"
+        older = "9d90ddaa00000000000000000000000000000002"
+        body = (
+            f"Verdict: request changes {head[:8]}\n\n"
+            f"My (`Verdict: approve {older[:8]}`) no longer applies."
+        )
+        pr = self._pr(
+            headRefOid=head,
+            reviews=[self._review(body, "2026-12-24T19:07:39Z", head)],
+        )
+        row = self._status_row(pr)
+        self.assertEqual(row["review_verdict"], "CHANGES_REQUESTED")
+        self.assertEqual(row["review_verdict_sha"], head[:8])
+        self.assertEqual(row["review_verdict_head"], "current")
+        self.assertFalse(row["ready"])
+        self.assertIn("changes requested", row["reasons"])
 
     def test_status_blocks_on_verdict_prefix_changes_requested(self) -> None:
         # agents#975 wrote the verdict as "**Verdict: request changes**" and the
@@ -10994,7 +11798,8 @@ class WebUiFollowTests(unittest.TestCase):
         self.html = web.INDEX_HTML
 
     def test_transcript_follows_new_output(self) -> None:
-        self.assertIn('id="d-follow"', self.html)
+        self.assertIn('id="run-progress"', self.html)
+        self.assertIn('id="transcript"', self.html)
         self.assertIn("function setFollow(", self.html)
         self.assertIn("if (added && state.follow)", self.html)
         self.assertIn("initFollow();", self.html)
@@ -11002,7 +11807,7 @@ class WebUiFollowTests(unittest.TestCase):
     def test_finished_run_never_steals_the_transcript(self) -> None:
         # Human decision 2026-11-21: only a click changes the watched run.
         self.assertNotIn("followActiveRun", self.html)
-        self.assertIn("function renderAttention(", self.html)
+        self.assertIn("function syncFollowSubject(", self.html)
         self.assertIn("function restoreSelection(", self.html)
 
     def test_inbox_filters_are_status_only(self) -> None:
@@ -11022,10 +11827,13 @@ class WebUiFollowTests(unittest.TestCase):
         self.assertIn('"/dismiss"', self.html)
         self.assertIn("Dismiss", self.html)
 
-    def test_run_detail_renders_structured_result(self) -> None:
-        self.assertIn('id="d-result"', self.html)
-        self.assertIn("function renderResult(", self.html)
-        self.assertIn("renderResult(run);", self.html)
+    def test_result_panel_and_structured_card_are_retired(self) -> None:
+        # The Result dock panel was removed; its needs-input answer form now
+        # lives in Send work's Respond tab.
+        self.assertNotIn('id="d-result"', self.html)
+        self.assertNotIn("function renderResult(", self.html)
+        self.assertIn('id="compose-pane-respond"', self.html)
+        self.assertIn("function answerFormElement(", self.html)
 
 
 if __name__ == "__main__":
@@ -11461,6 +12269,119 @@ class IntentClaimsMigrationTests(unittest.TestCase):
             self.assertEqual(
                 db.SCHEMA_VERSION, conn.execute("PRAGMA user_version").fetchone()[0]
             )
+            conn.close()
+
+    def test_migrate_rebuilds_dispatch_aliases_with_cascade(self) -> None:
+        """Old databases kept dispatch_aliases without ON DELETE CASCADE."""
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = db.connect(Path(tmp) / "old.sqlite")
+            db.init_db(conn)
+            now = db.iso()
+            conn.execute(
+                "INSERT INTO messages(id, root_id, sender, recipient, type, subject, created_at, updated_at) "
+                "VALUES ('msg_old', 'msg_old', 'human', 'main', 'task', 'old', ?, ?)",
+                (now, now),
+            )
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("DROP TABLE dispatch_aliases")
+            conn.execute(
+                "CREATE TABLE dispatch_aliases ("
+                "key TEXT PRIMARY KEY, "
+                "message_id TEXT NOT NULL REFERENCES messages(id), "
+                "created_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO dispatch_aliases(key, message_id, created_at) VALUES ('scope:old', 'msg_old', ?)",
+                (now,),
+            )
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA user_version = 10")
+
+            db.init_db(conn, fast=True)
+
+            fks = conn.execute("PRAGMA foreign_key_list(dispatch_aliases)").fetchall()
+            self.assertEqual(
+                [(row["table"], row["from"], row["on_delete"]) for row in fks],
+                [("messages", "message_id", "CASCADE")],
+            )
+            self.assertEqual(
+                conn.execute("SELECT key FROM dispatch_aliases").fetchall()[0]["key"],
+                "scope:old",
+            )
+            conn.execute("DELETE FROM messages WHERE id = 'msg_old'")
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM dispatch_aliases").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.SCHEMA_VERSION, conn.execute("PRAGMA user_version").fetchone()[0]
+            )
+            conn.close()
+
+
+class ReviewedCompletionRepairTests(unittest.TestCase):
+    """The migration restores the finish time overwritten by old acknowledgements."""
+
+    def test_migration_restores_original_completion_time_for_reviewed_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = db.connect(Path(tmp) / "old.sqlite")
+            db.init_db(conn)
+
+            def add_message(ident: str, state: str, completed_at: str) -> None:
+                conn.execute(
+                    "INSERT INTO messages"
+                    " (id, root_id, sender, recipient, type, subject, state,"
+                    "  created_at, updated_at, completed_at)"
+                    " VALUES (?, ?, 'agent', 'main', 'report', ?, ?,"
+                    "         '2026-12-24T09:00:00Z', ?, ?)",
+                    (ident, ident, ident, state, completed_at, completed_at),
+                )
+
+            def add_audit(ts: str, action: str, target: str) -> None:
+                conn.execute(
+                    "INSERT INTO audit (ts, actor, action, target)"
+                    " VALUES (?, 'supervisor', ?, ?)",
+                    (ts, action, target),
+                )
+
+            add_message("msg_acked", "done", "2026-12-24T12:00:00Z")
+            add_audit("2026-12-24T10:00:00Z", "message.user_review", "msg_acked")
+            add_audit("2026-12-24T12:00:00Z", "message.reviewed", "msg_acked")
+            # Older row with no user_review audit: fall back to the run end.
+            add_message("msg_run", "done", "2026-12-24T12:30:00Z")
+            add_audit("2026-12-24T12:30:00Z", "message.reviewed", "msg_run")
+            conn.execute(
+                "INSERT INTO runs (id, message_id, agent, status, started_at, ended_at)"
+                " VALUES ('run_1', 'msg_run', 'main', 'completed', ?, ?)",
+                ("2026-12-24T10:40:00Z", "2026-12-24T10:45:00Z"),
+            )
+            # A row reviewed then requeued and finished again keeps its new time.
+            add_message("msg_rerun", "done", "2026-12-24T14:00:00Z")
+            add_audit("2026-12-24T08:00:00Z", "message.user_review", "msg_rerun")
+            add_audit("2026-12-24T08:30:00Z", "message.reviewed", "msg_rerun")
+            add_audit("2026-12-24T13:00:00Z", "message.requeued", "msg_rerun")
+            add_audit("2026-12-24T14:00:00Z", "message.done", "msg_rerun")
+            add_message("msg_untouched", "done", "2026-12-24T11:00:00Z")
+
+            conn.execute("PRAGMA user_version = 12")
+            conn.commit()
+            db.init_db(conn, fast=True)
+            self.assertEqual(
+                db.SCHEMA_VERSION, conn.execute("PRAGMA user_version").fetchone()[0]
+            )
+
+            def completed(ident: str):
+                return conn.execute(
+                    "SELECT completed_at FROM messages WHERE id = ?", (ident,)
+                ).fetchone()["completed_at"]
+
+            self.assertEqual(completed("msg_acked"), "2026-12-24T10:00:00Z")
+            self.assertEqual(completed("msg_run"), "2026-12-24T10:45:00Z")
+            self.assertEqual(completed("msg_rerun"), "2026-12-24T14:00:00Z")
+            self.assertEqual(completed("msg_untouched"), "2026-12-24T11:00:00Z")
+            # Re-running the migration is a no-op for already repaired rows.
+            db.init_db(conn)
+            self.assertEqual(completed("msg_acked"), "2026-12-24T10:00:00Z")
+            self.assertEqual(completed("msg_run"), "2026-12-24T10:45:00Z")
             conn.close()
 
 
@@ -12019,13 +12940,13 @@ class RestartTests(OrgTestCase):
         try:
             restart.request(self.settings, "test")
             supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
+            self.assertTrue(supervisor._restart_if_requested(self.conn))
             self.assertFalse(supervisor._stop.is_set())
             self.assertTrue((self.settings.runtime_dir / restart.REQUEST_FILE).exists())
         finally:
             supervisor.close()
 
-    def test_supervisor_honors_request_starved_past_deadline(self) -> None:
+    def test_supervisor_forces_stop_after_bounded_restart_grace(self) -> None:
         supervisor = Supervisor(self.settings, self.org)
         try:
             path = restart.request(self.settings, "stale build", by="ops")
@@ -12034,83 +12955,55 @@ class RestartTests(OrgTestCase):
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 901)
             )
             path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+            # The old idle-starvation cap is gone: a queued restart is bounded
+            # by stop_policy.restart_grace_seconds (default 120s), so a request
+            # older than the grace forces the graceful stop instead of waiting
+            # indefinitely for natural task completion.
+            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "120"
             supervisor._active = 1
+            stderr = io.StringIO()
+            with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch.object(
+                runner, "terminate_process"
+            ) as terminate, mock.patch("sys.stderr", stderr):
+                self.assertTrue(supervisor._restart_if_requested(self.conn))
+            terminate.assert_not_called()
+            self.assertTrue(supervisor._stop.is_set())
+            self.assertTrue(supervisor.respawn_requested)
+            self.assertFalse(path.exists())
+            self.assertIn("restart grace", stderr.getvalue())
+            self.assertNotIn("starved ", stderr.getvalue())
+        finally:
+            supervisor.close()
+
+    def test_supervisor_honors_request_once_active_runs_finish(self) -> None:
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            path = restart.request(self.settings, "stale build", by="ops")
+            supervisor._active = 1
+            self.assertTrue(supervisor._restart_if_requested(self.conn))
+            self.assertFalse(supervisor._stop.is_set())
+            self.assertTrue(path.exists())
+            # the last active run ended normally: consume and let the daemon exit
+            supervisor._active = 0
             stderr = io.StringIO()
             with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch(
                 "sys.stderr", stderr
             ):
-                supervisor._restart_if_requested(self.conn)
-            # honored despite the active run: consumed and dispatch stopped
+                self.assertTrue(supervisor._restart_if_requested(self.conn))
             self.assertTrue(supervisor._stop.is_set())
+            self.assertTrue(supervisor.respawn_requested)
             self.assertFalse(path.exists())
-            self.assertIn("starved ", stderr.getvalue())
-            self.assertIn("with 1 run(s) active", stderr.getvalue())
+            self.assertRegex(stderr.getvalue(), r"pending \d+s")
         finally:
             supervisor.close()
 
-    def test_supervisor_default_starve_is_900_seconds(self) -> None:
+    def test_dispatch_claims_nothing_while_restart_pending(self) -> None:
         supervisor = Supervisor(self.settings, self.org)
         try:
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            # inside the default: a 301 s old request must still be deferred
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 301)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
-        finally:
-            supervisor.close()
-
-    def test_supervisor_starve_env_override_wins(self) -> None:
-        supervisor = Supervisor(self.settings, self.org)
-        try:
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "1200"
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 601)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            # 601 s is past the 900 s default but inside an explicit 1200 s
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
-
-            path.unlink()
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "120"
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 121)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            with mock.patch.object(restart, "managed_unit", return_value=None):
-                supervisor._restart_if_requested(self.conn)
-            # honored well before the default: the env value wins
-            self.assertTrue(supervisor._stop.is_set())
-            self.assertFalse(path.exists())
-        finally:
-            supervisor.close()
-
-    def test_supervisor_defers_starve_escape_when_disabled(self) -> None:
-        supervisor = Supervisor(self.settings, self.org)
-        try:
-            self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "0"
-            path = restart.request(self.settings, "stale build", by="ops")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["requested_at"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)
-            )
-            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-            supervisor._active = 1
-            supervisor._restart_if_requested(self.conn)
-            self.assertFalse(supervisor._stop.is_set())
-            self.assertTrue(path.exists())
+            restart.request(self.settings, "stale build", by="ops")
+            with mock.patch.object(inbox, "claim") as claim:
+                self.assertEqual(0, supervisor.dispatch(self.conn))
+            claim.assert_not_called()
         finally:
             supervisor.close()
 
@@ -13069,12 +13962,18 @@ class SelfImprovementBacklogTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), self.SAMPLE)
 
     def test_add_appends_one_row_and_preserves_the_rest(self) -> None:
-        updated = backlog.add_item(self.SAMPLE, "SI-009", "tooling", "surface failed runs", "S")
+        updated = backlog.add_item(
+            self.SAMPLE, "SI-009", "tooling",
+            "surface failed runs docs/behaviour-contract.md §6", "S",
+        )
         before = self.SAMPLE.splitlines()
         after = updated.splitlines()
         self.assertEqual(len(after), len(before) + 1)
         self.assertEqual(after[:8], before[:8])
-        self.assertEqual(after[9], "| SI-009 | tooling | surface failed runs | S | ready |  |")
+        self.assertEqual(
+            after[9],
+            "| SI-009 | tooling | surface failed runs docs/behaviour-contract.md §6 | S | ready |  |",
+        )
         self.assertEqual(after[10:], before[9:])
         added = [item for item in backlog.parse(updated) if item["id"] == "SI-009"][0]
         self.assertEqual((added["state"], added["size"], added["notes"]), ("ready", "S", ""))
@@ -13086,7 +13985,10 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         self.assertIn("already exists", str(caught.exception))
 
     def test_add_gate_and_bad_values(self) -> None:
-        gated = backlog.add_item(self.SAMPLE, "SI-010", "comms", "loopback", "S", gate="2026-12-01")
+        gated = backlog.add_item(
+            self.SAMPLE, "SI-010", "comms", "loopback", "S", gate="2026-12-01",
+            note="docs/behaviour-contract.md §6",
+        )
         row = [item for item in backlog.parse(gated) if item["id"] == "SI-010"][0]
         self.assertEqual((row["state"], row["status"]), ("gated", "gated 2026-12-01"))
         self.assertEqual(backlog.next_ready(backlog.parse(gated))["id"], "SI-002")
@@ -13103,7 +14005,9 @@ class SelfImprovementBacklogTests(unittest.TestCase):
 
     def test_add_keeps_crlf(self) -> None:
         source = self.SAMPLE.replace("\n", "\r\n")
-        updated = backlog.add_item(source, "SI-009", "tooling", "runs", "S")
+        updated = backlog.add_item(
+            source, "SI-009", "tooling", "runs", "S", note="docs/behaviour-contract.md §6"
+        )
         self.assertEqual(updated.count("\r\n"), source.count("\r\n") + 1)
 
     def test_cli_add_then_list_round_trip(self) -> None:
@@ -13113,14 +14017,17 @@ class SelfImprovementBacklogTests(unittest.TestCase):
             path.write_text(self.SAMPLE, encoding="utf-8")
             add_args = argparse.Namespace(
                 home=tmp, file=None, id="SI-009", area="tooling", item="surface failed runs",
-                size="S", gate=None, note="review 2026-11-19", json=True,
+                size="S", gate=None,
+                note="review 2026-11-19; docs/behaviour-contract.md §6", json=True,
             )
             buffer = io.StringIO()
             with mock.patch("sys.stdout", buffer):
                 self.assertEqual(cli.cmd_backlog_add(add_args), 0)
             payload = json.loads(buffer.getvalue())
             self.assertEqual((payload["item"]["id"], payload["item"]["state"]), ("SI-009", "ready"))
-            self.assertEqual(payload["item"]["notes"], "review 2026-11-19")
+            self.assertEqual(
+                payload["item"]["notes"], "review 2026-11-19; docs/behaviour-contract.md §6"
+            )
 
             list_args = argparse.Namespace(home=tmp, file=None, status="ready", format="json", json=True)
             buffer = io.StringIO()
@@ -13153,11 +14060,11 @@ class SelfImprovementBacklogTests(unittest.TestCase):
 
 | ID | Area | Item | Size | Status | Notes |
 |---|---|---|---|---|---|
-| SI-101 | tooling | merged while running | S | in_progress | PR #12 merged 2026-11-20 |
-| SI-102 | tooling | still running | S | in_progress | PR #13 open |
-| SI-103 | tooling | no ref | S | in_progress | no ticket yet |
-| SI-104 | tooling | superseded ready row | S | ready | PR #14 already landed |
-| SI-105 | tooling | live ready row | S | ready | #15 under review |
+| SI-101 | tooling | merged while running | S | in_progress | PR #12 merged 2026-11-20; docs/behaviour-contract.md §8 |
+| SI-102 | tooling | still running | S | in_progress | PR #13 open; docs/behaviour-contract.md §8 |
+| SI-103 | tooling | no ref | S | in_progress | no ticket yet; docs/behaviour-contract.md §8 |
+| SI-104 | tooling | superseded ready row | S | ready | PR #14 already landed; docs/behaviour-contract.md §8 |
+| SI-105 | tooling | live ready row | S | ready | #15 under review; docs/behaviour-contract.md §8 |
 | SI-106 | tooling | done row | S | done 2026-11-20 | PR #16 merged |
 
 ## Other
@@ -13291,7 +14198,8 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         parser = cli.build_parser()
         before = parser.parse_args(["backlog", "--file", "custom.md", "list"])
         self.assertEqual(before.file, "custom.md")
-        self.assertEqual((before.status, before.format, before.json), (None, "table", False))
+        # format is resolved to table at render time (None keeps concise default active)
+        self.assertEqual((before.status, before.format, before.json), (None, None, False))
         filtered = parser.parse_args(["backlog", "--status", "done", "list"])
         self.assertEqual(filtered.status, "done")
         json_first = parser.parse_args(["backlog", "--json", "list"])
@@ -15428,6 +16336,27 @@ class JournalDigestTests(OrgTestCase):
             conn.close()
             supervisor.close()
 
+    def test_supervisor_garden_surfaces_warnings_as_an_alert(self) -> None:
+        shared = self.home / "shared" / "memory" / "facts.md"
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_bytes(b"x" * (memory.FACTS_WARN_BYTES + 1))
+        supervisor = Supervisor(self.settings, self.org)
+        conn = supervisor.bootstrap()
+        try:
+            with mock.patch.object(notifier, "alert_once") as alert:
+                report = supervisor._garden_if_due(conn)
+
+            self.assertTrue(report["warnings"])
+            alert.assert_called_once()
+            args, kwargs = alert.call_args
+            self.assertIn("memory-warnings:facts_bytes", args[1])
+            self.assertIn("memory garden warnings", args[2])
+            self.assertIn(str(shared), args[3])
+            self.assertIs(kwargs.get("conn"), conn)
+        finally:
+            conn.close()
+            supervisor.close()
+
 
 class SchemaVersionMigrationTests(unittest.TestCase):
     def test_fast_init_migrates_an_existing_database(self):
@@ -16913,8 +17842,12 @@ class ProjectScopeRecoveryTests(OrgTestCase):
         os.chdir(elsewhere)
         try:
             self.assertTrue(project_scope.is_org_repo(org, "agents"))
+            self.assertEqual(
+                project_scope.infer_project(org, subject="Qwarkster/agents docs"),
+                "agents",
+            )
             self.assertIsNone(
-                project_scope.infer_project(org, subject="Qwarkster/agents docs")
+                project_scope.infer_project(org, subject="restart the agents daemon")
             )
             self.assertEqual(
                 project_scope.infer_project(
@@ -16958,8 +17891,10 @@ class ProjectScopeRecoveryTests(OrgTestCase):
             org=org,
         )
         row = self.message_row(message_id)
-        self.assertIsNone(row["project"])
-        self.assertNotIn("project_source", json.loads(row["refs_json"]))
+        self.assertEqual(row["project"], "agents")
+        self.assertEqual(
+            json.loads(row["refs_json"])["project_source"], "inferred"
+        )
         claimed = inbox.claim(self.conn, "ops", settings.lease_seconds)
         self.assertEqual(claimed["id"], message_id)
         prompts: list[str] = []
@@ -17051,6 +17986,43 @@ class ProjectScopeRecoveryTests(OrgTestCase):
             "SELECT COUNT(*) AS n FROM audit WHERE action = 'run.checkout_missing'"
         ).fetchone()
         self.assertEqual(audit["n"], 0)
+
+
+    def test_incidental_project_mention_does_not_steal_the_org_repo(self) -> None:
+        _root, source = self._org_root()
+        org = Org(
+            agents={"main": self.agent},
+            projects={
+                "agents": ProjectConfig(
+                    slug="agents", repo="Qwarkster/agents", path="../agents"
+                ),
+                "raspberry": ProjectConfig(
+                    slug="raspberry", repo="Qwarkster/raspberry", path="../raspberry"
+                ),
+            },
+            schedules=[],
+            defaults={},
+            source=source,
+        )
+        self.assertIsNone(
+            project_scope.infer_project(
+                org,
+                subject="Track 4 soak verdict",
+                body="PR #1617 (58bbb5e, raspberry project)",
+            )
+        )
+        self.assertEqual(
+            project_scope.infer_project(
+                org,
+                subject="Track 4 soak verdict",
+                body="explained by merged PR Qwarkster/agents#1617 (raspberry project)",
+            ),
+            "agents",
+        )
+        self.assertEqual(
+            project_scope.infer_project(org, subject="fix projects/raspberry/x.py"),
+            "raspberry",
+        )
 
 
 class CheckpointRecoveryTests(OrgTestCase):

@@ -52,14 +52,37 @@ def _cleanup(directory: Path) -> None:
             pass
 
 
+def _schedules(org_path: Path) -> list[dict]:
+    """Schedule specs from the sibling store, else the legacy inline block."""
+    override = (os.environ.get("AGENTS_SCHEDULES_CONFIG") or "").strip()
+    store = Path(override).expanduser() if override else org_path.with_name("schedules.json")
+    for path in (store, org_path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if path == store:
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+            if isinstance(data, dict) and isinstance(data.get("schedules"), list):
+                return [item for item in data["schedules"] if isinstance(item, dict)]
+            continue
+        if isinstance(data, dict) and isinstance(data.get("schedules"), list):
+            return [item for item in data["schedules"] if isinstance(item, dict)]
+    return []
+
+
 def _schedule_headroom(schedule_id: str | None) -> dict | None:
-    """Remaining token headroom for the schedule that fired this run."""
+    """Remaining token headroom for the schedule that fired this run.
+
+    Reads the schedule store next to ``org.json`` (legacy inline fallback).
+    """
     if not schedule_id:
         return None
     try:
-        data = json.loads((ROOT / "system" / "config" / "org.json").read_text(encoding="utf-8"))
+        org_path = ROOT / "system" / "config" / "org.json"
         spec = next(
-            (item for item in data.get("schedules") or [] if item.get("id") == schedule_id),
+            (item for item in _schedules(org_path) if item.get("id") == schedule_id),
             None,
         )
         if not spec:

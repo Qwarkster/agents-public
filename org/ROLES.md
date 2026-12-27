@@ -117,7 +117,8 @@ lane health only.
     `tool_guards` block). Neither check is a server-side control — a merge started by
     any other path still needs the branch-protection proposal in `system/GUARDS.md` ("Merge
     gate") to be enforced by GitHub.
-11. **Site deploy/restart**: only `pm` queues it, from its PR triage tick. Contributors
+11. **Site deploy/restart**: only `pm` queues it, from a `pm` triage step (its scheduled
+    PR triage tick or a PR-submission-triggered step). Contributors
     report a stale deployment to `pm`; they never open an `ops` deploy task themselves.
     UpstreamApp production deploy request/approval/execution belongs to `office`, which is
     the site that owns `example-org/UpstreamApp` and its production deploy (see site scope
@@ -138,14 +139,20 @@ lane health only.
     `home` is permitted; existing tasks are not changed or interrupted (2026-12-21
     human directive, `msg_179788129864738e124`;
     `upstreamapp.dev-both-sites-office-hours`).
-    `upstream-app` is site `office` (production deploy and merge authority to `nextdev`)
-    and `upstream-app-home` is site `home` (`/home/user/projects/UpstreamApp`). Home agents
+    `upstream-app` is site `office` (production deploy authority and, outside the closure
+    exception below, PR merge authority to `nextdev`) and `upstream-app-home` is site
+    `home` (`/home/user/projects/UpstreamApp`). Home agents
     (`main`, `ops`, `implementer`, `reviewer`, `generalist`) may run the home instance's
     local setup and tests against home Postgres outside business hours, and exercise the
     separate home production-like test instance on `7001` (test-only; live integrations
     off/mocked), but not the office production/AccountingService/UpstreamService paths;
     `upstream-app-home` has `pr_triage: false`, so home `pm` does not triage or merge
-    UpstreamApp PRs. The 2026-11-23 office-only test/no-home paragraphs are superseded.
+    UpstreamApp PRs, except during the 2026-12-23 office closure handoff
+    (`msg_17980365864835d08da`): through 2027-01-04 08:00 America/New_York the entry has
+    `pr_triage: true` with no `exclusive_window`, and home `pm` owns UpstreamApp PR triage
+    and merges to `nextdev`; office retains production deploy authority, and the reopen
+    switch at 2027-01-04T13:00Z restores office triage/merge. The 2026-11-23 office-only
+    test/no-home paragraphs are superseded.
     Syntax and slot economics: [`CAPACITY-QUEUE-TESTING.md`](CAPACITY-QUEUE-TESTING.md);
     the waiting/handoff mechanism is `ops` territory (`agentsctl test request`).
 13. **Location boundary**: a project's deliverable work is owned by exactly one site,
@@ -266,8 +273,9 @@ America/New_York, `locations.office.window` in `system/config/org.json`, per
 new UpstreamApp work during the window, and existing tasks are not changed or
 interrupted. Outside business hours `home` is permitted to develop
 `upstream-app-home` (`example-org/UpstreamApp`, `/home/user/projects/UpstreamApp`, site
-`home`, lead `pm`, `pr_triage: false`), with local setup and tests against home
-Postgres. The home site also runs a separate production-like test instance on port
+`home`, lead `pm`, `pr_triage: false` outside the office closure window), with local
+setup and tests against home Postgres. The home site also runs a separate
+production-like test instance on port
 `7001` under a home systemd user service with a release-layout deploy process, to
 test the production deployment before office: it is seeded once from an office
 `app_production` snapshot plus the matching production `db/encryption.key`
@@ -277,17 +285,22 @@ outbound integrations (AccountingService live push/refresh, SMTP/email, Shipping
 UpstreamService API live, file-index/NAS crons) off/mocked, and never overwrites the DEV
 `app_development` DB or its encryption key. It is test-only, never office
 production truth; home `ops` owns its prod-test deploy/restore tasks. The office entry
-`upstream-app` remains the site `office` production instance, the production deploy
-authority and the PR merge authority to `nextdev` (which auto-deploys); home `pm`
-does not merge UpstreamApp PRs. Home changes are branch/PR: a home author opens a PR
-against `nextdev` and `office` `pm` merges it; home then pulls `origin/nextdev` to
-stay in sync, as with `agents`. DB sync is one-way office→home snapshots only and
-request-only (never automatic): office is the source of truth, home never writes the
-office DB, and DB dumps, keys and secrets are never committed to git. Home disables
-and documents the office-network integrations (UpstreamService/Upstream API, AccountingService, ShippingClient,
-ShippingService, SMTP, shared drives) for its instances. `upstream-app-home` has
-`pr_triage: false`, so a home PR-triage tick never scans it; `office` `pm` handles
-UpstreamApp PRs. Shared memory records the decision as
+`upstream-app` remains the site `office` production instance and the production deploy
+authority; outside the closure exception below it is also the PR merge authority to
+`nextdev` (which auto-deploys) and home `pm` does not merge UpstreamApp PRs. Home
+changes are branch/PR: a home author opens a PR against `nextdev` and `office` `pm`
+merges it; home then pulls `origin/nextdev` to stay in sync, as with `agents`. DB sync
+is one-way office→home snapshots only and request-only (never automatic): office is the
+source of truth, home never writes the office DB, and DB dumps, keys and secrets are
+never committed to git. Home disables and documents the office-network integrations
+(UpstreamService/Upstream API, AccountingService, ShippingClient, ShippingService, SMTP,
+shared drives) for its instances. `upstream-app-home` has `pr_triage: false`, so a home
+PR-triage tick never scans it and `office` `pm` handles UpstreamApp PRs — except during
+the 2026-12-23 office closure handoff (`msg_17980365864835d08da`): through 2027-01-04
+08:00 America/New_York `upstream-app-home` has `pr_triage: true`, no `exclusive_window`,
+and home `pm` owns UpstreamApp PR triage and merges to `nextdev` while office keeps
+production deploy authority; the reopen switch at 2027-01-04T13:00Z restores office
+triage/merge. Shared memory records the decision as
 `decision.upstream-app-home-2026-12-19` (amended by
 `upstreamapp.dev-both-sites-office-hours` and `decision.upstream-app-home-prod-test-2026-12-21`),
 citing `msg_17976955020881474d7`, `msg_1797876102044d112ad`,
@@ -295,8 +308,8 @@ citing `msg_17976955020881474d7`, `msg_1797876102044d112ad`,
 
 | Site | Owns | Local `agents` checkout |
 |---|---|---|
-| `home` | The `Qwarkster/agents` org repo, the `agents`, `creators`, `circuits`, `snake` and `showcase` projects, and `upstream-app-home` (`example-org/UpstreamApp`, home development checkout for work outside business hours and separate production-like test instance on `7001`, test-only; `pr_triage: false`) | Full development and merge site for them; UpstreamApp development also at office, exclusive there during business hours for new work (home agents not assigned new UpstreamApp work in the window; existing tasks unchanged); home `ops` owns the home prod-test deploy/restore and snapshot restore steps. |
-| `office` | `upstream-app` (`example-org/UpstreamApp`, all new development during business hours (exclusive), production instance, production deploy authority, PR merge authority to `nextdev`), `showcase-local` (`example-org/showcase`, maintenance scope) | Install/maintenance only: running `./agentsctl`, `update`, metrics and the local panel. Not a development checkout for the `agents` repo; new UpstreamApp work during business hours happens in the UpstreamApp checkout. |
+| `home` | The `Qwarkster/agents` org repo, the `agents`, `creators`, `circuits`, `snake` and `showcase` projects, and `upstream-app-home` (`example-org/UpstreamApp`, home development checkout for work outside business hours and separate production-like test instance on `7001`, test-only; `pr_triage: true`, no `exclusive_window`, home `pm` owns triage and merges to `nextdev` through the 2026-12-23 office closure handoff ending 2027-01-04 08:00 America/New_York, reopen switch 2027-01-04T13:00Z; `pr_triage: false` otherwise) | Full development and merge site for them; UpstreamApp development also at office, exclusive there during business hours for new work (home agents not assigned new UpstreamApp work in the window; existing tasks unchanged); home `ops` owns the home prod-test deploy/restore and snapshot restore steps. |
+| `office` | `upstream-app` (`example-org/UpstreamApp`, all new development during business hours (exclusive), production instance, production deploy authority, PR merge authority to `nextdev` outside the 2026-12-23 office closure handoff), `showcase-local` (`example-org/showcase`, maintenance scope) | Install/maintenance only: running `./agentsctl`, `update`, metrics and the local panel. Not a development checkout for the `agents` repo; new UpstreamApp work during business hours happens in the UpstreamApp checkout. |
 
 - **Office's local `agents` checkout is not a project site.** Any agents-repo feature, fix
   or doc change — including changes to `org/ROLES.md` and `org/WORKFLOWS.md` — is
@@ -315,12 +328,15 @@ citing `msg_17976955020881474d7`, `msg_1797876102044d112ad`,
 ## Deploy and restart routing
 
 Post-merge deploy/restart of a **site** (for example the `:8787` agentsctl panel on
-`home` or `office`) has exactly one **agent** dispatcher: `pm`. During its PR triage tick
-`pm` queues one `ops` task per merged deployable change, naming the **project**, the
+`home` or `office`) has exactly one **agent** dispatcher: `pm`. During a `pm` triage step
+(its scheduled PR triage tick or a PR-submission-triggered step) `pm` queues one `ops`
+task per merged deployable change, naming the **project**, the
 **site** and the **commit** to serve. That is the only agent-side path by which a site is
 deployed or restarted after a merge. **UpstreamApp production deploy belongs to `office`**:
 its deploy request, approval and execution follow the UpstreamApp project's own docs, and
-`office` `pm` merges to `nextdev`, which auto-deploys (2026-12-10 standing approval);
+`office` `pm` merges to `nextdev`, which auto-deploys (2026-12-10 standing approval),
+except during the 2026-12-23 office closure handoff when home `pm` merges to `nextdev`
+(through 2027-01-04 08:00 America/New_York; reopen switch 2027-01-04T13:00Z);
 the home `upstream-app-home` instance is a development checkout, not the office production
 deploy target. Its separate production-like test instance on `7001` is deployed and
 restored by home `ops` only (home systemd user service, release-layout deploy process,
@@ -346,8 +362,12 @@ deploy conditions are authoritative in `example-org/UpstreamApp` `docs/deploy-co
 and are not restated in the agents system. No `home` role — `pm` included — queues,
 approves or executes the office production UpstreamApp deploy; a home-side office
 production deploy request is routed to the `office` owner. Home runs `upstream-app-home`
-(site `home`, `pr_triage: false`, `/home/user/projects/UpstreamApp`) for home development
-and local tests, never office production. The home site separately runs a
+(site `home`, `pr_triage: false` outside the 2026-12-23 office closure handoff,
+`/home/user/projects/UpstreamApp`) for home development and local tests, never office
+production; during the closure handoff (through 2027-01-04 08:00 America/New_York) home
+`pm` owns UpstreamApp PR triage and merges to `nextdev` with `pr_triage: true` and no
+`exclusive_window`, office keeps production deploy authority, and the reopen switch at
+2027-01-04T13:00Z restores office triage/merge. The home site separately runs a
 production-like test instance on `7001` under a home systemd user service with a
 release-layout deploy process, test-only and seeded once from an office
 `app_production` snapshot plus matching production `db/encryption.key` requested from

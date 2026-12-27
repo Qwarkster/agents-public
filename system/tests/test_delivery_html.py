@@ -132,6 +132,79 @@ class DeliveryHtmlTests(unittest.TestCase):
         self.assertEqual(message["Message-ID"], item.message_id)
         self.assertEqual(message["X-Agents-Agent"], "ops")
 
+    def test_outbox_notification_renders_structured_question_and_recommendation(self) -> None:
+        body = notifier.run_report(
+            agent="ops",
+            status="needs_input",
+            subject="queue contract",
+            summary="Need the JSON shape confirmed.",
+            questions=["Which key carries the per-agent limit?"],
+            recommendation="Use the per-agent limit key.",
+            artifacts=[
+                {
+                    "type": "pr",
+                    "url": "https://github.com/Qwarkster/agents/pull/61",
+                    "description": "queue contract PR",
+                }
+            ],
+            message_id="msg_abc",
+            action="Reply to this email with the decision; it is routed back to the agent.",
+        )
+        parsed = notifier.parse_report(body)
+        self.assertEqual(parsed["summary"], "Need the JSON shape confirmed.")
+        self.assertEqual(parsed["questions"], ["Which key carries the per-agent limit?"])
+        self.assertEqual(parsed["recommendation"], "Use the per-agent limit key.")
+        self.assertEqual(
+            parsed["artifacts"],
+            [
+                {
+                    "type": "pr",
+                    "url": "https://github.com/Qwarkster/agents/pull/61",
+                    "description": "queue contract PR",
+                }
+            ],
+        )
+        self.assertEqual(
+            parsed["action"],
+            "Reply to this email with the decision; it is routed back to the agent.",
+        )
+        item = outbox.enqueue(
+            self.conn,
+            self.email_settings,
+            kind="notification",
+            agent="ops",
+            subject="ops: needs_input — queue contract",
+            body=body,
+            agent_message_id="msg_abc",
+        )
+        fake = FakeSMTP()
+        with mock.patch.object(outbox.smtplib, "SMTP", return_value=fake):
+            result = outbox.drain(self.conn, self.email_settings)
+
+        self.assertEqual(result["sent"], 1)
+        message = fake.sent[0]
+        text = message.get_payload()[0].get_content()
+        html = message.get_payload()[1].get_content()
+        self.assertIn("Which key carries the per-agent limit?", text)
+        self.assertIn("Use the per-agent limit key.", text)
+        self.assertIn("Needs your answer", html)
+        self.assertIn("Recommendation</div>", html)
+        self.assertIn("Which key carries the per-agent limit?", html)
+        self.assertIn("Use the per-agent limit key.", html)
+        self.assertIn("https://github.com/Qwarkster/agents/pull/61", html)
+        # Structured cards replace the raw run_report section headers in HTML.
+        self.assertNotIn("Questions:", html)
+        self.assertNotIn("Artifacts:", html)
+        self.assertEqual(message["Message-ID"], item.message_id)
+
+    def test_parse_report_keeps_plain_body_as_summary(self) -> None:
+        parsed = notifier.parse_report("just a plain reply\n\nsecond paragraph")
+        self.assertEqual(parsed["summary"], "just a plain reply\n\nsecond paragraph")
+        self.assertEqual(parsed["questions"], [])
+        self.assertEqual(parsed["recommendation"], "")
+        self.assertEqual(parsed["artifacts"], [])
+        self.assertEqual(parsed["action"], "")
+
     def test_outbox_attachment_keeps_html_alternative(self) -> None:
         source = self.home / "artwork.png"
         source.write_bytes(b"\x89PNG\r\n\x1a\n fake image")

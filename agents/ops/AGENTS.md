@@ -62,6 +62,13 @@ when you wrote it and is gone a second later is reported as a fabrication.
   check the citation resolves from a named ref with
   `gh api repos/<owner>/<repo>/contents/<path>?ref=<branch>`; a real file cited by a dead
   path is still a D5 defect.
+- A `type: branch` citation must resolve in the shared repo's refs or on origin
+  (`git show-ref --verify refs/heads/<branch>` or
+  `git ls-remote origin refs/heads/<branch>`). `./agentsctl worktree private` creates a
+  standalone clone under `agents/<agent>/worktrees/<task>`, so a branch that exists only
+  in that private worktree clone is invisible to the shared repo's refs and to origin —
+  never cite it. Cite the pushed branch or PR URL, the commit SHA, or the durable
+  `runtime/out/<run_id>/result.json` summary instead.
 - Ephemeral scratch paths (`$TMPDIR`, per-run work files) are not artifacts either;
   copy the evidence into the summary or a committed note.
 

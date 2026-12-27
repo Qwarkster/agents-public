@@ -5,7 +5,9 @@ any precondition is unmet the row stays ``queued`` but is not claimable, and
 ``status``/``ls``/``show`` name the blocker. ``inbox.claim`` sweeps gates before
 it selects a row, so a dependent is released by the same tick that observes its
 last prerequisite done - exactly once - and a dependent still blocked at its
-deadline becomes ``needs_input`` instead of hanging.
+deadline becomes ``needs_input`` instead of hanging. A ``msg:`` prerequisite
+that ended ``cancelled`` can never reach ``done``, so its dependent escalates
+immediately (next claim sweep) instead of waiting out its deadline.
 
 Precondition kinds::
 
@@ -115,6 +117,19 @@ def refs_of(row) -> dict:
         return raw
     loaded = db.loads(raw, {})
     return loaded if isinstance(loaded, dict) else {}
+
+
+def project_of(row) -> str | None:
+    """The message's project slug, or None when it is untagged."""
+    if isinstance(row, dict):
+        value = row.get("project")
+    else:
+        try:
+            value = row["project"]
+        except (IndexError, KeyError):
+            value = None
+    text = str(value or "").strip()
+    return None if text in {"", "-"} else text
 
 
 def deps_for(row) -> list[str]:
@@ -266,7 +281,8 @@ def anchor_auto_deadlines(
         # predecessor: with deps [A done, B pending] the dependent is still
         # blocked, and anchoring there would escalate it while B is live. One
         # evaluate per dep, then release = all done, broken = any failed.
-        results = [evaluate(conn, dep) for dep in deps_for(row)]
+        project = project_of(row)
+        results = [evaluate(conn, dep, project) for dep in deps_for(row)]
         if not results:
             continue
         released = all(result == "done" for result in results)
@@ -287,6 +303,32 @@ def _message_dep_id(dep: str) -> str:
     the prefix and made a live blocker look missing.
     """
     return dep[len("msg:"):] if dep.startswith("msg:") else dep
+
+
+def cancelled_msg_blockers(conn: sqlite3.Connection, row) -> list[str]:
+    """Direct ``msg:`` dependencies whose message ended ``cancelled``.
+
+    A cancelled prerequisite can never reach ``done``, so a gate on it has no
+    release path. The caller escalates the dependent immediately rather than
+    hiding that stall until ``gate_deadline``.
+    """
+    refs = refs_of(row)
+    deps = normalize_deps(refs.get(DEPS_KEY))
+    if not deps or refs.get(RELEASED_KEY):
+        return []
+    cancelled: list[str] = []
+    for dep in deps:
+        if not (dep.startswith("msg:") or dep.startswith("msg_")):
+            continue
+        try:
+            peer = conn.execute(
+                "SELECT state FROM messages WHERE id = ?", (_message_dep_id(dep),)
+            ).fetchone()
+        except sqlite3.Error:
+            continue
+        if peer is not None and peer["state"] == "cancelled":
+            cancelled.append(dep)
+    return cancelled
 
 
 def _message_dep_state(conn: sqlite3.Connection, dep: str) -> str:
@@ -327,11 +369,38 @@ def _gh(args: list[str], key: str) -> tuple[int, str, str] | None:
     return _GH_CACHE[key][1], _GH_CACHE[key][2], _GH_CACHE[key][3]
 
 
-def _evaluate_pr(dep: str) -> str:
+def _project_slug(project: str | None) -> str:
+    text = str(project or "").strip()
+    return "" if text == "-" else text
+
+
+def resolved_repos(deps: list[str], project: str | None = None) -> dict[str, str]:
+    """Repository each ``pr:`` dependency resolves to, for the audit trail."""
+    resolved: dict[str, str] = {}
+    for dep in deps:
+        match = PR_RE.match(dep)
+        if match is None:
+            continue
+        repo = match.group("repo")
+        if repo is None:
+            if _project_slug(project):
+                continue
+            repo = DEFAULT_REPO
+        resolved[dep] = repo
+    return resolved
+
+
+def _evaluate_pr(dep: str, project: str | None = None) -> str:
     match = PR_RE.match(dep)
     if match is None:
         return "unknown"
-    repo = match.group("repo") or DEFAULT_REPO
+    repo = match.group("repo")
+    if repo is None:
+        # A bare pr:<n> means the default repo. A project message must not
+        # guess: fail closed (unknown) until its deadline escalates it.
+        if _project_slug(project):
+            return "unknown"
+        repo = DEFAULT_REPO
     number = match.group("number")
     key = f"pr:{repo}#{number}"
     result = _gh(["pr", "view", number, "--repo", repo, "--json", "state"], key)
@@ -381,12 +450,18 @@ def _evaluate_approval(conn: sqlite3.Connection, key: str) -> str:
     return "done" if value.startswith("approved") else "pending"
 
 
-def evaluate(conn: sqlite3.Connection, dep: str) -> str:
-    """``done`` | ``failed`` | ``pending`` | ``unknown`` for one precondition."""
+def evaluate(
+    conn: sqlite3.Connection, dep: str, project: str | None = None
+) -> str:
+    """``done`` | ``failed`` | ``pending`` | ``unknown`` for one precondition.
+
+    ``project`` is the gating message's project; a bare ``pr:<n>`` on a project
+    message evaluates ``unknown`` (fail closed) instead of guessing the default repo.
+    """
     if dep.startswith("msg:") or dep.startswith("msg_"):
         return _message_dep_state(conn, dep)
     if PR_RE.match(dep):
-        return _evaluate_pr(dep)
+        return _evaluate_pr(dep, project)
     match = REPO_RE.match(dep)
     if match:
         return _evaluate_repo(match.group("repo"))
@@ -438,10 +513,23 @@ def verdict(conn: sqlite3.Connection, row, now: str | None = None) -> dict:
         return {"state": "none", "blockers": [], "results": {}, **base}
     if refs.get(RELEASED_KEY):
         return {"state": "released", "blockers": [], "results": {}, **base}
-    results = {dep: evaluate(conn, dep) for dep in deps}
+    project = project_of(row)
+    results = {dep: evaluate(conn, dep, project) for dep in deps}
     blockers = [dep for dep, result in results.items() if result != "done"]
     if not blockers:
         return {"state": "ready", "blockers": [], "results": results, **base}
+    cancelled = [dep for dep in deps if results.get(dep) == "failed"
+                 and dep in cancelled_msg_blockers(conn, row)]
+    if cancelled:
+        # A cancelled prerequisite never reaches ``done``: escalate promptly
+        # instead of holding the dependent until its gate deadline.
+        return {
+            "state": "escalate",
+            "blockers": blockers,
+            "results": results,
+            "cancelled": cancelled,
+            **base,
+        }
     try:
         now_dt = db.parse_iso(now) if isinstance(now, str) else (now or db.utcnow())
     except ValueError:
@@ -467,6 +555,13 @@ def describe(verdict_result: dict) -> str:
 
 
 def escalation_reason(verdict_result: dict) -> str:
+    cancelled = verdict_result.get("cancelled") or []
+    if cancelled:
+        return (
+            f"gated on {describe(verdict_result)}: prerequisite "
+            f"{', '.join(cancelled)} was cancelled and can never reach done; "
+            "a human must re-dispatch, ungate or cancel"
+        )
     return (
         f"gated on {describe(verdict_result)}: prerequisite not met by deadline "
         f"{verdict_result.get('deadline')}; a human must ungate, fix or cancel"
@@ -498,6 +593,7 @@ def terminal_blockers(
     deps = normalize_deps(refs.get(DEPS_KEY))
     if not deps or refs.get(RELEASED_KEY):
         return []
+    project = project_of(row)
     found: list[dict] = []
     for dep in deps:
         message_id = None
@@ -524,7 +620,7 @@ def terminal_blockers(
         elif PR_RE.match(dep) or REPO_RE.match(dep) or APPROVAL_RE.match(dep):
             if not evaluate_remote:
                 continue
-            evaluated = evaluate(conn, dep)
+            evaluated = evaluate(conn, dep, project)
             if evaluated == "failed":
                 reason = f"blocker {dep} resolved failed"
         else:
@@ -560,6 +656,7 @@ def _walk_terminal_blockers(
     deps = normalize_deps(refs.get(DEPS_KEY))
     if not deps or refs.get(RELEASED_KEY):
         return []
+    project = project_of(row)
     found: list[dict] = []
     for dep in deps:
         message_id = None
@@ -625,7 +722,7 @@ def _walk_terminal_blockers(
         elif PR_RE.match(dep) or REPO_RE.match(dep) or APPROVAL_RE.match(dep):
             if not evaluate_remote:
                 continue
-            evaluated = evaluate(conn, dep)
+            evaluated = evaluate(conn, dep, project)
             if evaluated == "failed":
                 reason = f"blocker {dep} resolved failed"
                 root, root_state, root_reason = dep, "failed", reason
@@ -842,7 +939,12 @@ def self_referential_pr_deps(deps: list[str], subject: str = "", body: str = "")
 
 
 def validate_deps(
-    conn: sqlite3.Connection, deps: list[str], *, subject: str = "", body: str = ""
+    conn: sqlite3.Connection,
+    deps: list[str],
+    *,
+    subject: str = "",
+    body: str = "",
+    project: str | None = None,
 ) -> list[str]:
     """Reject a gate that would otherwise wait until the deadline.
 
@@ -865,17 +967,28 @@ def validate_deps(
             "gate on the reviewer message (msg:<id>) and read the verdict in the merge "
             "run"
         )
+    project_slug = _project_slug(project)
     for dep in deps:
         if dep.startswith("msg:") or dep.startswith("msg_"):
             message_id = _message_dep_id(dep)
             row = conn.execute("SELECT id FROM messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
                 raise ValueError(f"depends_on names an unknown message: {dep}")
-        elif not (PR_RE.match(dep) or REPO_RE.match(dep) or APPROVAL_RE.match(dep)):
-            raise ValueError(
-                f"depends_on has an unknown precondition kind: {dep} "
-                "(use msg:<id>, pr:<n>, repo:<owner/name> or approval:<key>)"
-            )
+        else:
+            match = PR_RE.match(dep)
+            if match is not None:
+                if project_slug and not match.group("repo"):
+                    raise ValueError(
+                        f"depends_on names {dep} on a {project_slug} message: a bare "
+                        "pr:<n> resolves to the default repo Qwarkster/agents, not the "
+                        f"message's project. Use pr:<owner/repo>#{match.group('number')} "
+                        "(for example pr:Qwarkster/OT-Python#261)"
+                    )
+            elif not (REPO_RE.match(dep) or APPROVAL_RE.match(dep)):
+                raise ValueError(
+                    f"depends_on has an unknown precondition kind: {dep} "
+                    "(use msg:<id>, pr:<owner/repo>#<n>, repo:<owner/name> or approval:<key>)"
+                )
     return deps
 
 
@@ -912,6 +1025,10 @@ def override(conn: sqlite3.Connection, message_id: str, actor: str, reason: str)
         actor,
         "message.gate_override",
         row["id"],
-        {"reason": reason, "deps": deps},
+        {
+            "reason": reason,
+            "deps": deps,
+            "resolved": resolved_repos(deps, project_of(row)),
+        },
     )
     return {"id": row["id"], "released_at": released_at, "actor": actor, "deps": deps}

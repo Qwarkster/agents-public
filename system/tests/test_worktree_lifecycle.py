@@ -15,7 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentsctl import cleanup, db, runner, scheduler, worktree  # noqa: E402
 from agentsctl.config import AgentConfig, Org, ProjectConfig, Settings  # noqa: E402
-from agentsctl.worktree_lifecycle import JOB_NAME, run as lifecycle_run  # noqa: E402
+from agentsctl.worktree_lifecycle import (  # noqa: E402
+    JOB_NAME,
+    STALE_CACHE_HOURS,
+    prune_stale_build_caches,
+    run as lifecycle_run,
+)
 
 
 class LifecycleMixin:
@@ -292,6 +297,279 @@ class LifecycleScheduleTests(LifecycleMixin, unittest.TestCase):
             "SELECT COUNT(*) FROM audit WHERE action = 'worktree.lifecycle.sweep'"
         ).fetchone()
         self.assertEqual(row[0], 1)
+
+
+class PrivateCloneLifecycleTests(unittest.TestCase):
+    """Private clones under agents/<agent>/worktrees are swept from audit rows."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name) / "home"
+        self.home.mkdir()
+        self.repo = self.home
+        for command in (
+            ["git", "init", "-b", "main"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "init"],
+        ):
+            completed = subprocess.run(command, cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        (self.repo / ".gitignore").write_text("/target/\n", encoding="utf-8")
+        for command in (
+            ["git", "add", "-A"],
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "gitignore"],
+        ):
+            subprocess.run(command, cwd=self.repo, capture_output=True, text=True, check=True)
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.org = Org(
+            agents={"ops": AgentConfig(name="ops", role="Org infrastructure engineer")},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def _private_clone(self, task: str, *, unmerged: bool = False) -> tuple[Path, str]:
+        path = worktree.private_path(self.settings, "ops", task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        branch = f"agent/ops/{task}"
+        completed = subprocess.run(
+            ["git", "clone", "--no-hardlinks", "--single-branch", "-b", "main", str(self.repo), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        completed = subprocess.run(
+            ["git", "-C", str(path), "checkout", "-b", branch],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        if unmerged:
+            (path / "work.txt").write_text("unmerged\n", encoding="utf-8")
+            for command in (
+                ["git", "-C", str(path), "add", "-A"],
+                [
+                    "git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "commit", "-m", "unmerged work",
+                ],
+            ):
+                subprocess.run(command, capture_output=True, text=True, check=True)
+        return path, branch
+
+    def _private_message(
+        self,
+        mid: str,
+        state: str,
+        path: Path,
+        branch: str,
+        *,
+        minutes_ago: int = 120,
+        running: bool = False,
+    ) -> None:
+        stamp = db.iso(db.utcnow() - timedelta(minutes=minutes_ago))
+        refs = {"private_worktree": str(path), "private_worktree_branch": branch}
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, recipient, sender, type, subject, body, state,"
+            " project, worktree, branch, created_at, updated_at, completed_at, refs_json)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                mid, mid, "ops", "main", "task", "s", "", state, "agents",
+                None, None, stamp, stamp, stamp, db.dumps(refs),
+            ),
+        )
+        if running:
+            self.conn.execute(
+                "INSERT INTO runs(id, message_id, agent, status, started_at)"
+                " VALUES (?,?,?,'running',?)",
+                (f"run_{mid}", mid, "ops", stamp),
+            )
+        db.audit(
+            self.conn,
+            "ops",
+            "worktree.private",
+            f"run_{mid}",
+            {"path": str(path), "branch": branch, "message_id": mid},
+        )
+        self.conn.commit()
+
+    def test_private_clone_is_purged_queued_and_removed(self) -> None:
+        path, branch = self._private_clone("clean")
+        target = path / "target" / "debug"
+        target.mkdir(parents=True)
+        (target / "big.bin").write_bytes(b"x" * 2048)
+        self._private_message("msg-priv-clean", "done", path, branch)
+
+        report = worktree.sweep_completed(self.conn, self.settings, self.org)
+
+        self.assertEqual(report["considered"], 1)
+        self.assertEqual(report["purged"], 1)
+        self.assertEqual(report["purged_bytes"], 2048)
+        self.assertEqual(report["queued"], 1)
+        (item,) = cleanup.pending(self.settings)
+        self.assertEqual(item["path"], str(path))
+        self.assertEqual(item["repo"], str(self.repo))
+        self.assertTrue(item["delete_branch"])
+        self.assertTrue(item["expect_tip"])
+
+        drained = cleanup.drain(self.settings, self.conn)
+
+        self.assertEqual(drained["done"], 1)
+        self.assertFalse(path.exists())
+
+    def test_dirty_private_clone_keeps_changes_but_purges_build_output(self) -> None:
+        path, branch = self._private_clone("dirty")
+        target = path / "target"
+        target.mkdir(parents=True)
+        (target / "x.bin").write_bytes(b"x" * 1024)
+        (path / "scratch.txt").write_text("uncommitted work\n", encoding="utf-8")
+        self._private_message("msg-priv-dirty", "done", path, branch)
+
+        summary = lifecycle_run(self.conn, self.org, self.settings)
+
+        self.assertEqual(summary["dirty_kept"], 1)
+        self.assertEqual(summary["purged"], 1)
+        self.assertEqual(summary["purged_bytes"], 1024)
+        self.assertEqual(summary["queued"], 0)
+        self.assertTrue(path.exists())
+        self.assertFalse(target.exists())
+        self.assertEqual((path / "scratch.txt").read_text(encoding="utf-8"), "uncommitted work\n")
+
+    def test_dirty_private_clone_is_queued_with_patch_permission_when_enabled(self) -> None:
+        path, branch = self._private_clone("dirty-ok")
+        (path / "scratch.txt").write_text("uncommitted work\n", encoding="utf-8")
+        self._private_message("msg-priv-dirty-ok", "done", path, branch)
+
+        report = worktree.sweep_completed(
+            self.conn, self.settings, self.org, discard_dirty=True
+        )
+
+        self.assertEqual(report["queued"], 1)
+        (item,) = cleanup.pending(self.settings)
+        self.assertTrue(item["discard_dirty"])
+        drained = cleanup.drain(self.settings, self.conn)
+        self.assertEqual(drained["done"], 1)
+        self.assertFalse(path.exists())
+        finished = [entry for entry in cleanup.load(self.settings) if entry["status"] == "done"]
+        self.assertEqual(len(finished), 1)
+        self.assertTrue(Path(finished[0]["patch"]).exists())
+
+    def test_running_run_keeps_private_clone_live(self) -> None:
+        path, branch = self._private_clone("live")
+        target = path / "target"
+        target.mkdir(parents=True)
+        (target / "keep.bin").write_bytes(b"x" * 512)
+        self._private_message("msg-priv-live", "done", path, branch, running=True)
+
+        report = worktree.sweep_completed(self.conn, self.settings, self.org)
+
+        self.assertEqual(report["considered"], 0)
+        self.assertEqual(report["live_skipped"], 1)
+        self.assertEqual(cleanup.pending(self.settings), [])
+        self.assertTrue(path.exists())
+        self.assertTrue(target.exists())
+
+    def test_clean_private_clone_with_unlanded_branch_is_kept(self) -> None:
+        path, branch = self._private_clone("unlanded", unmerged=True)
+        self._private_message("msg-priv-unlanded", "done", path, branch)
+
+        with mock.patch.object(worktree, "gh_pr_for", return_value={}):
+            report = worktree.sweep_completed(self.conn, self.settings, self.org)
+
+        self.assertEqual(report["unlanded_kept"], 1)
+        self.assertEqual(report["queued"], 0)
+        self.assertEqual(cleanup.pending(self.settings), [])
+        self.assertTrue(path.exists())
+
+    def test_cleanup_resolves_relative_clone_path_and_preserves_branch(self) -> None:
+        path, branch = self._private_clone("relative")
+        relative = path.relative_to(self.repo)
+        item = cleanup.request(
+            self.settings,
+            relative,
+            repo=self.repo,
+            branch=branch,
+            delete_branch=False,
+            by="ops",
+        )
+
+        result = cleanup.apply_one(self.settings, item, conn=self.conn)
+
+        self.assertEqual(result["status"], "done", result["detail"])
+        self.assertFalse(path.exists())
+        self.assertTrue(worktree.branch_exists(self.repo, branch))
+
+
+class StaleBuildCacheTests(LifecycleMixin, unittest.TestCase):
+    """Idle per-ticket target dirs beside the shared cache are retired."""
+
+    def _cache_dir(self, name: str, *, age_hours: int, marker: bool = True) -> Path:
+        path = self.home / ".cache" / name
+        (path / "debug").mkdir(parents=True)
+        artifact = path / "debug" / "artifact"
+        artifact.write_bytes(b"x" * 1024)
+        entries = [artifact, path / "debug", path]
+        if marker:
+            tag = path / "CACHEDIR.TAG"
+            tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
+            entries.append(tag)
+        old = (db.utcnow() - timedelta(hours=age_hours)).timestamp()
+        for entry in entries:
+            os.utime(entry, (old, old))
+        return path
+
+    def _delve_org(self, active: Path) -> None:
+        self.org.projects = {
+            "delve": ProjectConfig(
+                slug="delve", build_cache={"dir": str(active), "env": {}}
+            )
+        }
+
+    def test_stale_sibling_targets_are_pruned_and_shared_cache_kept(self) -> None:
+        active = self._cache_dir("delve-target", age_hours=500)
+        stale = self._cache_dir("delve-ui-target", age_hours=400)
+        recent = self._cache_dir("delve-s6-target", age_hours=1)
+        untagged = self._cache_dir("delve-sysroot-target", age_hours=400, marker=False)
+        other = self._cache_dir("other-ui-target", age_hours=400)
+        self._delve_org(active)
+
+        preview = prune_stale_build_caches(self.org, stale_hours=STALE_CACHE_HOURS, dry_run=True)
+        self.assertEqual([item["path"] for item in preview["removed"]], [str(stale)])
+        self.assertGreater(preview["reclaimed_bytes"], 0)
+        self.assertTrue(stale.exists())
+
+        result = prune_stale_build_caches(self.org, stale_hours=STALE_CACHE_HOURS)
+        self.assertEqual([item["path"] for item in result["removed"]], [str(stale)])
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(result["kept"], 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(active.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(untagged.exists())
+        self.assertTrue(other.exists())
+
+    def test_lifecycle_job_prunes_stale_build_caches(self) -> None:
+        active = self._cache_dir("delve-target", age_hours=500)
+        stale = self._cache_dir("delve-review-target", age_hours=200)
+        self._delve_org(active)
+        settings = Settings(
+            home=self.home,
+            file_env={},
+            env={"AGENTS_BUILD_CACHE_STALE_HOURS": "168"},
+        )
+
+        summary = lifecycle_run(self.conn, self.org, settings)
+
+        self.assertEqual(summary["stale_caches_removed"], 1)
+        self.assertGreater(summary["stale_cache_bytes"], 0)
+        self.assertFalse(stale.exists())
+        self.assertTrue(active.exists())
 
 
 class BuildCacheEnvTests(unittest.TestCase):

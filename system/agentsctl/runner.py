@@ -23,8 +23,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import acceptance, acp, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics, notifier, outbox, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, version_pin, wip as wip_store, worktree as worktree_store
+from . import acceptance, acp, cli_notices, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, expansion_profile, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics, notifier, outbox, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, version_pin, wip as wip_store, worktree as worktree_store, restart as restart_mod, restart_resume
 from .subject import reply_subject, subject_title
+from . import runner_router
 from . import memory as memory_store
 from .config import AgentConfig, ConfigError, Org, ProjectConfig, ProviderOverride, Settings
 from .models import AgentResult, Envelope, ValidationError
@@ -583,13 +584,15 @@ def answer_run(conn, run_id: str, text: str, *, home: Path | None = None) -> dic
             f"{message['id']} is {message['state']}; only a needs_input run can be answered"
         )
     session_id = run["session_id"] or message["session_id"]
-    resumed = native_session_available(session_id, home)
-    if resumed:
-        fallback = None
-    elif session_id:
-        fallback = f"native session {session_id} no longer exists"
-    else:
-        fallback = "the run recorded no session id"
+    answer_plan = runner_router.answer_session_plan(
+        session_id=session_id,
+        native_available=native_session_available(session_id, home),
+        home=home,
+        agent=message["recipient"],
+        run_id=run["id"],
+    )
+    resumed = answer_plan.resumable
+    fallback = answer_plan.fallback
     conn.execute(
         "UPDATE messages SET body = ?, updated_at = ? WHERE id = ?",
         (f"{message['body'] or ''}\n\n{ANSWER_HEADING}\n{answer}", db.iso(), message["id"]),
@@ -898,8 +901,12 @@ def build_argv(
     sandbox: bool,
     extra_dirs: list[Path] | None = None,
 ) -> list[str]:
-    argv = [
-        cli_bin(settings, agent),
+    argv = [cli_bin(settings, agent)]
+    if stop_policy.in_band_notices(settings):
+        plugin = cli_notices.plugin_dir(settings)
+        if plugin.is_dir():
+            argv += ["--plugin-dir", str(plugin)]
+    argv += [
         "--no-auto-update",
         "--agent",
         agent.agent_name,
@@ -1273,10 +1280,7 @@ def _flush_events(conn, run_id: str, batch: list[dict]) -> None:
     for seq, event in batch:
         if db.is_ephemeral_event(event):
             continue
-        data = event.get("data")
-        agent_id = None
-        if isinstance(data, dict):
-            agent_id = data.get("agentId")
+        agent_id = stop_policy.event_agent_id(event)
         payload = db.event_payload(event)
         rows.append(
             (
@@ -1487,6 +1491,7 @@ def _tool_pre_guard(
     routed_out: list[dict] | None = None,
     rewritten_out: list[dict] | None = None,
     approved_out: list[dict] | None = None,
+    notice_dir=None,
 ) -> dict | None:
     """Fire ``tool.pre`` hooks and turn a denial into agent-visible state.
 
@@ -1561,8 +1566,8 @@ def _tool_pre_guard(
     denial = dict(
         denial, tool=payload.get("tool") or "tool", call_id=payload.get("call_id")
     )
-    if db_path is not None:
-        _queue_tool_denial(db_path, run_id, denial)
+    if db_path is not None or notice_dir is not None:
+        _queue_tool_denial(db_path, run_id, denial, notice_dir=notice_dir)
     return denial
 
 
@@ -1766,13 +1771,32 @@ def _tail(path: Path, limit: int = 500) -> str:
 def _persist_memories(conn, settings: Settings, agent: AgentConfig, message, run_id: str, result: AgentResult) -> None:
     profile_dir = agent.profile_dir(settings.home)
     for item in result.memories:
+        shape_error = memory_store.fact_shape_error(item.get("key"), item.get("value"))
+        if shape_error:
+            db.audit(
+                conn,
+                "memory-writer",
+                "memory.invalid",
+                message["id"],
+                {
+                    "key": item.get("key"),
+                    "reason": shape_error,
+                    "run": run_id,
+                },
+            )
+            continue
         scope, owner = memory_store.normalize_scope(item.get("scope"), agent.name)
         # A time-scoped fact may carry expires_at in the result contract; an
         # unparseable value is ignored rather than failing the run's side effects.
         try:
-            expires_at = memory_store.normalize_expires_at(item.get("expires_at"))
+            expires_at = memory_store.default_expires_at(
+                item["key"], item.get("expires_at")
+            )
         except ValueError:
-            expires_at = None
+            try:
+                expires_at = memory_store.default_expires_at(item["key"])
+            except ValueError:
+                expires_at = None
         memory_store.upsert(
             conn,
             scope=scope,
@@ -2137,7 +2161,31 @@ def _note_routing_warnings(summary: str, warnings: list[dict]) -> str:
     return f"{summary}\n\n{note}" if summary else note
 
 
-def _action_gate(conn, action: dict, previous_id: str | None) -> tuple[list[str], str | None, str | None]:
+def _action_project(action: dict, message) -> str | None:
+    """Resolve the project tag for one dispatched ``next_action``.
+
+    The top-level ``project`` field wins. Older dispatchers parked it in
+    ``inputs.project`` because the output contract omitted the field; the
+    parent message's project is the final fallback.
+    """
+    explicit = str(action.get("project") or "").strip()
+    if explicit:
+        return explicit
+    inputs = action.get("inputs")
+    if isinstance(inputs, dict):
+        nested = inputs.get("project")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    try:
+        parent = message["project"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return parent if parent else None
+
+
+def _action_gate(
+    conn, action: dict, previous_id: str | None, project: str | None = None
+) -> tuple[list[str], str | None, str | None]:
     """Resolve one action's chain declaration to ``(deps, deadline, error)``.
 
     ``depends_on_previous`` names the id of the action created immediately
@@ -2162,6 +2210,7 @@ def _action_gate(conn, action: dict, previous_id: str | None) -> tuple[list[str]
             deps,
             subject=str(action.get("subject") or ""),
             body=str(action.get("body") or ""),
+            project=project,
         ) if deps else []
         deadline = action.get("gate_deadline")
         if deadline:
@@ -2225,9 +2274,7 @@ def _enqueue_actions(
                 message["id"],
                 {"to": action["to"]},
             )
-        action_project = action.get("project") or (
-            message["project"] if "project" in message.keys() else None
-        )
+        action_project = _action_project(action, message)
         route = routing.classify(
             org,
             project_slug=action_project,
@@ -2440,7 +2487,7 @@ def _enqueue_actions(
         # A malformed precondition or a missing predecessor refuses only this
         # action, through the same failures path as an unknown recipient.
         gate_deps, gate_deadline, gate_error = _action_gate(
-            conn, action, resolved_previous
+            conn, action, resolved_previous, project=action_project
         )
         if gate_error:
             db.audit(
@@ -2522,7 +2569,7 @@ def _enqueue_actions(
                     "type": action["type"],
                     "subject": action["subject"],
                     "body": action["body"],
-                    "project": action.get("project") or message["project"],
+                    "project": action_project,
                     "priority": action.get("priority", "normal"),
                     "root_id": message["root_id"],
                     "reply_to": message["id"],
@@ -2763,15 +2810,29 @@ def _deploy_lint(conn, org, data: dict) -> tuple[list[str], list[dict]]:
 
     Only projects with a configured ``deploy_branch`` and only PR artifacts of
     their repo are read; a merged PR into that branch needs an ask naming the
-    post-merge sha. Unreadable PRs are skipped, never guessed.
+    post-merge sha. Unreadable PRs are skipped, never guessed. Projects that
+    share a repo and branch collapse into one target, and a standing deploy
+    approval on any of them covers the target.
     """
     if str(data.get("status") or "").lower() != "done":
         return [], []
-    targets = [
-        {"slug": project.slug, "repo": project.repo, "branch": project.deploy_branch}
-        for project in org.projects.values()
-        if project.repo and project.deploy_branch
-    ]
+    by_key: dict[tuple[str, str], dict] = {}
+    for project in org.projects.values():
+        if not project.repo or not project.deploy_branch:
+            continue
+        key = (project.repo.lower(), project.deploy_branch)
+        row = by_key.setdefault(
+            key,
+            {
+                "slug": project.slug,
+                "repo": project.repo,
+                "branch": project.deploy_branch,
+                "standing_approval": bool(project.deploy_standing_approval),
+            },
+        )
+        if project.deploy_standing_approval:
+            row["standing_approval"] = True
+    targets = list(by_key.values())
     if not targets:
         return [], []
     repos = {target["repo"].lower() for target in targets}
@@ -3111,6 +3172,9 @@ def _record_turn_budget_stop(conn, run_id: str, message, detail: dict) -> None:
         "turns": detail.get("turns"),
         "limit": detail.get("limit"),
     }
+    for key in ("subagent_turns", "subagent_turns_by_agent"):
+        if detail.get(key):
+            payload[key] = detail[key]
     if message is not None:
         try:
             payload["message_id"] = message["id"]
@@ -3352,6 +3416,9 @@ class ExecResult:
     turns: int | None = None
     #: SI-202 resolved turn-budget limit when the budget stopped the run.
     turn_budget: dict | None = None
+    #: Turns counted for spawned subagents; never charged to ``turns``/the limit.
+    subagent_turns: int | None = None
+    subagent_turns_by_agent: dict | None = None
     #: SI-168 root-task token budget detail when the budget stopped the run.
     task_budget: dict | None = None
     #: Child stderr only. The run log also mirrors stdout, which is agent prose
@@ -3863,12 +3930,26 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
     Agents have no network, so nothing is sent here; the outbox is the single
     path for outbound mail and the supervisor drains it each loop.
     """
+    question_asked = False
     if result.status in {"needs_input", "blocked"} and result.questions:
-        if _question_already_asked(conn, message):
-            # The human answers a question once. A retry, a standup that re-asks,
-            # or a follow-up in the same thread must not mail the same question again.
-            return
-        event = "needs_input"
+        # The human answers a question once. A retry, a standup that re-asks,
+        # or a follow-up in the same thread must not mail the same question again.
+        question_asked = _question_already_asked(conn, message)
+    event = runner_router.question_event(
+        result_status=result.status,
+        has_questions=bool(result.questions),
+        message_state=message_state,
+        message_type=message["type"],
+        external_sender=is_external_sender(org, message),
+        question_asked=question_asked,
+        review_notified=_already_notified(conn, message, "user_review"),
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    )
+    if not event:
+        return
+    if event == "needs_input":
         subject = f"{agent.name}: {result.status} — {subject_title(message['subject'])}"
         body = notifier.run_report(
             agent=agent.name,
@@ -3876,56 +3957,51 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
             subject=message["subject"],
             summary=result.summary,
             questions=result.questions,
+            recommendation=result.recommendation,
             artifacts=result.artifacts,
             message_id=message["id"],
             action=(
-                "Reply to this email with the decision; it is routed back to the agent. "
-                "No action is needed if the summary already answers it."
+                "Reply to this email with the decision; it is routed back to the agent."
             ),
         )
-    elif result.status in {"needs_input", "blocked"}:
-        # Nothing was asked, so nothing can be answered: prompting for a reply
-        # here is what manufactures an empty [ANSWER] in the thread. Mail it for
-        # review instead; the message state stays needs_input so a retry or a
-        # follow-up can still surface real questions.
-        if _already_notified(conn, message, "user_review"):
-            return
-        event = "user_review"
+    elif event == "user_review":
         subject = reply_subject("REVIEW", message["id"], message["subject"])
-        body = notifier.run_report(
-            agent=agent.name,
-            status=result.status,
-            subject=message["subject"],
-            summary=result.summary,
-            artifacts=result.artifacts,
-            message_id=message["id"],
-            action=(
-                "Review it with `agentsctl show {id}`; no reply is needed. "
-                "Retry with `agentsctl retry {id}` once the blocker is cleared."
-            ),
-        )
-    elif message_state == "user_review":
-        # Distinct from a plain completion: no reply expected, one email per
-        # thread, and the done notification below must not also fire.
-        if _already_notified(conn, message, "user_review"):
-            return
-        event = "user_review"
-        subject = reply_subject("REVIEW", message["id"], message["subject"])
-        body = notifier.run_report(
-            agent=agent.name,
-            status="user_review",
-            subject=message["subject"],
-            summary=result.summary,
-            questions=result.questions,
-            artifacts=result.artifacts,
-            message_id=message["id"],
-            action=(
-                "Review only; no reply needed. Press Done in the panel or run "
-                "`agentsctl acknowledge {id}` to acknowledge it."
-            ),
-        )
-    elif message_state == "dead":
-        event = "failed"
+        if result.status in {"needs_input", "blocked"}:
+            # Nothing was asked, so nothing can be answered: prompting for a
+            # reply here is what manufactures an empty [ANSWER] in the thread.
+            # Mail it for review instead; the message state stays needs_input
+            # so a retry or a follow-up can still surface real questions.
+            body = notifier.run_report(
+                agent=agent.name,
+                status=result.status,
+                subject=message["subject"],
+                summary=result.summary,
+                recommendation=result.recommendation,
+                artifacts=result.artifacts,
+                message_id=message["id"],
+                action=(
+                    "Review it with `agentsctl show {id}`; no reply is needed. "
+                    "Retry with `agentsctl retry {id}` once the blocker is cleared."
+                ),
+            )
+        else:
+            # Distinct from a plain completion: no reply expected, one email
+            # per thread, and the done notification must not also fire.
+            body = notifier.run_report(
+                agent=agent.name,
+                status="user_review",
+                subject=message["subject"],
+                summary=result.summary,
+                questions=result.questions,
+                recommendation=result.recommendation,
+                artifacts=result.artifacts,
+                message_id=message["id"],
+                action=(
+                    "Review only; no reply needed. Press Done in the panel or run "
+                    "`agentsctl acknowledge {id}` to acknowledge it."
+                ),
+            )
+    elif event == "failed":
         subject = f"{agent.name}: failed — {subject_title(message['subject'])}"
         body = notifier.run_report(
             agent=agent.name,
@@ -3936,8 +4012,7 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
             message_id=message["id"],
             action="Retry with `agentsctl retry {id}`",
         )
-    elif message["type"] in {"report", "escalation"}:
-        event = "escalation" if message["type"] == "escalation" else "report"
+    elif event in {"report", "escalation"}:
         subject = f"{agent.name}: {message['type']} — {subject_title(message['subject'])}"
         body = notifier.run_report(
             agent=agent.name,
@@ -3945,11 +4020,11 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
             subject=message["subject"],
             summary=result.summary,
             questions=result.questions,
+            recommendation=result.recommendation,
             artifacts=result.artifacts,
             message_id=message["id"],
         )
-    elif message_state == "done" and is_external_sender(org, message):
-        event = "done"
+    elif event == "done":
         subject = reply_subject("DONE", message["id"], message["subject"])
         body = notifier.run_report(
             agent=agent.name,
@@ -3957,6 +4032,7 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
             subject=message["subject"],
             summary=result.summary,
             questions=result.questions,
+            recommendation=result.recommendation,
             artifacts=result.artifacts,
             message_id=message["id"],
             action="No action needed. Ticket {id} is complete.",
@@ -4425,6 +4501,8 @@ def _post_edit_feedback(
     cwd: str,
     db_path,
     run_id: str,
+    notice_dir=None,
+    delivery: str = "steer",
 ) -> dict | None:
     """Run the optional post-edit linter and return agent-visible feedback.
 
@@ -4456,12 +4534,15 @@ def _post_edit_feedback(
     if not lines:
         return None
     text = hooks_store.lint_text(target, lines)
-    if db_path is not None:
-        _queue_steer(db_path, run_id, text, actor="post_edit_lint")
+    if db_path is not None or notice_dir is not None:
+        _queue_steer(
+            db_path, run_id, text, actor="post_edit_lint", notice_dir=notice_dir
+        )
     return {
         "type": "session.warning",
         "data": {
             "message": text,
+            "delivery": delivery,
             "post_edit_lint": {
                 "path": target.get("path"),
                 "tool": target.get("tool"),
@@ -4480,6 +4561,7 @@ def _tool_post_context_event(
     db_path,
     run_id: str,
     delivery: str = "steer",
+    notice_dir=None,
 ) -> dict | None:
     """One agent-visible context event from exit-0 ``tool.post`` hooks (SI-169).
 
@@ -4497,8 +4579,10 @@ def _tool_post_context_event(
     tool = (tool_names or {}).get(str(call_id)) if call_id else None
     tool = str(tool or data.get("toolName") or data.get("name") or "tool")
     call = str(call_id) if call_id else None
-    if db_path is not None:
-        _queue_steer(db_path, run_id, text, actor="tool_post_context")
+    if db_path is not None or notice_dir is not None:
+        _queue_steer(
+            db_path, run_id, text, actor="tool_post_context", notice_dir=notice_dir
+        )
     payload = {
         "tool": tool,
         "call_id": call,
@@ -4536,16 +4620,20 @@ def _skill_trigger_event(
     db_path,
     run_id: str,
     delivery: str = "steer",
+    notice_dir=None,
 ) -> dict:
     """One agent-visible event for a path-triggered skill (SI-189).
 
-    In ACP the capped body rides through steering once; in job mode the run
-    cannot receive mid-turn text, so the event is trace-only but still carries
-    the capped body for the transcript. The trace line records the trigger.
+    In ACP the capped body rides through steering once; in job mode it rides
+    through the CLI hook notice queue when ``notice_dir`` is set, else the
+    event is trace-only but still carries the capped body for the transcript.
+    The trace line records the trigger.
     """
     text = str(result.get("text") or "")
-    if db_path is not None and delivery == "steer":
-        _queue_steer(db_path, run_id, text, actor="skill_trigger")
+    if notice_dir is not None or (db_path is not None and delivery == "steer"):
+        _queue_steer(
+            db_path, run_id, text, actor="skill_trigger", notice_dir=notice_dir
+        )
     payload = {
         key: value for key, value in result.items() if key != "text"
     }
@@ -4577,6 +4665,7 @@ def _tool_fail_context_event(
     db_path,
     run_id: str,
     delivery: str = "steer",
+    notice_dir=None,
 ) -> dict | None:
     """One agent-visible context event from exit-0 ``tool.fail`` hooks (SI-188).
 
@@ -4594,8 +4683,10 @@ def _tool_fail_context_event(
     tool = (tool_names or {}).get(str(call_id)) if call_id else None
     tool = str(tool or data.get("toolName") or data.get("name") or "tool")
     call = str(call_id) if call_id else None
-    if db_path is not None:
-        _queue_steer(db_path, run_id, text, actor="tool_fail_context")
+    if db_path is not None or notice_dir is not None:
+        _queue_steer(
+            db_path, run_id, text, actor="tool_fail_context", notice_dir=notice_dir
+        )
     payload = {
         "tool": tool,
         "call_id": call,
@@ -4635,36 +4726,76 @@ def _record_tool_fail_context(run_trace, context_event: dict | None) -> None:
         run_trace.record_tool_fail_context(payload)
 
 
-def _queue_tool_denial(db_path: Path | str, run_id: str, denial: dict) -> bool:
-    """Deliver a denial reason to the agent through ACP steering (SI-085)."""
-    try:
-        steer_conn = db.connect(db_path)
-    except Exception:
-        return False
-    try:
-        steer_conn.execute(
-            "INSERT INTO steering (run_id, message_id, actor, text, state, created_at)"
-            " VALUES (?, NULL, 'tool_guard', ?, 'pending', ?)",
-            (run_id, _tool_denial_text(denial), db.iso()),
-        )
-        steer_conn.commit()
-        return True
-    except Exception:
-        return False
-    finally:
+def _queue_tool_denial(
+    db_path: Path | str, run_id: str, denial: dict, *, notice_dir=None
+) -> bool:
+    """Deliver a denial reason to the agent (SI-085).
+
+    ACP runs claim a steering row; job runs with ``notice_dir`` set queue the
+    reason for the CLI postToolUse hook instead.
+    """
+    return _queue_steer(
+        db_path,
+        run_id,
+        _tool_denial_text(denial),
+        actor="tool_guard",
+        notice_dir=notice_dir,
+    )
+
+
+def _emit_terminal_closure(
+    conn, run_id: str, turn_budget, *, reason: str = stop_policy.TURN_BUDGET,
+    sink=None,
+) -> list[dict]:
+    """Persist closure events for subagents/turns/tools still open at a stop.
+
+    ACP path: the events go through the run's EventSink so they land in the
+    events table and trace in order. Job mode appends the same closure list to
+    its pending batch (see ``record_stop_closure``) and flushes once.
+    """
+    if turn_budget is None:
+        return []
+    events = turn_budget.closure_events(reason)
+    if sink is not None:
+        for event in events:
+            sink.push(event)
+        return events
+    if conn is None:
+        return events
+    for event in events:
         try:
-            steer_conn.close()
-        except Exception:
-            pass
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            seq = int(row["max_seq"] or 0) + 1
+            _flush_events(conn, run_id, [(seq, event)])
+        except sqlite3.Error:
+            break
+    return events
+
+
+def _terminate_after_stop(proc, kill_grace: float) -> None:
+    """Escalate SIGTERM to SIGKILL within ``kill_grace`` for a budget stop."""
+    if proc.poll() is not None:
+        return
+    terminate_process(proc.pid)
+    deadline = time.monotonic() + max(0.0, float(kill_grace or 0.0))
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        terminate_process(proc.pid, signal.SIGKILL)
 
 
 def _notice_event(kind: str, message: str, payload: dict, *, delivery: str) -> dict:
     """One ``session.warning`` event, naming whether the model can see it.
 
-    ``delivery`` is ``"steer"`` on the ACP path (the row is injected into the
-    running turn) and ``"trace_only"`` on the job path, whose stdin is closed
-    after the prompt: there the event is triage evidence, not a delivered
-    notice. Triage must be able to tell the two apart.
+    ``delivery`` is ``"steer"`` when the notice is queued for in-band delivery
+    (ACP steering on the ACP path, the CLI postToolUse hook on a job run with
+    ``stop_policy.in_band_notices``) and ``"trace_only"`` when it is recorded
+    only (job path without the flag: stdin is closed after the prompt). Triage
+    must be able to tell the two apart: a delivered notice also has a
+    ``session.steer`` event from the channel that carried it.
     """
     return {
         "type": "session.warning",
@@ -4680,29 +4811,49 @@ def _read_nudge_event(
     *,
     db_path,
     run_id: str,
+    notice_dir=None,
+    delivery: str = "steer",
 ) -> dict | None:
     """One ``session.warning`` when a bash read cluster earns the SI-126 hint."""
     hint = nudge.observe_complete(event, tool_names, pending)
     if not hint:
         return None
-    if db_path is not None:
-        _queue_steer(db_path, run_id, hint, actor="read_nudge")
+    if db_path is not None or notice_dir is not None:
+        _queue_steer(
+            db_path, run_id, hint, actor="read_nudge", notice_dir=notice_dir
+        )
     return {
         "type": "session.warning",
         "data": {
             "message": hint,
+            "delivery": delivery,
             "read_nudge": {"consecutive": nudge.consecutive, "hints": nudge.hints},
         },
     }
 
 
-def _queue_loop_notice(db_path: Path | str, run_id: str, text: str) -> bool:
-    """Deliver the loop notice through ACP steering (own connection, no locks)."""
-    return _queue_steer(db_path, run_id, text, actor="loop_guard")
+def _queue_loop_notice(
+    db_path: Path | str, run_id: str, text: str, *, notice_dir=None
+) -> bool:
+    """Deliver the loop notice through in-band steering (ACP or CLI hook)."""
+    return _queue_steer(
+        db_path, run_id, text, actor="loop_guard", notice_dir=notice_dir
+    )
 
 
-def _queue_steer(db_path: Path | str, run_id: str, text: str, *, actor: str) -> bool:
-    """Queue one steering message for a running ACP turn (own connection)."""
+def _queue_steer(
+    db_path: Path | str, run_id: str, text: str, *, actor: str, notice_dir=None
+) -> bool:
+    """Queue one notice for in-band delivery.
+
+    With ``notice_dir`` set (job path) this writes a notice file claimed by the
+    CLI hook; otherwise it inserts a pending steering row for the ACP runner
+    (own connection, no locks).
+    """
+    if notice_dir is not None:
+        return cli_notices.enqueue(notice_dir, actor=actor, text=text, kind=actor)
+    if db_path is None:
+        return False
     try:
         steer_conn = db.connect(db_path)
     except Exception:
@@ -4722,6 +4873,279 @@ def _queue_steer(db_path: Path | str, run_id: str, text: str, *, actor: str) -> 
             steer_conn.close()
         except Exception:
             pass
+
+
+def _observe_restart(
+    conn,
+    settings: Settings,
+    message,
+    run_id: str,
+    *,
+    session_id: str | None,
+    result_path: Path,
+    out_dir: Path,
+    fallback_text: str = "",
+    deliver: str = "steer",
+    notice_dir=None,
+) -> tuple[bool, dict | None, dict | None]:
+    """Observe a queued supervisor restart for one live run.
+
+    Returns ``(notified_now, intent, notice_event)``. The model is told once per
+    restart cycle (through steering or the CLI hook notice queue when
+    ``deliver == "steer"``); an agent-written checkpoint is attached as soon as
+    it appears. Non-restart runs see no event, no steer and no checkpoint file.
+    """
+    pending = restart_mod.pending(settings)
+    intent = restart_resume.get_intent(conn, message["id"])
+    if pending is None and not restart_resume.is_active(intent):
+        return False, intent, None
+    if not session_id:
+        row = conn.execute(
+            "SELECT session_id FROM messages WHERE id = ?", (message["id"],)
+        ).fetchone()
+        session_id = row["session_id"] if row is not None else None
+    reason = (pending or {}).get("reason") or (intent or {}).get("reason") or ""
+    requested_at = (pending or {}).get("requested_at") or (intent or {}).get("requested_at")
+    checkpoint_path = restart_resume.checkpoint_path_for(out_dir)
+    notified_now = False
+    notice = None
+    if pending is not None:
+        first, intent = restart_resume.mark_notified(
+            conn,
+            message_id=message["id"],
+            run_id=run_id,
+            agent=message["recipient"],
+            session_id=session_id,
+            reason=reason,
+            requested_at=requested_at,
+        )
+        if first:
+            notified_now = True
+            text = restart_resume.notice_text(reason, checkpoint_path)
+            if deliver == "steer":
+                _queue_steer(
+                    settings.db_path,
+                    run_id,
+                    text,
+                    actor="restart",
+                    notice_dir=notice_dir,
+                )
+            notice = _notice_event(
+                "restart",
+                text,
+                {
+                    "reason": reason,
+                    "requested_at": requested_at,
+                    "checkpoint_path": str(checkpoint_path),
+                    "session_id": session_id,
+                },
+                delivery=deliver,
+            )
+            db.audit(
+                conn,
+                "supervisor",
+                "run.restart_notified",
+                run_id,
+                {
+                    "message_id": message["id"],
+                    "session_id": session_id,
+                    "reason": reason,
+                    "delivery": deliver,
+                    "checkpoint_path": str(checkpoint_path),
+                },
+            )
+    if restart_resume.is_active(intent):
+        detected = restart_resume.detect_agent_checkpoint(
+            result_path,
+            out_dir,
+            run_id=run_id,
+            session_id=session_id,
+            fallback_text=fallback_text,
+        )
+        if detected is not None:
+            checkpoint, path = detected
+            changed, intent = restart_resume.record_checkpoint(
+                conn,
+                message_id=message["id"],
+                run_id=run_id,
+                agent=message["recipient"],
+                session_id=session_id,
+                checkpoint=checkpoint,
+                checkpoint_path=path,
+                agent_written=True,
+                reason=reason,
+                requested_at=requested_at,
+            )
+            if changed:
+                db.audit(
+                    conn,
+                    "supervisor",
+                    "run.restart_checkpoint",
+                    run_id,
+                    {
+                        "message_id": message["id"],
+                        "session_id": session_id,
+                        "checkpoint_path": path,
+                        "checkpoint_state": checkpoint.get("state"),
+                        "source": checkpoint.get("source"),
+                        "bytes": len(json.dumps(checkpoint, sort_keys=True)),
+                    },
+                )
+    return notified_now, intent, notice
+
+
+def _live_checkpoint_text(run_id: str) -> str:
+    """Last assistant text kept by the in-process run checkpoint."""
+    entry = _CHECKPOINTS.get(run_id)
+    if entry is None:
+        return ""
+    try:
+        return entry["get"]() if entry.get("get") else entry.get("text", "")
+    except Exception:
+        return ""
+
+
+def live_checkpoint_text(run_id: str) -> str:
+    """Public accessor for the in-process run checkpoint text."""
+    return _live_checkpoint_text(run_id)
+
+
+def _suspend_for_restart(
+    conn,
+    settings: Settings,
+    message,
+    agent: AgentConfig,
+    run_id: str,
+    execution: ExecResult,
+    *,
+    result_path: Path,
+    out_dir: Path,
+    transcript_path: Path,
+    hook_runner,
+):
+    """Park a finishing run for the queued restart instead of completing/failing.
+
+    The message returns to the queue with its session id and attempt count
+    intact and its checkpoint persisted, so the new supervisor resumes the same
+    task in the same session. Returns None when no restart applies.
+    """
+    intent = restart_resume.should_suspend(conn, settings, message["id"])
+    if intent is None:
+        return None
+    pending = restart_mod.pending(settings) or {}
+    requested_at = pending.get("requested_at") or intent.get("requested_at")
+    reason = pending.get("reason") or intent.get("reason") or "restart requested"
+    row = conn.execute(
+        "SELECT session_id FROM messages WHERE id = ?", (message["id"],)
+    ).fetchone()
+    session_id = row["session_id"] if row is not None else None
+    if not session_id:
+        try:
+            session_id = message["session_id"]
+        except (KeyError, IndexError, TypeError):
+            session_id = None
+    fallback_text = (execution.last_text or "").strip() or _live_checkpoint_text(run_id)
+    checkpoint, _agent_written, path = restart_resume.capture_checkpoint(
+        settings,
+        result_path=result_path,
+        out_dir=out_dir,
+        run_id=run_id,
+        session_id=session_id,
+        fallback_text=fallback_text,
+    )
+    restart_resume.record_checkpoint(
+        conn,
+        message_id=message["id"],
+        run_id=run_id,
+        agent=agent.name,
+        session_id=session_id,
+        checkpoint=checkpoint,
+        checkpoint_path=path,
+        agent_written=True,
+        reason=reason,
+        requested_at=requested_at,
+    )
+    requeued = restart_resume.requeue_for_restart(
+        conn,
+        message_id=message["id"],
+        session_id=session_id,
+        reason=reason,
+        checkpoint_path=path,
+        run_id=run_id,
+        agent=agent.name,
+        requested_at=requested_at,
+    )
+    if not requeued:
+        current = conn.execute(
+            "SELECT state FROM messages WHERE id = ?", (message["id"],)
+        ).fetchone()
+        if current is None or current["state"] != "queued":
+            return None
+    tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    credits = tokens.get("totalNanoAiu")
+    stop_cause = execution.stop_cause
+    clean = (
+        execution.exit_code in (0, None)
+        and not execution.error
+        and not stop_cause
+        and not execution.timed_out
+    )
+    run_status = "completed" if clean else "failed"
+    summary = str(checkpoint.get("summary") or "").strip() or (
+        "checkpoint saved; task resumes after the supervisor restart"
+    )
+    result = AgentResult(status="handoff", summary=summary)
+    _finish_run(
+        conn,
+        settings,
+        run_id,
+        run_status,
+        execution.exit_code,
+        credits,
+        tokens,
+        execution.error,
+        agent,
+        result,
+        stop_cause=stop_cause,
+    )
+    db.audit(
+        conn,
+        "supervisor",
+        "run.restart_suspended",
+        run_id,
+        {
+            "message_id": message["id"],
+            "session_id": session_id,
+            "checkpoint_path": path,
+            "checkpoint_source": checkpoint.get("source"),
+            "exit_code": execution.exit_code,
+            "run_status": run_status,
+            "reason": reason,
+        },
+    )
+    try:
+        hook_runner.fire(
+            "run.end",
+            {
+                "agent": agent.name,
+                "status": "handoff",
+                "run_status": run_status,
+                "exit_code": execution.exit_code,
+                "error": execution.error,
+                "summary": summary,
+            },
+        )
+    except Exception:
+        pass
+    return RunOutcome(
+        run_id,
+        "handoff",
+        "queued",
+        result,
+        execution.exit_code,
+        execution.error,
+        transcript_path,
+    )
 
 
 def _missing_session(result) -> bool:
@@ -4822,11 +5246,14 @@ def _execute_job(
     org: Org | None = None,
     task_budget_guard: task_budget.TaskBudget | None = None,
     preloaded_skills: list[dict] | None = None,
+    notice_dir: Path | None = None,
 ) -> ExecResult:
     deadline = time.monotonic() + timeout
+    delivery_label = "steer" if notice_dir is not None else "trace_only"
     state = {
         "timed_out": False, "overflow": False, "loop": None, "loop_guard": None,
-        "turn_budget": False, "task_budget": False, "task_budget_detail": None,
+        "turn_budget": False, "turn_budget_detail": None,
+        "task_budget": False, "task_budget_detail": None,
     }
     event_limit = settings.max_events
     turn_budget = stop_policy.TurnBudget(stop_policy.turn_budget_for(settings))
@@ -4990,11 +5417,95 @@ def _execute_job(
         read_nudge = read_nudge_store.ReadNudge()
         batch: list[tuple[int, dict]] = []
         handoff_seen = False
+        delivery_tail = (
+            cli_notices.DeliveryTail(notice_dir) if notice_dir is not None else None
+        )
+
+        def drain_delivered() -> None:
+            nonlocal seq
+            if delivery_tail is None:
+                return
+            for item in delivery_tail.poll():
+                seq += 1
+                actor = str(item.get("actor") or "runner")
+                text = str(item.get("text") or "")
+                steer_event = {
+                    "type": "session.steer",
+                    "data": {
+                        "text": text,
+                        "channel": "cli_hook",
+                        "actor": actor,
+                        "kind": item.get("kind"),
+                    },
+                }
+                run_trace.record(steer_event, seq)
+                batch.append((seq, steer_event))
+                try:
+                    conn.execute(
+                        "INSERT INTO steering (run_id, message_id, actor, text,"
+                        " state, created_at, delivered_at)"
+                        " VALUES (?, ?, ?, ?, 'delivered', ?, ?)",
+                        (
+                            run_id,
+                            message["id"],
+                            actor,
+                            text,
+                            str(item.get("ts") or db.iso()),
+                            db.iso(),
+                        ),
+                    )
+                except sqlite3.Error:
+                    pass
+
+        def record_stop_closure() -> None:
+            nonlocal seq
+            for closure in turn_budget.closure_events(stop_policy.TURN_BUDGET):
+                seq += 1
+                closure.setdefault("timestamp", db.iso())
+                try:
+                    transcript.write(json.dumps(closure, ensure_ascii=False) + "\n")
+                except (OSError, ValueError):
+                    pass
+                run_trace.record(closure, seq)
+                batch.append((seq, closure))
+            try:
+                transcript.flush()
+            except (OSError, ValueError):
+                pass
+
+        last_restart_watch = 0.0
         assert proc.stdout is not None
         for line in proc.stdout:
             transcript.write(line)
             run_log.stdout(line)
             event = _parse_line(line)
+            drain_delivered()
+            moment = time.monotonic()
+            if moment - last_restart_watch >= 1.0:
+                # Job-mode stdin is closed after the prompt, so the restart
+                # notice is trace evidence; the prompt notice and the bounded
+                # supervisor grace cover what this run can actually receive.
+                last_restart_watch = moment
+                try:
+                    _notified, _intent, notice = _observe_restart(
+                        conn,
+                        settings,
+                        message,
+                        run_id,
+                        session_id=None,
+                        result_path=result_path,
+                        out_dir=result_path.parent,
+                        fallback_text=last_text,
+                        deliver=delivery_label,
+                        notice_dir=notice_dir,
+                    )
+                except Exception as exc:
+                    notice = None
+                    print(f"restart watch error: {exc}", file=sys.stderr)
+                if notice is not None:
+                    seq += 1
+                    run_trace.record(notice, seq)
+                    batch.append((seq, notice))
             seq += 1
             event_seq = seq
             guard_denial = None
@@ -5014,6 +5525,7 @@ def _execute_job(
                     routed_out=guard_routes,
                     rewritten_out=guard_rewrites,
                     approved_out=guard_approvals,
+                    notice_dir=notice_dir,
                 )
             context_budget.remember_tool(
                 event, tool_names, tool_args, tool_verbs, tool_commands, tool_paths
@@ -5030,16 +5542,27 @@ def _execute_job(
             turn_action = turn_budget.observe(event)
             if turn_action == "warn":
                 seq += 1
+                wrap_text = turn_budget.wrap_up_text()
+                if notice_dir is not None:
+                    _queue_steer(
+                        settings.db_path,
+                        run_id,
+                        wrap_text,
+                        actor="turn_budget",
+                        notice_dir=notice_dir,
+                    )
                 wrap = _notice_event(
                     "turn_budget",
-                    turn_budget.wrap_up_text(),
+                    wrap_text,
                     {"turns": turn_budget.count, "limit": turn_budget.limit},
-                    delivery="trace_only",
+                    delivery=delivery_label,
                 )
                 run_trace.record(wrap, seq)
                 batch.append((seq, wrap))
             elif turn_action == "stop":
                 state["turn_budget"] = True
+                state["turn_budget_detail"] = turn_budget.detail()
+                batch.append((event_seq, event))
                 _checkpoint_result(
                     result_path,
                     cause="turn_budget",
@@ -5047,7 +5570,8 @@ def _execute_job(
                     stop_cause=stop_policy.TURN_BUDGET,
                     turns=turn_budget.count,
                 )
-                terminate_process(proc.pid)
+                record_stop_closure()
+                _terminate_after_stop(proc, kill_grace)
                 break
             live_usage["tokens"] = max(
                 live_usage["tokens"], task_budget.event_usage_tokens(event)
@@ -5082,7 +5606,8 @@ def _execute_job(
                             trigger,
                             db_path=settings.db_path,
                             run_id=run_id,
-                            delivery="trace_only",
+                            delivery=delivery_label,
+                            notice_dir=notice_dir,
                         )
                         seq += 1
                         batch.append((seq, trigger_event))
@@ -5121,7 +5646,8 @@ def _execute_job(
                     tool_names,
                     db_path=settings.db_path,
                     run_id=run_id,
-                    delivery="trace_only",
+                    delivery=delivery_label,
+                    notice_dir=notice_dir,
                 )
                 if context_event is not None:
                     _record_tool_post_context(run_trace, context_event)
@@ -5144,7 +5670,8 @@ def _execute_job(
                             tool_names,
                             db_path=settings.db_path,
                             run_id=run_id,
-                            delivery="trace_only",
+                            delivery=delivery_label,
+                            notice_dir=notice_dir,
                         )
                         if fail_context_event is not None:
                             _record_tool_fail_context(run_trace, fail_context_event)
@@ -5159,6 +5686,8 @@ def _execute_job(
                     cwd=str(cwd),
                     db_path=settings.db_path,
                     run_id=run_id,
+                    notice_dir=notice_dir,
+                    delivery=delivery_label,
                 )
                 if lint_event is not None:
                     seq += 1
@@ -5171,6 +5700,8 @@ def _execute_job(
                     read_pending,
                     db_path=settings.db_path,
                     run_id=run_id,
+                    notice_dir=notice_dir,
+                    delivery=delivery_label,
                 )
                 if nudge_event is not None:
                     seq += 1
@@ -5266,15 +5797,24 @@ def _execute_job(
                 state["loop_guard"] = loop_hit.payload()
                 if loop_hit.action == "warn":
                     # SI-072: one corrective notice before any kill. Job-mode
-                    # stdin is closed after the prompt, so this one is
-                    # trace-only (delivery="trace_only"); the guard rule is
-                    # stated up front in the prompt's # Limits block instead.
+                    # stdin is closed after the prompt: queue it for the CLI
+                    # postToolUse hook when in-band notices are enabled, else
+                    # it stays trace-only and the rule is stated up front in
+                    # the prompt's # Limits block.
                     seq += 1
+                    notice = _loop_notice(loop_hit)
+                    if notice_dir is not None:
+                        _queue_loop_notice(
+                            settings.db_path,
+                            run_id,
+                            notice,
+                            notice_dir=notice_dir,
+                        )
                     warning = _notice_event(
                         "loop_guard",
-                        _loop_notice(loop_hit),
+                        notice,
                         loop_hit.payload(),
-                        delivery="trace_only",
+                        delivery=delivery_label,
                     )
                     run_trace.record(warning, seq)
                     batch.append((seq, warning))
@@ -5294,6 +5834,7 @@ def _execute_job(
                 state["overflow"] = True
                 terminate_process(proc.pid)
                 break
+        drain_delivered()
         _flush_events(conn, run_id, batch)
         # A kill mid-message leaves no ``assistant.message`` terminator: keep
         # the pending deltas, the last words describe the run.
@@ -5321,10 +5862,7 @@ def _execute_job(
 
     turn_budget_detail = None
     if state["turn_budget"]:
-        turn_budget_detail = {
-            "turns": turn_budget.count,
-            "limit": turn_budget.limit,
-        }
+        turn_budget_detail = state["turn_budget_detail"] or turn_budget.detail()
         _record_turn_budget_stop(conn, run_id, message, turn_budget_detail)
 
     return ExecResult(
@@ -5345,6 +5883,14 @@ def _execute_job(
         loop_guard=state["loop_guard"],
         turns=turn_budget.count if turn_budget.enabled else None,
         turn_budget=turn_budget_detail,
+        subagent_turns=(
+            turn_budget.subagent_turns if turn_budget.enabled and turn_budget.subagent_turns else None
+        ),
+        subagent_turns_by_agent=(
+            dict(turn_budget.subagent_turns_by_agent)
+            if turn_budget.enabled and turn_budget.subagent_turns_by_agent
+            else None
+        ),
         task_budget=state["task_budget_detail"] if state["task_budget"] else None,
         stderr_tail=stderr_tail,
         skill=skill_loads.summary() if skill_loads is not None else None,
@@ -5402,6 +5948,7 @@ def _run_acp_turn(
     timeout: int,
     run_id: str,
     on_event,
+    watch=None,
 ) -> tuple[dict, list[dict], bool]:
     """Send the task prompt and deliver mid-turn steering requests.
 
@@ -5425,6 +5972,11 @@ def _run_acp_turn(
     timed_out = False
     try:
         while True:
+            if watch is not None:
+                try:
+                    watch()
+                except Exception as exc:  # never let the watcher kill a run
+                    print(f"restart watch error: {exc}", file=sys.stderr)
             steer = _claim_steer(conn, run_id)
             if steer is not None:
                 on_event(
@@ -5520,6 +6072,7 @@ def _execute_codex(
     last_text = {"text": ""}
     batch: list[tuple[int, dict]] = []
     seq = 0
+    last_restart_watch = [0.0]
 
     with RunLog(
         log_path,
@@ -5532,6 +6085,28 @@ def _execute_codex(
 
         def on_event(event: dict) -> None:
             nonlocal seq
+            moment = time.monotonic()
+            if moment - last_restart_watch[0] >= 1.0:
+                last_restart_watch[0] = moment
+                try:
+                    _notified, _intent, notice = _observe_restart(
+                        conn,
+                        settings,
+                        message,
+                        run_id,
+                        session_id=None,
+                        result_path=result_path,
+                        out_dir=out_dir,
+                        fallback_text=last_text["text"],
+                        deliver="trace_only",
+                    )
+                except Exception as exc:
+                    notice = None
+                    print(f"restart watch error: {exc}", file=sys.stderr)
+                if notice is not None:
+                    seq += 1
+                    run_trace.record(notice, seq)
+                    batch.append((seq, notice))
             seq += 1
             event_seq = seq
             kind = event.get("type")
@@ -5730,7 +6305,7 @@ def _execute_acp(
     overflow = {"hit": False}
     loop = {"hit": False, "error": None, "guard": None}
     handoff = {"seen": False}
-    turn_budget_state = {"hit": False}
+    turn_budget_state = {"hit": False, "detail": None}
     task_budget_state = {"hit": False, "detail": None}
     turn_budget = stop_policy.TurnBudget(stop_policy.turn_budget_for(settings))
     if task_budget_guard is None:
@@ -6053,12 +6628,16 @@ def _execute_acp(
             )
         elif turn_action == "stop":
             turn_budget_state["hit"] = True
+            turn_budget_state["detail"] = turn_budget.detail()
             _checkpoint_result(
                 result_path,
                 cause="turn_budget",
                 summary=text_tracker.summary(),
                 stop_cause=stop_policy.TURN_BUDGET,
                 turns=turn_budget.count,
+            )
+            _emit_terminal_closure(
+                None, run_id, turn_budget, reason=stop_policy.TURN_BUDGET, sink=sink
             )
             try:
                 if run_state["session"] is not None and run_state["current"]:
@@ -6159,8 +6738,30 @@ def _execute_acp(
         if entry is not None:
             pool.bind(entry, run_id=run_id, session_id=current_session)
 
+        def watch_restart() -> None:
+            notified_now, _intent, notice = _observe_restart(
+                conn,
+                settings,
+                message,
+                run_id,
+                session_id=current_session,
+                result_path=result_path,
+                out_dir=out_dir,
+                fallback_text=text_tracker.summary(),
+                deliver="steer",
+            )
+            if notice is not None:
+                on_event(notice)
+
         box, steers, timed_out = _run_acp_turn(
-            conn, session, current_session, prompt, timeout, run_id, on_event
+            conn,
+            session,
+            current_session,
+            prompt,
+            timeout,
+            run_id,
+            on_event,
+            watch=watch_restart,
         )
         if "error" in box:
             raise box["error"]
@@ -6216,6 +6817,8 @@ def _execute_acp(
                     broken = True
             except Exception:
                 broken = True
+            if turn_budget_state["hit"]:
+                broken = True
             pool.release(entry, broken=broken)
         elif session is not None:
             session.close()
@@ -6228,10 +6831,7 @@ def _execute_acp(
 
     turn_budget_detail = None
     if turn_budget_state["hit"]:
-        turn_budget_detail = {
-            "turns": turn_budget.count,
-            "limit": turn_budget.limit,
-        }
+        turn_budget_detail = turn_budget_state["detail"] or turn_budget.detail()
         _record_turn_budget_stop(conn, run_id, message, turn_budget_detail)
 
     return ExecResult(
@@ -6252,6 +6852,14 @@ def _execute_acp(
         loop_guard=loop["guard"],
         turns=turn_budget.count if turn_budget.enabled else None,
         turn_budget=turn_budget_detail,
+        subagent_turns=(
+            turn_budget.subagent_turns if turn_budget.enabled and turn_budget.subagent_turns else None
+        ),
+        subagent_turns_by_agent=(
+            dict(turn_budget.subagent_turns_by_agent)
+            if turn_budget.enabled and turn_budget.subagent_turns_by_agent
+            else None
+        ),
         task_budget=task_budget_state["detail"] if task_budget_state["hit"] else None,
         skill=skill_loads.summary(),
     )
@@ -6408,10 +7016,17 @@ def _run_message(
     transcript_path = settings.transcripts_dir / f"{run_id}.jsonl"
     log_path = settings.logs_dir / f"{run_id}.log"
 
-    runner_mode = refs.get("runner") if isinstance(refs, dict) and refs.get("runner") in {"job", "acp"} else agent.runner
+    requested_runner = refs.get("runner") if isinstance(refs, dict) else None
     codex_pilot = codex_runner.pilot_enabled(settings, agent)
-    if codex_pilot:
-        runner_mode = "codex"
+    turn_execution = runner_router.select_turn_runner(
+        requested_runner=requested_runner,
+        agent_runner=agent.runner,
+        codex_pilot=codex_pilot,
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    )
+    runner_mode = turn_execution.mode
 
     # SI-114: resolve the exact executable before a worktree or prompt is built.
     # A missing launcher is a typed host-config failure, not a burned attempt
@@ -6560,6 +7175,21 @@ def _run_message(
             hook_runner=hook_runner,
         )
 
+    resume_intent = restart_resume.get_intent(conn, message["id"])
+    if (
+        restart_resume.is_active(resume_intent)
+        and resume_intent.get("session_id")
+        and not message["session_id"]
+    ):
+        conn.execute(
+            "UPDATE messages SET session_id = ?, updated_at = ? WHERE id = ?",
+            (resume_intent["session_id"], db.iso(), message["id"]),
+        )
+        fresh_message = conn.execute(
+            "SELECT * FROM messages WHERE id = ?", (message["id"],)
+        ).fetchone()
+        if fresh_message is not None:
+            message = fresh_message
     session_id, resume, session_reset = plan_session(
         message, settings, conn=conn, cwd=cwd
     )
@@ -6648,6 +7278,7 @@ def _run_message(
         )
 
     prompt_meta: dict = {}
+    prompt_assembly_started = time.monotonic()
     prompt = build_prompt(
         agent=agent,
         project=project,
@@ -6666,7 +7297,20 @@ def _run_message(
         prompt_tail=prompt_tail,
         spill_dir=trace_store.runs_dir(settings.runtime_dir) / str(run_id),
     )
+    restart_block = restart_resume.prompt_block(conn, message["id"])
+    if restart_block:
+        prompt = prompt + restart_block
+        prompt_meta["restart_resume"] = True
+    else:
+        pending_restart = restart_mod.pending(settings)
+        if pending_restart is not None:
+            prompt = prompt + restart_resume.pending_prompt_notice(
+                str(pending_restart.get("reason") or ""),
+                restart_resume.checkpoint_path_for(out_dir),
+            )
+            prompt_meta["restart_queued"] = True
     prompt_meta.update(context_meta)
+    prompt_meta["duration_ms"] = round((time.monotonic() - prompt_assembly_started) * 1000.0, 1)
     run_trace.record_prompt(prompt_meta)
     preloaded_skills = list(prompt_meta.get("skill_triggers") or [])
     for item in preloaded_skills:
@@ -6714,11 +7358,36 @@ def _run_message(
         run_id,
         {"message": message["id"], "agent": agent.name, "session": session_id, "sandbox": sandbox, "cwd": str(cwd)},
     )
+    if restart_resume.is_active(restart_resume.get_intent(conn, message["id"])):
+        restart_resume.mark_resumed(
+            conn,
+            message_id=message["id"],
+            run_id=run_id,
+            session_id=session_id,
+            resumed=resume,
+        )
 
     env = run_env(settings, agent, profile_dir, project=project)
     if worktree_info is not None:
         env["AGENTS_WORKTREE"] = str(worktree_info.path)
         env["AGENTS_BRANCH"] = worktree_info.branch
+    # Job-mode notices ride the repo-owned CLI plugin hook when enabled; the
+    # ACP path already steers through the DB and needs no notice directory.
+    notice_dir = None
+    if (
+        runner_mode == "job"
+        and not codex_pilot
+        and stop_policy.in_band_notices(settings)
+        and cli_notices.plugin_dir(settings).is_dir()
+    ):
+        candidate = cli_notices.notices_dir(out_dir)
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            candidate = None
+        notice_dir = candidate
+    if notice_dir is not None:
+        env["AGENTS_NOTICE_DIR"] = str(notice_dir)
     proctitle.apply(settings, env)
 
     handoff = {"done": False}
@@ -6777,6 +7446,8 @@ def _run_message(
             if worktree_info is not None:
                 attempt_env["AGENTS_WORKTREE"] = str(worktree_info.path)
                 attempt_env["AGENTS_BRANCH"] = worktree_info.branch
+            if notice_dir is not None:
+                attempt_env["AGENTS_NOTICE_DIR"] = str(notice_dir)
         if codex_pilot:
             return _execute_codex(
                 conn=conn,
@@ -6879,8 +7550,15 @@ def _run_message(
             org=org,
             task_budget_guard=task_budget_guard,
             preloaded_skills=preloaded_skills,
+            notice_dir=notice_dir,
         )
-        if resume_flag and _missing_session(result):
+        if runner_router.fresh_after_missing_session(
+            resume=resume_flag,
+            missing_session=_missing_session(result),
+            home=settings.home,
+            agent=agent.name,
+            run_id=run_id,
+        ):
             # The stored session is gone at the provider. Recreate it under the
             # same id instead of failing the message's attempt.
             db.audit(
@@ -6930,6 +7608,7 @@ def _run_message(
                 org=org,
                 task_budget_guard=task_budget_guard,
                 preloaded_skills=preloaded_skills,
+                notice_dir=notice_dir,
             )
         return result
 
@@ -6943,6 +7622,22 @@ def _run_message(
         on_handoff_cb=on_handoff,
         attempt_timeout=timeout,
     )
+
+    suspended = _suspend_for_restart(
+        conn,
+        settings,
+        message,
+        agent,
+        run_id,
+        execution,
+        result_path=result_path,
+        out_dir=out_dir,
+        transcript_path=transcript_path,
+        hook_runner=hook_runner,
+    )
+    if suspended is not None:
+        _unregister_checkpoint(run_id)
+        return suspended
 
     _unregister_checkpoint(run_id)
     exit_code = execution.exit_code
@@ -6973,24 +7668,19 @@ def _run_message(
     def read_result() -> tuple[AgentResult | None, list[str]]:
         """Parse and shape-check result.json; None plus errors when unusable."""
         try:
-            data = json.loads(result_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
+            text = result_path.read_text(encoding="utf-8")
+        except OSError as exc:
             return None, [f"cannot parse result.json: {exc}"]
-        errors = result_guard.validate_result(data)
-        if errors:
-            return None, errors
-        errors = result_guard.schema_errors(data, result_schema or {})
-        if errors:
-            return None, errors
-        errors = result_guard.verify_required_errors(
-            data, repo_work=repo_work, enforce=verify_enforced
+        validation = runner_router.validate_result(
+            text,
+            result_schema=result_schema or {},
+            repo_work=repo_work,
+            verify_enforced=verify_enforced,
+            home=settings.home,
+            agent=agent.name,
+            run_id=run_id,
         )
-        if errors:
-            return None, errors
-        try:
-            return AgentResult.from_dict(data), []
-        except ValidationError as exc:
-            return None, [str(exc)]
+        return validation.result, list(validation.errors)
 
     def has_agent_result() -> bool:
         """True when result.json may hold an agent result (not our checkpoint).
@@ -7274,22 +7964,23 @@ def _run_message(
         else:
             error = error or "agent did not write result.json; recovered from final message"
 
-    if timed_out:
-        result.status = "failed"
-        error = error or f"timed out after {timeout}s"
-        result.summary = result.summary or error
-    elif execution_error:
-        # A loop/cap/ACP failure explains the outcome better than the raw signal
-        # that killed the process. Keep it so the retry policy can recognise a
-        # runaway and clear the poisoned session.
-        result.status = "failed"
-        error = execution_error
-        result.summary = result.summary or error
-    elif exit_code not in (0, None):
-        result.status = "failed"
-        tail = _tail(log_path, 500)
-        error = f"copilot exited with code {exit_code}" + (f": {tail}" if tail else "")
-        result.summary = result.summary or error
+    classification = runner_router.classify_outcome(
+        status=result.status,
+        summary=result.summary or "",
+        error=error,
+        timed_out=timed_out,
+        execution_error=execution_error,
+        exit_code=exit_code,
+        timeout=timeout,
+        error_tail=_tail(log_path, 500),
+        missing_result=False,
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    )
+    result.status = classification.status
+    error = classification.error
+    result.summary = classification.summary
 
     # A default-done with no usable content, or one recovered from a transcript
     # that stops mid-turn, is not a done: report the real failure class so the
@@ -7427,7 +8118,15 @@ def _run_message(
 
     # A recovered result (no result.json) cannot be repaired, but it still must
     # not close a repo-work done without a verify when the policy is enforced.
-    if result.status == "done" and repo_work and verify_enforced and not result.verify:
+    if runner_router.verify_gate(
+        status=result.status,
+        repo_work=repo_work,
+        verify_enforced=verify_enforced,
+        verify=result.verify,
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    ):
         reason = result_guard.VERIFY_ERROR
         db.audit(
             conn,
@@ -7523,12 +8222,19 @@ def _run_message(
                     "output_tail": verify_outcome.get("output_tail"),
                 }
             )
-            if verify_outcome["exit_code"] != 0 and result.status != "failed":
+            verify_status = runner_router.verify_outcome_status(
+                status=result.status,
+                exit_code=verify_outcome["exit_code"],
+                home=settings.home,
+                agent=agent.name,
+                run_id=run_id,
+            )
+            if verify_status == "failed" and result.status != "failed":
                 # SI-203: a failing verify always ends the run failed, even if
                 # the feedback turn rewrote result.json to another status.
-                reason = (
-                    f"verify command failed (exit {verify_outcome['exit_code']}): "
-                    f"{verify_command}"
+                reason = runner_router.verify_failure_reason(
+                    exit_code=verify_outcome["exit_code"],
+                    command=verify_command,
                 )
                 result.status = "failed"
                 result.summary = (
@@ -7583,23 +8289,17 @@ def _run_message(
 
     # SI-071: a failed run names the grace/signal death in its result.json, so
     # no failure is left as a bare exit 128+N. Normal exits carry no cause.
-    stop_cause = execution.stop_cause if result.status == "failed" else None
-    if execution.stop_cause in (
-        stop_policy.TURN_BUDGET,
-        stop_policy.TASK_BUDGET,
-    ):
-        # SI-088/SI-168: a budget stop is recorded even if the agent still
-        # wrote a result, because the audit row must explain why the run ended.
-        stop_cause = execution.stop_cause
-    if stop_cause is None and result.status == "failed":
-        stop_cause = stop_policy.classify_exit(
-            exit_code,
-            timed_out=timed_out,
-            log_text=_tail(log_path, 4000),
-        )
-    if missing_result:
-        # The run exited normally; the result was missing, not the signal cause.
-        stop_cause = None
+    stop_cause = runner_router.classify_stop(
+        status=result.status,
+        execution_stop_cause=execution.stop_cause,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        log_tail=_tail(log_path, 4000),
+        missing_result=bool(missing_result),
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    )
 
     # SI-070: the final write happens last, after capping and stop-loss, so
     # result.json reflects exactly the status/summary that _finish_run stores.
@@ -7632,6 +8332,10 @@ def _run_message(
         tokens["context"] = execution.context
     if execution.turns is not None:
         tokens["turns"] = execution.turns
+    if execution.subagent_turns:
+        tokens["subagent_turns"] = execution.subagent_turns
+        if execution.subagent_turns_by_agent:
+            tokens["subagent_turns_by_agent"] = execution.subagent_turns_by_agent
     # SI-060 phase 2 stop-loss. Disabled (the unconfigured org) skips
     # observation entirely; an explicit enforce:false only writes advice.
     error, stop_loss_stopped = _apply_stop_loss(settings, run_id, tokens, result, error)
@@ -7781,80 +8485,52 @@ def _run_message(
         },
     )
 
-    message_state = "done"
-    if result.status in {"needs_input", "blocked"}:
-        message_state = "needs_input"
-    elif result.status == "failed":
-        message_state = "failed"
-    elif message["type"] in {"report", "question"}:
-        # The human asked for a report or an answer: successful completion is
-        # acknowledged, not assumed. ``user_review`` is terminal (never re-run)
-        # but stays out of the done view until acknowledged.
-        message_state = "user_review"
-
     current = conn.execute("SELECT state FROM messages WHERE id = ?", (message["id"],)).fetchone()
     current_state = current["state"] if current is not None else None
-    finished_elsewhere = False
-    if current_state == "cancelled":
-        message_state = "cancelled"
-        error = error or "cancelled by operator"
-    elif current_state == "waiting":
-        # The agent handed a test run to the lane mid-turn; keep the parked
-        # wait so resolve_waiting can resume this message with the outcome.
-        message_state = "waiting"
-    elif current_state is not None and current_state not in ("claimed", "running"):
-        # Someone else owns the message now (retry or resolve_waiting requeued
-        # it while this run finished): never overwrite their state.
-        message_state = current_state
-        # A terminal row means another actor already finished and reported this
-        # message. Re-applying the same value is not free: it bumps updated_at,
-        # re-archives the inbox file and queues a second outbox report.
-        finished_elsewhere = current_state in inbox.TERMINAL_STATES
-
-    reset_session = False
-    thinking_recovery = False
-    error_text = f"{error or ''} {result.summary}"
-    reset_reason = None
-    reset_detail = None
-    session_in_use_recovery = False
-    # SI-116: an external SIGTERM is transient. Keep the session so the bounded
-    # requeue below continues the work instead of re-paying the fresh prefix.
-    # An operator opts out with AGENTS_SIGTERM_RESUME=off (or RETRY_RESUME=never).
-    sigterm_resume = (
-        message_state == "failed"
-        and not finished_elsewhere
-        and stop_cause == stop_policy.EXTERNAL_SIGTERM
-        and sigterm_resume_enabled(settings)
+    state_plan = runner_router.claim_enqueue(
+        result_status=result.status,
+        message_type=message["type"],
+        current_state=current_state,
+        error=error,
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
     )
-    if sigterm_resume:
-        pass
-    elif (
-        "repeated tool call loop" in error_text
-        or "repeated similar tool call loop" in error_text
-        or "tool call loop without progress" in error_text
-        or "tool call cap reached" in error_text
-    ):
-        reset_reason = "runaway tool loop or tool cap; starting fresh"
-    elif "event cap exceeded" in error_text:
-        reset_reason = "event cap exceeded; starting fresh"
-    elif last_attempt_thinking_400(conn, message["id"]):
-        # The provider rejects a replayed conversation whose thinking blocks the
-        # CLI dropped. That 400 only ever reaches the transcript's session.error
-        # event, never stderr, so the exit-1 error above is a truncated log tail:
-        # resolve it from the run's events or the retry resumes the same session
-        # and dies the same way. Name the cause in the message error; the tail
-        # and the discarded run's cost belong in the audit detail.
+    message_state = state_plan.message_state
+    finished_elsewhere = state_plan.finished_elsewhere
+    error = state_plan.error
+
+    retry_plan = runner_router.plan_retry(
+        message_state=message_state,
+        finished_elsewhere=finished_elsewhere,
+        stop_cause=stop_cause,
+        sigterm_resume_enabled=sigterm_resume_enabled(settings),
+        error=error,
+        summary=result.summary or "",
+        last_attempt_thinking_400=last_attempt_thinking_400(conn, message["id"]),
+        resume=resume,
+        session_in_use_attempts=session_in_use_recovery_attempts(conn, message["id"]),
+        last_attempt_session_in_use=last_attempt_session_in_use(
+            conn, message["id"], error
+        ),
+        timed_out=timed_out,
+        is_replay_error=is_replay_error(f"{error or ''} {result.summary}"),
+        exit_code=exit_code,
+        thinking_cause=THINKING_400_CAUSE,
+        session_in_use_cause=SESSION_IN_USE_CAUSE,
+        home=settings.home,
+        agent=agent.name,
+        run_id=run_id,
+    )
+    sigterm_resume = retry_plan.sigterm_resume
+    reset_session = retry_plan.reset_session
+    thinking_recovery = retry_plan.thinking_recovery
+    session_in_use_recovery = retry_plan.session_in_use_recovery
+    reset_reason = retry_plan.reset_reason
+    reset_detail = None
+    if retry_plan.rule == "thinking_400":
         reset_detail = thinking_400_reset_detail(conn, message["id"], error)
-        reset_reason = THINKING_400_CAUSE
-        thinking_recovery = True
-    elif (
-        resume
-        and session_in_use_recovery_attempts(conn, message["id"]) < 1
-        and last_attempt_session_in_use(conn, message["id"], error)
-    ):
-        # SI-115: a session another process still owns cannot be resumed. The
-        # message keeps its work, gets a fresh conversation, and records the
-        # recovery once so a genuine repeat can still fail instead of looping.
+    elif retry_plan.rule == "session_in_use":
         reset_detail = {
             "reason": SESSION_IN_USE_CAUSE,
             "message_id": message["id"],
@@ -7862,22 +8538,8 @@ def _run_message(
             "session": message["session_id"],
             "action": "fresh",
         }
-        reset_reason = SESSION_IN_USE_CAUSE
-        session_in_use_recovery = True
-    elif timed_out and resume:
-        reset_reason = "timed out while resuming; starting fresh"
-    elif resume and is_replay_error(error_text):
-        reset_reason = "provider rejected session replay; starting fresh"
-    elif stop_cause == stop_policy.EXTERNAL_SIGTERM and resume:
-        # SI-116 opt-out: an operator who disabled SIGTERM requeue-resume gets
-        # a fresh conversation instead of silently continuing the old one.
-        reset_reason = "SIGTERM requeue-resume disabled; starting fresh"
-    elif resume and exit_code == -15:
-        # The process was force-killed (cancel/timeout/guard) while resuming.
-        # Continuing that native session tends to fail immediately. An external
-        # SIGTERM never reaches here: sigterm_resume keeps its session above.
-        reset_reason = "run terminated while resuming; starting fresh"
-    if message_state == "failed" and reset_reason and not finished_elsewhere:
+    error = retry_plan.error
+    if reset_session:
         conn.execute("UPDATE messages SET session_id = NULL WHERE id = ?", (message["id"],))
         db.audit(
             conn,
@@ -7894,19 +8556,8 @@ def _run_message(
                 run_id,
                 reset_detail,
             )
-        if reset_detail is not None:
-            error = f"{reset_reason}; cleared session; retrying fresh"
-        else:
-            error = (error or "run failed") + " | cleared session; retrying fresh"
-        reset_session = True
 
-    if message_state in ("waiting", "queued", "claimed", "running"):
-        pass
-    elif finished_elsewhere:
-        # Already finished by another actor: leave the row, the inbox file and
-        # the outbox alone instead of re-archiving and re-reporting this run.
-        pass
-    elif message_state == "failed":
+    if state_plan.apply == "fail":
         fresh = conn.execute("SELECT * FROM messages WHERE id = ?", (message["id"],)).fetchone()
         # The provider 400 gets one recovery attempt per message: a fresh
         # session (the replay is what it rejects) is already built by the reset
@@ -7925,6 +8576,13 @@ def _run_message(
             max_attempts=1 if (stop_loss_stopped or recovery_spent) else None,
             backoff_seconds=0 if (reset_session or sigterm_resume) else settings.get_int("AGENTS_RETRY_BACKOFF", 30),
         )
+        if message_state == "queued":
+            restart_resume.mark_resume_retry(
+                conn,
+                message_id=message["id"],
+                run_id=run_id,
+                reason=retry_plan.rule or "run failed",
+            )
         if sigterm_resume:
             # The requeue keeps the session, so the next attempt continues the
             # conversation. ``inbox.fail`` still counts the attempt and
@@ -7961,7 +8619,7 @@ def _run_message(
                     "payload": thinking_400_payload(conn, message["id"]),
                 },
             )
-    else:
+    elif state_plan.apply == "set_state":
         inbox.set_state(conn, message["id"], message_state, mailbox=mailbox)
 
     # P6: a terminal child may complete its parent's join group. One roll-up
@@ -8387,6 +9045,10 @@ def _finish_run(
     # log read to attribute to an agent.
     if status == "failed":
         error = error_with_session_failure(conn, run_id, error)
+    started_row = conn.execute(
+        "SELECT started_at FROM runs WHERE id = ?", (run_id,)
+    ).fetchone()
+    started_at = started_row["started_at"] if started_row is not None else None
     conn.execute(
         """
         UPDATE runs
@@ -8412,6 +9074,20 @@ def _finish_run(
     # A steer that raced the end of the run is never delivered; close it out so
     # it cannot look pending forever.
     conn.execute("UPDATE steering SET state = 'dropped' WHERE run_id = ? AND state = 'pending'", (run_id,))
+    try:
+        cost = metrics.usage_cost(
+            tokens or {}, basis=metrics.cost_basis(started_at)
+        )
+        expansion_profile.record_run(
+            settings.home,
+            run_id=run_id,
+            agent=agent.name,
+            status=status,
+            usd=cost.get("usd", 0.0),
+            tokens=tokens or {},
+        )
+    except Exception:
+        pass
 
 
 def _proc_stat(pid: int) -> tuple[str, str] | None:

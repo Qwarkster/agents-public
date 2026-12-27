@@ -176,6 +176,9 @@ class MemoryServer:
             value = str(arguments.get("value") or "").strip()
             if not key or not value:
                 return self.text("key and value are required", is_error=True)
+            shape_error = memory_store.fact_shape_error(key, value)
+            if shape_error:
+                return self.text(shape_error, is_error=True)
             scope, owner = memory_store.normalize_scope(arguments.get("scope"), self.agent)
             memory_store.upsert(
                 self.conn,
@@ -185,6 +188,7 @@ class MemoryServer:
                 value=value,
                 confidence=float(arguments.get("confidence") or 0.7),
                 source_message="mcp",
+                expires_at=memory_store.default_expires_at(key),
             )
             memory_store.append_fact(self.settings.home, scope, self.profile_dir, key, value, source="mcp")
             return self.text(f"stored {scope} fact: {key}")

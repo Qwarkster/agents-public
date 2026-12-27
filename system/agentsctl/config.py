@@ -3,7 +3,7 @@
 Two sources of truth:
 
 * ``copilot.env`` in the org root: provider + email credentials (never committed).
-* ``system/config/org.json``: agents, projects, schedules and defaults.
+* ``system/config/org.json``: agents, projects and defaults; ``system/config/schedules.json``: schedules.
 
 Environment variables always win over ``copilot.env`` so systemd units, CI and
 ad-hoc shells can override without editing files.
@@ -22,6 +22,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from typing import TypedDict, get_type_hints
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import tiers, version_pin
@@ -1168,6 +1169,9 @@ class ProjectConfig:
     # The branch a merge deploys from. Set only for projects with a standing
     # deploy ask: a run that merges into it and closes done must ask.
     deploy_branch: str | None = None
+    # Merges into ``deploy_branch`` are already covered by a standing human
+    # deploy approval: the result guard records no deploy ask for them.
+    deploy_standing_approval: bool = False
     worktree_base: str | None = None
     # Shell commands run once in the checkout before an agent starts (SI-096).
     # Empty means no setup: no subprocess, no stamp and no trace line.
@@ -1183,6 +1187,11 @@ class ProjectConfig:
     # (``locations.<site>.window`` in org.json). UpstreamApp sets ``office`` so
     # work routes to office during office business hours and home outside them.
     exclusive_window: str | None = None
+    # Slug this site-local registration corresponds to in the tracked shipped
+    # registry when the two names differ (for example after the public
+    # conversion privacy scrub renamed a site's project rows). The drift check
+    # accepts the row when either slug is in the shipped office allowlist.
+    shipped_slug: str | None = None
     # ``deliverable``: the owner takes feature, doc and code work.
     # ``maintenance``: the local checkout exists only for site-local upkeep
     # (install, panel/binary, reading); deliverable work belongs to the owner.
@@ -1323,9 +1332,11 @@ class Org:
     # None keeps the metrics default; warn-only, never an exit code.
     cache_hit_warn_delta_pp: float | None = None
     # Send-work backends (S2 Low Power): ``{"low_power": {"enabled": false,
-    # "percentage": 100}}``. The percentage is the manual cap default (100, 50
-    # or 25); runtime state holds the operator's choice. Empty means every
-    # send-work backend stays off; nothing turns itself on.
+    # "agents": 2}}`` (or legacy ``"percentage": 100``). ``agents`` is the
+    # active-agent default, clamped to max_parallel at runtime; the legacy
+    # percentage (100, 50 or 25) maps to absolute counts at the normal cap.
+    # Runtime state holds the operator's choice. Empty means every send-work
+    # backend stays off; nothing turns itself on.
     sendwork: dict = field(default_factory=dict)
     # Consent allowlist for per-agent provider lanes: ``{"allow": ["scout"]}``.
     # Empty (the default) means no agent may carry a non-empty ``provider``
@@ -1346,6 +1357,12 @@ class Org:
     # are unchanged; flipping a shared stage to enforce is an org config
     # change and is never done by code.
     policies: dict = field(default_factory=dict)
+    # Event-driven PR triage dispatch: ``{"enabled": true,
+    # "dedupe_seconds": 300}``. A PR submission event (opened, reopened,
+    # synchronize, ready_for_review) enqueues one triage task to the project's
+    # pm; the 20m sched_pr_triage tick stays the fallback backstop. Absent
+    # means enabled with the default dedupe window.
+    pr_events: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "Org":
@@ -1358,8 +1375,7 @@ class Org:
             data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             raise ConfigError(f"{path}: invalid JSON: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ConfigError(f"{path}: top level must be a JSON object")
+        data = validate_org_config(data, path)
 
         agents_raw = data.get("agents")
         if not isinstance(agents_raw, dict) or not agents_raw:
@@ -1614,16 +1630,26 @@ class Org:
                 worktrees=_as_str(item.get("worktrees"), f"{where}.worktrees"),
                 branch_prefix=_as_str(item.get("branch_prefix"), f"{where}.branch_prefix"),
                 deploy_branch=_as_str(item.get("deploy_branch"), f"{where}.deploy_branch"),
+                deploy_standing_approval=(
+                    item.get("deploy_standing_approval")
+                    if isinstance(item.get("deploy_standing_approval"), bool)
+                    else False
+                ),
                 worktree_base=_as_str(item.get("worktree_base"), f"{where}.worktree_base"),
                 setup=_as_str_list(item.get("setup"), f"{where}.setup"),
                 isolation=(_as_str(item.get("isolation"), f"{where}.isolation") or "host").lower(),
                 site=site,
                 exclusive_window=exclusive_window,
+                shipped_slug=_as_str(
+                    item.get("shipped_slug"), f"{where}.shipped_slug"
+                ),
                 scope=scope,
                 services=services,
                 build_cache=_as_build_cache(item.get("build_cache"), f"{where}.build_cache"),
                 hooks=project_hooks,
             )
+
+        _apply_host_project_repos(path, projects)
 
         mapped_units: dict[str, str] = {}
         for slug, project in projects.items():
@@ -1652,42 +1678,9 @@ class Org:
                     )
                 mapped_units[unit] = slug
 
-        schedules_raw = data.get("schedules") or []
-        if not isinstance(schedules_raw, list):
-            raise ConfigError(f"{path}: 'schedules' must be a list")
-        schedules: list[dict] = []
-        for index, item in enumerate(schedules_raw):
-            where = f"schedules[{index}]"
-            if not isinstance(item, dict):
-                raise ConfigError(f"{path}: {where} must be an object")
-            agent_name = item.get("agent")
-            if agent_name not in agents:
-                raise ConfigError(f"{path}: {where}.agent {agent_name!r} is not a configured agent")
-            if not item.get("cron") and not item.get("every"):
-                raise ConfigError(f"{path}: {where} needs 'cron' or 'every'")
-            if item.get("guard") is not None and not isinstance(item.get("guard"), str):
-                raise ConfigError(f"{path}: {where}.guard must be a shell command string")
-            if item.get("acceptance_command") is not None and not isinstance(
-                item.get("acceptance_command"), str
-            ):
-                raise ConfigError(
-                    f"{path}: {where}.acceptance_command must be a shell command string"
-                )
-            timezone_name = item.get("tz")
-            if timezone_name is not None:
-                if not isinstance(timezone_name, str) or not timezone_name.strip():
-                    raise ConfigError(f"{path}: {where}.tz must be an IANA timezone name")
-                try:
-                    ZoneInfo(timezone_name)
-                except (ZoneInfoNotFoundError, ValueError) as exc:
-                    raise ConfigError(
-                        f"{path}: {where}.tz {timezone_name!r} is not a known timezone"
-                    ) from exc
-            schedule = dict(item)
-            schedule.setdefault("enabled", True)
-            schedule.setdefault("type", "task")
-            schedule.setdefault("priority", "normal")
-            schedules.append(schedule)
+        from . import schedule_store as _schedule_store
+
+        schedules, _, _ = _schedule_store.load_schedules(path, data, agents)
 
         from . import ingress as _ingress
 
@@ -1933,6 +1926,15 @@ class Org:
                 )
             low_power_cfg["enabled"] = lp_enabled
             low_power_cfg["percentage"] = pct_raw
+            if "agents" in low_power_cfg:
+                agents_raw = low_power_cfg["agents"]
+                if (isinstance(agents_raw, bool) or not isinstance(agents_raw, int)
+                        or agents_raw < 0):
+                    raise ConfigError(
+                        f"{path}: sendwork.low_power.agents must be a non-negative"
+                        " integer"
+                    )
+                low_power_cfg["agents"] = agents_raw
             sendwork["low_power"] = low_power_cfg
 
         locations_raw = data.get("locations") or {}
@@ -1980,6 +1982,8 @@ class Org:
                 raise ConfigError(f"{path}: branches.base must be a non-empty string")
             branches["base"] = branch_base.strip()
 
+        pr_events = _parse_pr_events(data.get("pr_events"), f"{path}: pr_events")
+
         return cls(
             agents=agents,
             projects=projects,
@@ -2007,6 +2011,7 @@ class Org:
             fallback_models=fallback_models,
             branches=branches,
             policies=policies,
+            pr_events=pr_events,
         )
 
     def shadow_stage(self, stage: str) -> bool:
@@ -2047,6 +2052,82 @@ class Org:
 
     def enabled_agents(self) -> list[AgentConfig]:
         return [a for a in self.agents.values() if a.enabled]
+
+
+# Host-local project repo overrides. After the public-conversion privacy scrub
+# the tracked ``system/config/org.json`` carries placeholder ``example-org/<slug>``
+# repos; the real private ``owner/name`` must not return to tracked config, so a
+# host records the real repo map in ``runtime/config/project-repos.json`` (gitignored
+# runtime state) or the file named by ``AGENTS_PROJECT_REPOS``. Missing file means
+# no override and the tracked registry stays authoritative.
+PROJECT_REPOS_REL = "runtime/config/project-repos.json"
+
+
+def _project_repos_path(org_path: Path) -> Path:
+    # ``<checkout>/system/config/org.json`` -> ``<checkout>/runtime/config/project-repos.json``
+    root = org_path.resolve().parents[2] if len(org_path.resolve().parents) >= 3 else org_path.parent
+    override = (os.environ.get("AGENTS_PROJECT_REPOS") or "").strip()
+    if not override:
+        override = (_read_env_file(root / "copilot.env").get("AGENTS_PROJECT_REPOS") or "").strip()
+    if override:
+        target = Path(override).expanduser()
+        return target if target.is_absolute() else (root / target).resolve()
+    return root / PROJECT_REPOS_REL
+
+
+def _apply_host_project_repos(org_path: Path, projects: dict) -> None:
+    """Replace placeholder project ``repo`` values from a host-local map.
+
+    The map is ``{slug: "owner/name"}``. Only an existing project's blank or
+    ``example-org/`` placeholder repo is replaced: a real repo already in the
+    tracked registry stays, so the override never silently retargets a project
+    the registry names explicitly. A malformed file fails loud rather than
+    falling back to a placeholder that makes triage crash.
+    """
+    path = _project_repos_path(org_path)
+    if not path.is_file():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"{path}: invalid project repos override: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: top level must be an object of {{slug: repo}}")
+    for slug, repo in raw.items():
+        owner, sep, name = (repo or "").strip().partition("/") if isinstance(repo, str) else ("", "", "")
+        if not sep or not owner or not name or any(ch.isspace() for ch in owner + name):
+            raise ConfigError(f"{path}: {slug!r} must map to an 'owner/name' repo")
+        project = projects.get(slug)
+        if project is None:
+            raise ConfigError(f"{path}: unknown project {slug!r}")
+        tracked = project.repo or ""
+        if tracked and not tracked.lower().startswith("example-org/"):
+            continue
+        project.repo = f"{owner}/{name}"
+
+
+def _parse_pr_events(raw: object, where: str) -> dict:
+    """Validate the optional ``pr_events`` block; absent means enabled default."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be an object")
+    unknown = set(raw) - {"enabled", "dedupe_seconds"}
+    if unknown:
+        raise ConfigError(
+            f"{where} has unknown keys: {', '.join(sorted(unknown))}"
+        )
+    out: dict = {}
+    if "enabled" in raw:
+        if not isinstance(raw["enabled"], bool):
+            raise ConfigError(f"{where}.enabled must be a boolean")
+        out["enabled"] = raw["enabled"]
+    if "dedupe_seconds" in raw:
+        value = raw["dedupe_seconds"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ConfigError(f"{where}.dedupe_seconds must be an integer >= 0")
+        out["dedupe_seconds"] = value
+    return out
 
 
 def _parse_policies(raw: dict, where: str) -> dict:
@@ -2156,6 +2237,10 @@ def office_registry_drift(
         if slug not in allowed_slugs
         and not (
             isinstance(item, dict)
+            and item.get("shipped_slug") in allowed_slugs
+        )
+        and not (
+            isinstance(item, dict)
             and (
                 item.get("repo") in allowed_repos
                 or (
@@ -2165,3 +2250,76 @@ def office_registry_drift(
             )
         )
     )
+
+
+class OrgConfigSchema(TypedDict, total=False):
+    """Typed top-level schema of ``system/config/org.json`` (Track 1, option C).
+
+    Every key classified by the Track 0 usage audit is typed here, plus the
+    optional top-level blocks ``Org.load`` parses but the shipped file omits
+    (``defaults``, ``fallback_models``, ``branches``). ``schedules`` and
+    ``fallback_models`` are lists; every other top-level block is an object.
+    """
+
+    web: dict
+    outbox: dict
+    workspace: dict
+    disk: dict
+    hooks: dict
+    tool_guards: dict
+    stop_policy: dict
+    deviation: dict
+    limits: dict
+    spend: dict
+    provider_lanes: dict
+    agents: dict
+    projects: dict
+    locations: dict
+    schedules: list
+    prompt: dict
+    memory: dict
+    retention: dict
+    policies: dict
+    external_callers: dict
+    sendwork: dict
+    pr_events: dict
+    defaults: dict
+    fallback_models: list
+    branches: dict
+
+
+ORG_CONFIG_TOP_LEVEL_TYPES: dict[str, type] = get_type_hints(OrgConfigSchema)
+
+# Top-level keys Org.load reads with no fallback default: a missing (or
+# wrong-typed) key refuses to load instead of defaulting. The audit verb lists
+# them as ``read_with_no_default``; every other classified key defaults to
+# {} / [] / None.
+ORG_CONFIG_NO_DEFAULT: dict[str, str] = {
+    "agents": "Org.load requires a non-empty object; missing raises ConfigError",
+}
+
+
+def validate_org_config(data: object, path: Path | str = "org.json") -> dict:
+    """Validate the top-level ``org.json`` document against the typed schema.
+
+    Unknown top-level keys fail with ``ConfigError`` so an unclassified block or
+    a typo cannot be silently ignored during the rewrite. ``None`` keeps its
+    historical meaning of an absent optional block; ``agents`` stays required
+    and is checked by its own non-empty-object branch in ``Org.load``.
+    """
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: top level must be a JSON object")
+    unknown = set(data) - set(ORG_CONFIG_TOP_LEVEL_TYPES)
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown top-level key(s): {', '.join(sorted(unknown))}"
+        )
+    for key, expected in ORG_CONFIG_TOP_LEVEL_TYPES.items():
+        if key not in data or data[key] is None:
+            continue
+        if not isinstance(data[key], expected):
+            if key == "agents":
+                raise ConfigError(f"{path}: 'agents' must be a non-empty object")
+            label = "an object" if expected is dict else "a list"
+            raise ConfigError(f"{path}: '{key}' must be {label}")
+    return data

@@ -13,6 +13,7 @@ absolute paths and incidental ids. Records are pipe-separated without padding;
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 NEXT_PREFIX = "next: "
@@ -20,7 +21,49 @@ CONCISE_ENV = "AGENTS_CONCISE"
 TELEMETRY_ACTION = "cli.read"
 
 
-def add_flag(parser, help_text: str | None = None) -> None:
+@dataclass(frozen=True)
+class VerbPolicy:
+    """Explicit concise-output policy for one covered read verb."""
+
+    verb: str
+    concise: bool
+    env_default: bool
+    flag: bool = True
+    note: str = ""
+
+
+# Every covered read verb names its own policy instead of inheriting one global
+# AGENTS_CONCISE switch: whether a concise form exists, whether the runner's
+# agent-process default selects it, and whether the parser accepts the flag.
+VERB_POLICY: dict[str, VerbPolicy] = {
+    "ls": VerbPolicy("ls", True, True, note="one pipe-separated message record per row"),
+    "show": VerbPolicy("show", True, True, note="keeps state, subject, error and next command"),
+    "status": VerbPolicy("status", True, True, note="agent queue and spend counters"),
+    "runs": VerbPolicy("runs", True, True, note="one failed/recent run per row plus stop causes"),
+    "metrics": VerbPolicy("metrics", True, True, note="counts, tokens, cost and next table command"),
+    "backlog": VerbPolicy("backlog", True, True, note="row id, state, title, PR and next command"),
+    "pr status": VerbPolicy("pr status", True, True, note="readiness rows plus policy line"),
+    "outbox status": VerbPolicy("outbox status", True, True, note="outbox queue counters"),
+    "outbox list": VerbPolicy("outbox list", True, True, note="one queued/sent mail record per row"),
+    "memory search": VerbPolicy("memory search", True, True, note="ranked fact keys with next page command"),
+    "memory keys": VerbPolicy("memory keys", True, True, note="key plus one-line summary"),
+    "brief get": VerbPolicy(
+        "brief get", False, False, True,
+        note="briefs are always returned whole; the flag is accepted for symmetry",
+    ),
+}
+
+
+def policy_for(verb: str | None) -> VerbPolicy | None:
+    """Return the explicit policy for ``verb``, or ``None`` when not covered."""
+    if verb is None:
+        return None
+    return VERB_POLICY.get(str(verb))
+
+
+def add_flag(parser, help_text: str | None = None, verb: str | None = None) -> None:
+    if verb is not None:
+        parser.set_defaults(concise_verb=verb)
     parser.add_argument(
         "--concise",
         action="store_true",
@@ -44,22 +87,33 @@ def env_enabled() -> bool:
     }
 
 
-def enabled(args) -> bool:
-    """True when concise output is requested by flag, format or agent default.
+def enabled(args, verb: str | None = None) -> bool:
+    """True when this verb's explicit policy selects concise output.
 
-    ``--full`` and an explicit non-concise ``--format`` (for example
-    ``--format table``) restore the detailed output byte-for-byte. The
-    AGENTS_CONCISE default is only set by the runner, so human invocations keep
-    their existing default output.
+    Each covered verb in :data:`VERB_POLICY` decides whether the runner's
+    AGENTS_CONCISE default applies; a verb absent from the table has no concise
+    output. ``--full`` and an explicit non-concise ``--format`` (for example
+    ``--format table``) still restore the detailed output byte-for-byte.
+    Callers that pass no verb at all (older generic helpers and parser tests)
+    keep the historical AGENTS_CONCISE behaviour.
     """
     if getattr(args, "full", False):
         return False
-    if getattr(args, "concise", False) or getattr(args, "format", None) == "concise":
-        return True
+    selected_verb = verb or getattr(args, "concise_verb", None)
+    policy = policy_for(selected_verb)
+    if selected_verb is not None and policy is None:
+        return False
+    explicit = bool(getattr(args, "concise", False)) or getattr(
+        args, "format", None
+    ) == "concise"
+    if explicit:
+        return True if policy is None else policy.concise
     fmt = getattr(args, "format", None)
     if fmt in {"table", "json", "prometheus"}:
         return False
-    return env_enabled()
+    if policy is None:
+        return env_enabled()
+    return policy.env_default and env_enabled()
 
 
 def record_call(

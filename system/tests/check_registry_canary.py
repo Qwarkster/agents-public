@@ -52,7 +52,7 @@ def main() -> int:
 
         print(f"registry-canary: running suite with AGENTS_ORG_CONFIG={canary}")
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "system" / "tests" / "run_public_suite.py"), "-v"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "system/tests", "-v"],
             cwd=str(ROOT),
             env=env,
         )

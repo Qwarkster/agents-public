@@ -92,6 +92,23 @@ class EquivalenceTests(unittest.TestCase):
             )
         self.assertEqual((state, shas), (equivalence.STATE_UNKNOWN, []))
 
+    def test_non_utf8_history_does_not_raise(self) -> None:
+        # A base commit touching a non-UTF-8 blob must not crash patch-id
+        # comparison (creators has binary/legacy-encoded outputs in history).
+        self._git("checkout", "-q", "main")
+        self._git("checkout", "-q", "-b", "binary-base")
+        (self.repo / "legacy.bin").write_bytes(b"\xff\xfe\xfd\x80")
+        self._git("add", "legacy.bin")
+        self._git("commit", "-qm", "add non-utf8 blob")
+        binary_base = self._sha()
+        self._git("checkout", "-q", "-b", "on-binary-base")
+        self._write("file.txt", "changed after binary base\n")
+        self._git("commit", "-qam", "change after binary base")
+        state, shas = equivalence.state_for_pr(
+            self.repo, base_refs=[binary_base], head_refs=["on-binary-base"]
+        )
+        self.assertEqual((state, shas), (equivalence.STATE_NEW, []))
+
 
 
 if __name__ == "__main__":

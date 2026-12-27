@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import body_trim
 from . import context_budget
+from . import expansion_profile
 from . import handoff
 from . import location as location_mod
 from . import memory as memory_store
@@ -118,8 +119,8 @@ def _context_journal_limit(org: Org | None) -> int:
     try:
         limit = int(value)
     except (TypeError, ValueError):
-        return DEFAULT_JOURNAL_LIMIT
-    return max(0, limit)
+        limit = DEFAULT_JOURNAL_LIMIT
+    return expansion_profile.effective_journal_limit(max(0, limit))
 
 
 # Deliberate prompt budgets (R8): memory_values defaults to 2 (hard max 10),
@@ -143,8 +144,10 @@ def _memory_value_limit(org: Org | None) -> int:
     try:
         limit = int(value)
     except (TypeError, ValueError):
-        return DEFAULT_MEMORY_VALUES
-    return max(0, min(MAX_MEMORY_VALUES, limit))
+        limit = DEFAULT_MEMORY_VALUES
+    return expansion_profile.effective_memory_values(
+        max(0, min(MAX_MEMORY_VALUES, limit))
+    )
 
 
 def _facts_cache_state(stats: dict) -> str:
@@ -2875,9 +2878,12 @@ def build_prompt(
         "status": "done | needs_input | blocked | failed",
         "summary": "1-3 sentences describing what you did and where",
         "artifacts": [{"type": "pr | branch | file | url | note", "url": "…", "description": "…"}],
-        "questions": ["only when blocked or needs_input"],
+        "questions": ["only when blocked or needs_input; one clear decision question per entry"],
+        "recommendation": "optional: advised answer when asking a human; omit if none",
         "next_actions": [
-            {"to": "agent-name", "type": "task | question | report", "subject": "…", "body": "…",
+            {"to": "agent-name", "type": "task | question | report",
+             "project": "registered project slug (optional; defaults to this message's project)",
+             "subject": "…", "body": "…",
              "inputs": {"optional-key": "optional scalar value"}}
         ],
         "memories": [{"key": "short-key", "value": "durable fact", "scope": "agent | shared"}],
@@ -2997,7 +3003,10 @@ Rules:
   A bare "no work" without the named check still trips D3. If your AGENTS.md also wants
   an artifact, cite this run's journal entry as type `file` with its path
   (`agents/<agent>/memory/journal/YYYY-MM-DD.md`).
-- `next_actions` become real inbox messages for other agents; use them to delegate. Only
+- `next_actions` become real inbox messages for other agents; use them to delegate. Set
+  the top-level `project` field when the work belongs to a registered project (for
+  example `agents`); omitting it inherits this message's project. Do not put `project`
+  inside `inputs`. Only
   address configured agents. Do not try to spawn processes yourself. An action may also
   carry `depends_on` (list of msg:/pr:/repo:/approval: preconditions),
   `depends_on_previous: true` (gate on the action created just before it) and
@@ -3012,17 +3021,22 @@ Rules:
   `next_actions` is ignored.
 - `memories` are durable facts worth recalling in future runs (conventions, decisions,
   credentials locations, gotchas). Do not store narration.
-- If you are blocked or need a decision, use status `needs_input` and put the exact
-  questions in `questions`. Do not wait.
-- Raise `needs_input` only for a decision you cannot make yourself: missing
+- If you are blocked or need a decision, use status `needs_input`; do not wait.
+  Raise it only for a decision you cannot make yourself: missing
   credentials/access, an irreversible or destructive action, a policy or product
   choice with real trade-offs, or a conflict between instructions. Everything else
   (naming, file layout, which test to add, how to phrase a report, retrying a failed
   command, picking a reasonable default) is yours to decide — pick the smallest
   reversible option, note the assumption in `summary`, and finish `done`.
-- A human reads these emails remotely and cannot inspect the machine. State the
-  decision, the options, and your recommendation in one line each; never ask a
-  question whose answer is already in the repo, the memory, or the message.
+- Asking a human: put one clearly identifiable question sentence per decision in
+  `questions[]` — the decision itself, not the background. Put your advised answer
+  in the optional `recommendation` string (one line); give alternatives only when
+  they are genuinely different choices. Keep the reasoning in `summary` (and the
+  message body when you write one): do not restate the same proposal across
+  `questions`, `summary` and the body, and do not write a multi-paragraph essay that
+  buries the ask. A human reads these emails remotely and cannot inspect the
+  machine; never ask a question whose answer is already in the repo, the memory, or
+  the message.
 - `needs_input` is not a failure: still write memories and `next_actions` for the
   work you completed before the question.
 - Write the file even if the work failed. If writing fails, end your reply with the JSON
@@ -3579,6 +3593,7 @@ at run start and refreshes it after each tool call. Write your result with
     # prefix, memory block and run-start hook tail. Unset/off keeps the prompt
     # bytes identical to before and writes no candidate file.
     human_meta: dict = {}
+    human_tail = ""
     human_config = None
     try:
         human_config = memory_store.parse_human_answers(
@@ -3593,6 +3608,63 @@ at run start and refreshes it after each tool call. Write your result with
         )
         if human_tail:
             prompt = prompt + human_tail
+    # Track 3 phase 3: a default-off router flag can answer with the pure v2
+    # composer over the same named blocks; off returns the bytes above.
+    from . import prompt_builder_v2, prompt_router
+
+    def _v2_blocks() -> prompt_builder_v2.PromptBlocks:
+        return prompt_builder_v2.PromptBlocks(
+            static_run_context=static_prefix,
+            volatile_run=prompt_builder_v2.render_volatile_run(
+                project_block=project_block,
+                cwd=cwd,
+                worktree=worktree,
+                profile_dir=profile_dir,
+                home=home,
+                extra_block=extra_block,
+                location_block=location_block,
+                agent_name=agent.name,
+                message_id=message["id"],
+                root_id=message["root_id"],
+                reply_to=message["reply_to"],
+                repo_work_block=repo_work_block,
+                policy_block=policy_block,
+                limits_block=limits_block,
+                task_budget_block=task_budget_block,
+                notes_block=notes_block,
+                repo_map_block=repo_map_block,
+                skills_block=skills_block,
+                triggered_block=triggered_block,
+            ),
+            inbox_message=prompt_builder_v2.render_inbox_message(
+                sender=message["sender"],
+                message_type=message["type"],
+                priority=_priority_label(message["priority"]),
+                subject_display=subject_display,
+                refs_block=refs_block,
+                body_markup=body_markup,
+                inputs_block=inputs_block,
+                artifact_block=artifact_block,
+                handoff_block=handoff_block,
+                history_block=history_block,
+            ),
+            memory=prompt_builder_v2.render_memory(
+                memory_block=memory_block,
+                profile_dir=profile_dir,
+                state=state,
+            ),
+            output_path=prompt_builder_v2.render_output_path(result_path=result_path),
+            message_tail=prompt_tail + human_tail,
+        )
+
+    prompt = prompt_router.decide(
+        legacy=prompt,
+        blocks=_v2_blocks,
+        home=home,
+        agent=agent.name,
+        message_id=message["id"],
+        request_kind=request_kind,
+    )
     if meta is not None:
         # SI-145: attribute every byte of the memory segment to an injected
         # key, with a framing entry for the headings, separators and open loops

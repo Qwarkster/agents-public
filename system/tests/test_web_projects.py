@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -322,6 +324,343 @@ class StaticProjectPanelTests(unittest.TestCase):
         self.assertIn("picker.appendChild(pbOption(project.slug, label, !project.exists));",
                       self.html)
         self.assertNotIn("innerHTML = path", self.html)
+
+
+class ProjectDashboardTests(unittest.TestCase):
+    """Dynamic per-project dock dashboards: spawner, lifecycle and rendering."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1] / "agentsctl" / "static"
+        cls.html = (root / "index.html").read_text(encoding="utf-8")
+        cls.shell = (root / "panel" / "index.html").read_text(encoding="utf-8")
+        cls.css = (root / "panel" / "panel.css").read_text(encoding="utf-8")
+        cls.js = (root / "panel" / "panel-send-project.js").read_text(encoding="utf-8")
+        cls.node = shutil.which("node")
+
+    def _block(self, start: str, end: str) -> str:
+        a = self.html.index(start)
+        b = self.html.index(end, a)
+        return self.html[a:b]
+
+    def _run(self, js: str) -> dict:
+        if not self.node:
+            self.skipTest("node is required for the project dashboard checks")
+        proc = subprocess.run([self.node, "-"], input=js, capture_output=True,
+                              text=True, timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr or proc.stdout)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_spawner_markup_is_draggable_keyboard_and_mobile_reachable(self) -> None:
+        for name, html in (("legacy", self.html), ("split", self.shell)):
+            self.assertIn('id="pb-dash" class="pb-dash"', html, name)
+            self.assertIn('id="pb-dash-chip"', html, name)
+            chip = html[html.index('id="pb-dash-chip"'):html.index('id="pb-dash-project"')]
+            self.assertIn('draggable="true"', chip, name)
+            self.assertIn('aria-expanded="false"', chip, name)
+            self.assertIn('aria-controls="pb-dash-dests"', chip, name)
+            self.assertIn('aria-describedby="pb-dash-hint"', chip, name)
+            self.assertIn('id="pb-dash-dests"', html, name)
+            self.assertIn('role="group"', html, name)
+            self.assertIn('id="ms-panels-btn"', html, name)
+            self.assertIn('id="mobile-drive-back"', html, name)
+            # Projects panel still owns only its two select fields.
+            controls = html.split('<div class="pb-controls">', 1)[1].split(
+                '<div class="pb-foot">', 1)[0]
+            self.assertEqual(controls.count('<div class="pb-field">'), 2, name)
+        for rule in (".pb-dash-chip {", ".pb-dash-dests {",
+                     ".project-dashboard .panel-head", ".pd-body {", ".pd-section {",
+                     ".pd-doc-controls {", ".pd-tile {",
+                     "body.mobile-drive.mobile-tabs-open > main {",
+                     "#mapp .ms-panels-btn {"):
+            self.assertIn(rule, self.css)
+        # Every colour comes from a theme token, never a hard-coded palette.
+        start = self.css.index("/* ---- Project dashboards:")
+        end = self.css.index("/* ---- Help:", start) if "/* ---- Help:" in self.css[start:] else len(self.css)
+        block = self.css[start:end]
+        self.assertNotIn("background: #", block)
+
+    def test_dashboard_source_uses_project_scoped_reads_and_escaped_render(self) -> None:
+        for literal in (
+                '"/api/projects"',
+                '"/api/projects/services?project="',
+                '"/api/project-doc?project="',
+                '"/api/prs?project="',
+                '"/api/metrics?days="',
+                '"/api/messages?state="',
+                "PROJECT_SERVICES_ACTION_API"):
+            self.assertIn(literal, self.js, literal)
+        self.assertIn('const PROJECT_DASH_PREFIX = "project-dash:";', self.js)
+        self.assertIn("function discoverProjectDashIds(raw)", self.js)
+        self.assertIn("docBody.innerHTML = data.html || \"\";", self.js)
+        self.assertIn("escHtml(subject)", self.js)
+        self.assertIn("escHtml(confirm.action)", self.js)
+        self.assertIn("data-pd-confirm", self.js)
+        self.assertIn("data-pd-history", self.js)
+        self.assertIn("data-pd-follow", self.js)
+        # A dynamic id is never inserted raw into an HTML selector/attribute.
+        self.assertIn('data-panel="\' + id + \'"', self.html)
+
+    def test_spawner_and_dashboard_lifecycle_is_unique_and_removal_is_clean(self) -> None:
+        pure = self._block("// --8<-- project-dashboard:dock",
+                           "// --8<-- end project-dashboard:dock")
+        state = self._block("const PANELS =", "// --8<-- end dock-state")
+        spawn = self._block("// --8<-- project-dashboard:spawn",
+                            "// --8<-- end project-dashboard:spawn")
+        prelude = """
+const __store = {};
+const localStorage = {
+  getItem: (k) => (k in __store ? __store[k] : null),
+  setItem: (k, v) => { __store[k] = String(v); },
+  removeItem: (k) => { delete __store[k]; },
+};
+function $(sel) { return null; }
+const created = [];
+const focused = [];
+const loaded = [];
+function ensureProjectDashPanel(id) { if (created.indexOf(id) < 0) created.push(id); return null; }
+function panelEl(id) {
+  const idx = created.indexOf(id);
+  if (idx < 0) return null;
+  return { dataset: {}, parentNode: { removeChild() { created.splice(idx, 1); } } };
+}
+function loadProjectDashboard(slug, opts) { loaded.push([slug, !!(opts && opts.force)]); }
+function updateProjectDashControl(slug) {}
+function refreshMobileShell() {}
+function setWorkspace(ws) {
+  dock.workspace = ws;
+  dock.hidden = dock.hiddenWs[ws] = dock.hiddenWs[ws] || {};
+}
+function selectDockPanel(id) {
+  if (!isDockPanelId(id)) return false;
+  dock.selected = id;
+  return true;
+}
+var projectDashSpawnSlug = "";
+"""
+        body = r"""
+let saved = 0;
+let applied = 0;
+saveDock = function () { saved += 1; };
+applyDock = function () { applied += 1; };
+const out = {};
+dock.workspace = "w1";
+dock.order = PANELS.slice();
+dock.placement = normalisePlacement({});
+dock.boxes = ["box1", "box2"];
+dock.boxPlacement = { box1: "w1", box2: "w1" };
+dock.boxWidth = { box1: "flex", box2: "flex" };
+dock.boxParent = {};
+dock.hiddenWs = { w1: {}, w2: {}, w3: {}, w4: {} };
+dock.hidden = {};
+const id = spawnProjectDashboard("agents");
+out.first = {
+  id: id,
+  valid: isProjectDashId(id),
+  inOrder: dock.order.indexOf(id) >= 0,
+  placement: dock.placement[id],
+  box: dock.boxParent[id],
+  ids: projectDashPanelIds().slice(),
+  created: created.slice(),
+  loaded: loaded.slice(),
+  saved: saved,
+};
+out.respawnId = spawnProjectDashboard("agents", { boxId: "box2" });
+out.respawn = {
+  count: projectDashPanelIds().length,
+  orderCount: dock.order.filter((x) => x === id).length,
+  selected: dock.selected,
+  box: dock.boxParent[id],
+  loadedCount: loaded.length,
+  saved: saved,
+};
+const snake = spawnProjectDashboard("snake", { boxId: "box1" });
+out.second = {
+  id: snake,
+  count: projectDashPanelIds().length,
+  order: dock.order.slice(-2),
+};
+dock.hiddenWs.w1[id] = true;
+dock.hidden[id] = true;
+spawnProjectDashboard("agents");
+out.revealedHidden = !dock.hiddenWs.w1[id] && !dock.hidden[id];
+out.removed = removeProjectDashboard("snake");
+out.afterRemove = {
+  ids: projectDashPanelIds().slice(),
+  inOrder: dock.order.indexOf(snake) >= 0,
+  inPlacement: Object.prototype.hasOwnProperty.call(dock.placement, snake),
+  inBox: Object.prototype.hasOwnProperty.call(dock.boxParent, snake),
+  created: created.indexOf(snake) >= 0,
+};
+out.invalid = spawnProjectDashboard("bad slug");
+// Pending spawner drag: a valid box creates, an invalid box is a no-op.
+const pendingId = projectDashId("lunar-lander");
+dashSpawnDragId = pendingId;
+out.invalidBoxDrop = movePanelIntoBox(pendingId, "box99");
+out.invalidBoxCreated = projectDashPanelIds().indexOf(pendingId) >= 0;
+dashSpawnDragId = pendingId;
+out.validBoxDrop = movePanelIntoBox(pendingId, "box1");
+out.validBoxCreated = projectDashPanelIds().indexOf(pendingId) >= 0 &&
+  dock.boxParent[pendingId] === "box1" && dock.placement[pendingId] === "w1";
+out.afterDragFlag = dashSpawnDragId;
+// loadDock tolerates dynamic ids and drops the retired static id.
+__store["agents.dock.v1"] = JSON.stringify({
+  rev: 8, workspace: "w2",
+  order: ["projects", "project-dash:agents", "result"],
+  placement: { projects: "w1", "project-dash:agents": "w2" },
+  boxes: ["box7"], boxPlacement: { box7: "w2" },
+  boxParent: { "project-dash:agents": "box7" },
+  hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} },
+});
+saveDock = function () {};
+loadDock();
+out.load = {
+  orderHas: dock.order.indexOf("project-dash:agents") >= 0,
+  orderHasProjects: dock.order.indexOf("projects") >= 0,
+  staticCount: PANELS.filter((p) => dock.order.indexOf(p) >= 0).length,
+  placement: dock.placement["project-dash:agents"],
+  boxParent: dock.boxParent["project-dash:agents"],
+  ids: projectDashPanelIds().slice(),
+  retiredDropped: dock.order.indexOf("result") < 0,
+};
+const raw = { order: ["project-dash:bad slug"], placement: { "project-dash:agents": "w3",
+  "project-dash:bad slug": "w1" }, hiddenWs: { w1: { "project-dash:agents": true } } };
+DOCK_PROJECT_DASHES = discoverProjectDashIds(raw);
+out.normalise = {
+  ids: projectDashPanelIds().slice(),
+  placement: normalisePlacement(raw.placement)["project-dash:agents"],
+  hidden: normaliseHidden(raw.hiddenWs.w1)["project-dash:agents"],
+  parent: normaliseBoxParents({ "project-dash:agents": "box7" }, ["box7"])["project-dash:agents"],
+  bad: normaliseBoxParents({ "project-dash:bad slug": "box7" }, ["box7"])["project-dash:bad slug"] || null,
+};
+console.log(JSON.stringify(out));
+"""
+        report = self._run(prelude + "\n" + pure + "\n" + state + "\n" + spawn + "\n" + body)
+        self.assertEqual(report["first"]["id"], "project-dash:agents")
+        self.assertTrue(report["first"]["valid"])
+        self.assertTrue(report["first"]["inOrder"])
+        self.assertEqual(report["first"]["placement"], "w1")
+        self.assertEqual(report["first"]["box"], "box1")
+        self.assertEqual(report["first"]["ids"], ["project-dash:agents"])
+        self.assertEqual(report["first"]["created"], ["project-dash:agents"])
+        self.assertTrue(report["respawnId"] == report["first"]["id"])
+        self.assertEqual(report["respawn"]["count"], 1)
+        self.assertEqual(report["respawn"]["orderCount"], 1)
+        self.assertEqual(report["respawn"]["selected"], "project-dash:agents")
+        self.assertEqual(report["respawn"]["box"], "box1")
+        self.assertEqual(report["respawn"]["loadedCount"], 2)
+        self.assertEqual(report["second"]["id"], "project-dash:snake")
+        self.assertEqual(report["second"]["count"], 2)
+        self.assertEqual(report["second"]["order"], ["project-dash:agents", "project-dash:snake"])
+        self.assertTrue(report["revealedHidden"])
+        self.assertTrue(report["removed"])
+        self.assertEqual(report["afterRemove"]["ids"], ["project-dash:agents"])
+        for key in ("inOrder", "inPlacement", "inBox", "created"):
+            self.assertFalse(report["afterRemove"][key], key)
+        self.assertEqual(report["invalid"], "")
+        self.assertFalse(report["invalidBoxDrop"])
+        self.assertFalse(report["invalidBoxCreated"])
+        self.assertTrue(report["validBoxDrop"])
+        self.assertTrue(report["validBoxCreated"])
+        self.assertIsNone(report["afterDragFlag"])
+        self.assertTrue(report["load"]["orderHas"])
+        self.assertTrue(report["load"]["orderHasProjects"])
+        self.assertEqual(report["load"]["staticCount"], len(
+            ["follow", "agents", "queue", "backlog", "active", "inbox", "outbox",
+             "artifacts", "prs", "projects", "metrics", "history", "logs", "notes",
+             "providers", "tools", "project-services"]))
+        self.assertEqual(report["load"]["placement"], "w2")
+        self.assertEqual(report["load"]["boxParent"], "box7")
+        self.assertIn("project-dash:agents", report["load"]["ids"])
+        self.assertTrue(report["load"]["retiredDropped"])
+        self.assertEqual(report["normalise"]["ids"], ["project-dash:agents"])
+        self.assertEqual(report["normalise"]["placement"], "w3")
+        self.assertTrue(report["normalise"]["hidden"])
+        self.assertEqual(report["normalise"]["parent"], "box7")
+        self.assertIsNone(report["normalise"]["bad"])
+
+    def test_dashboard_body_escapes_project_data_and_keeps_boundaries(self) -> None:
+        panel = self._block("// --8<-- project-dashboard:panel",
+                            "// --8<-- end project-dashboard:panel")
+        prelude = r"""
+function escHtml(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+}
+const state = {};
+const document = { createElement: () => ({ style: {}, setAttribute() {},
+  appendChild() {}, classList: { add() {} } }) };
+const PROJECT_SERVICE_ACTIONS = ["start", "stop", "restart"];
+const PROJECT_SERVICE_STATUS = ["active", "failed", "inactive", "unknown"];
+function projectServicesInstalledServices(p) { return p.services || []; }
+function projectServicesControllable(p) { return p.controllable === true; }
+function projectServicesKey(p, s) { return p.slug + "/" + s.id; }
+function projectServicesStatus(s) { return s.status || "unknown"; }
+function projectServicesCanAct(p, s) { return p.controllable === true && s.controllable !== false; }
+function metricsProjectRows() { return [{ name: "agents", total: 13000, input: 8000,
+  output: 5000, cacheRead: 3000, runs: 12, completed: 10, failed: 2, tasks: 4,
+  estUsd: 1.2345 }]; }
+function metricsTaskRows() { return [{ name: "Task <b>one</b>", agent: "ops",
+  total: 900, runs: 2, project: "agents", duration: { timed: true, p50: 10 } }]; }
+function formatUsd(v) { return "$" + Number(v).toFixed(4); }
+function formatDuration(v) { return String(v) + "s"; }
+function prSafeUrl(u) { return /^https?:\/\//.test(String(u || "")) ? String(u) : ""; }
+function prStateName(s) { return String(s || "open"); }
+function prAgeLabel(h) { return String(h) + "h"; }
+"""
+        body = r"""
+const now = new Date().toISOString();
+const svc = { id: "web", label: "Web <img src=x>", unit: "agents-web.service",
+              status: "active", load_state: "loaded", controllable: true };
+const s = {
+  loadedAt: Date.now(), loading: false,
+  project: { slug: "agents", repo: "Qwarkster/<agents>", lead: "pm", site: "home",
+             scope: "deliverable", path: "/tmp/<checkout>", exists: true,
+             docs: ["README.md", "docs/<script>x</script>.md"] },
+  running: [{ id: "m1", subject: "Run <img src=x onerror=alert(1)>",
+              recipient: "ops", state: "running", run_started_at: now }],
+  queued: [{ id: "m2", subject: "Queue <b>it</b>", recipient: "main",
+             state: "queued", created_at: now }],
+  waiting: [{ id: "m3", subject: "Wait <script>x</script>", state: "dead",
+              recipient: "main", created_at: now }],
+  recent: [{ id: "m4", subject: "Done & <em>done</em>", state: "done",
+             recipient: "ops", updated_at: now }],
+  runningError: "", queuedError: "", waitingError: "", recentError: "",
+  metrics: {}, metricsDays: 7, metricsError: "",
+  services: { slug: "agents", label: "Agents <b>", controllable: true, services: [svc] },
+  servicesError: "", servicesBusy: {}, servicesConfirm: null,
+  servicesResults: {}, servicesActionError: {},
+  prs: { project: "agents", open: [{ number: 7, title: "PR <svg onload=1>",
+          url: "javascript:alert(1)", author: "x", age_hours: 2, state: "open" }] },
+  prsError: "", docPath: "README.md", docData: null, docLoading: false, docError: "",
+};
+const clean = projectDashBodyHtml("agents", s);
+s.servicesConfirm = { key: "agents/web", action: "stop", service: "web",
+                      unit: "agents-web.service", label: "Web <img src=x>" };
+const confirm = projectDashBodyHtml("agents", s);
+console.log(JSON.stringify({ clean, confirm }));
+"""
+        report = self._run(prelude + "\n" + panel + "\n" + body)
+        clean = report["clean"]
+        for raw in ("<img", "<script", "<svg", "<em>"):
+            self.assertNotIn(raw, clean)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", clean)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", clean)
+        self.assertIn("Qwarkster/&lt;agents&gt;", clean)
+        self.assertIn("/tmp/&lt;checkout&gt;", clean)
+        self.assertIn("Done &amp; &lt;em&gt;done&lt;/em&gt;", clean)
+        # A javascript: PR URL is not linked; the title is still escaped.
+        self.assertNotIn("javascript:alert", clean)
+        self.assertIn("#7 PR &lt;svg onload=1&gt;", clean)
+        for section in ("Project identity", "Project tasks", "Waiting on you",
+                        "Project docs", "Project metrics", "Project services",
+                        "Open pull requests", "Recent activity"):
+            self.assertIn('aria-label="' + section + '"', clean)
+        self.assertIn('data-pd-remove="agents"', clean)
+        self.assertIn('data-pd-service-action="restart"', clean)
+        self.assertIn('data-pd-confirm-row="agents/web"', report["confirm"])
+        self.assertIn("Confirm stop for agents \u00b7 Web &lt;img src=x&gt;?", report["confirm"])
 
 
 if __name__ == "__main__":

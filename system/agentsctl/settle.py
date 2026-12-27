@@ -50,6 +50,16 @@ TERMINAL_RUN_STATUSES = {"completed", "done"}
 STATE_MAP = {"done": "MERGED", "pending": "OPEN", "failed": "CLOSED"}
 
 
+def _age_minutes(created_at, now) -> int | None:
+    if not created_at or now is None:
+        return None
+    try:
+        delta = now - db.parse_iso(str(created_at))
+    except Exception:
+        return None
+    return max(0, int(delta.total_seconds() // 60))
+
+
 def _row_get(row, key: str, default=None):
     try:
         return row[key]
@@ -326,6 +336,8 @@ def _evaluate(row, conn, org, checker) -> dict:
             "state": state,
             "recipient": row["recipient"],
             "subject": row["subject"],
+            "run": run_id,
+            "created_at": _row_get(row, "created_at"),
             "reason": f"{detail}; no cited PR",
         }
 
@@ -341,6 +353,8 @@ def _evaluate(row, conn, org, checker) -> dict:
             "state": state,
             "recipient": row["recipient"],
             "subject": row["subject"],
+            "run": run_id,
+            "created_at": _row_get(row, "created_at"),
             "reason": details,
         }
     first = cited[0]
@@ -365,6 +379,7 @@ def clean_completed(
     apply: bool = False,
     pr_state=None,
     actor: str = "cli",
+    now=None,
 ) -> dict:
     """Find and (with ``apply``) dismiss dead/failed rows whose work is done.
 
@@ -380,6 +395,7 @@ def clean_completed(
         CANDIDATE_STATES,
     ).fetchall()
     checker = pr_state or _gates_pr_state(conn)
+    moment = now or db.utcnow()
     would_cancel: list[dict] = []
     unclear: list[dict] = []
     for row in rows:
@@ -393,6 +409,9 @@ def clean_completed(
                     "state": verdict["state"],
                     "recipient": verdict["recipient"],
                     "subject": verdict["subject"],
+                    "run": verdict.get("run"),
+                    "created_at": verdict.get("created_at"),
+                    "age_minutes": _age_minutes(verdict.get("created_at"), moment),
                     "reason": verdict["reason"],
                 }
             )

@@ -198,6 +198,35 @@ class StaleBranchTests(unittest.TestCase):
             for field in ("age", "ahead", "behind", "worktree", "unpushed"):
                 self.assertIn(field, item)
 
+    def test_many_stale_branches_do_not_spawn_per_branch_git(self) -> None:
+        for index in range(8):
+            name = f"agent/ops/bulk-{index}"
+            self._branch(name, commits=1)
+            _git(self.repo, "push", "-u", "origin", name)
+        calls: list[list[str]] = []
+        original = cli.worktree_store.git
+
+        def recording(repo, args, *rest, **kwargs):
+            calls.append(list(args))
+            return original(repo, args, *rest, **kwargs)
+
+        with mock.patch.object(
+            cli.worktree_store, "git", side_effect=recording
+        ), mock.patch.object(cli, "_gh_json_optional", side_effect=self._fake_gh):
+            payload = cli._stale_branches_snapshot(
+                {"agents": self.project}, self.home, now=int(time.time())
+            )
+
+        self.assertGreaterEqual(payload["count"], 2)
+        rev_lists = [args for args in calls if args and args[0] == "rev-list"]
+        self.assertEqual([], rev_lists)
+
+    def test_gh_timeout_degrades_to_unavailable(self) -> None:
+        with mock.patch.object(
+            cli.subprocess, "run", side_effect=subprocess.TimeoutExpired(["gh"], 90)
+        ):
+            self.assertIsNone(cli._gh_json_optional(["pr", "list", "-R", "Qwarkster/agents"]))
+
 
 if __name__ == "__main__":
     unittest.main()

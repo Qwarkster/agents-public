@@ -14,7 +14,7 @@ from typing import Iterator
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Bump when schema.sql or _migrate adds something an existing database needs.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 14
 
 # Streamed reasoning/tool deltas are useful in the transcript but not in the
 # events table: they are ~90% of all rows and turn every long run into a write
@@ -343,6 +343,41 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE outbox ADD COLUMN sending_at TEXT")
     if "attachments" not in outbox_columns:
         conn.execute("ALTER TABLE outbox ADD COLUMN attachments TEXT")
+    if "transport" not in outbox_columns:
+        conn.execute(
+            "ALTER TABLE outbox ADD COLUMN transport TEXT NOT NULL DEFAULT 'email'"
+        )
+    if "next_attempt_at" not in outbox_columns:
+        conn.execute("ALTER TABLE outbox ADD COLUMN next_attempt_at TEXT")
+    # dispatch_aliases is created without ON DELETE CASCADE on older databases:
+    # CREATE TABLE IF NOT EXISTS never rewrote it, so deleting a message failed
+    # with FOREIGN KEY constraint failed during retention. Rebuild the table once
+    # in place (preserving rows) so its FK cascades like a fresh database's.
+    alias_fks = conn.execute("PRAGMA foreign_key_list(dispatch_aliases)").fetchall()
+    has_cascade = any(
+        row["table"] == "messages"
+        and row["from"] == "message_id"
+        and str(row["on_delete"]).upper() == "CASCADE"
+        for row in alias_fks
+    )
+    if not has_cascade:
+        _executescript_atomically(
+            conn,
+            """
+            DROP TABLE IF EXISTS dispatch_aliases_new;
+            CREATE TABLE dispatch_aliases_new (
+                key        TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO dispatch_aliases_new(key, message_id, created_at)
+                SELECT key, message_id, created_at FROM dispatch_aliases;
+            DROP TABLE dispatch_aliases;
+            ALTER TABLE dispatch_aliases_new RENAME TO dispatch_aliases;
+            CREATE INDEX IF NOT EXISTS idx_dispatch_aliases_message
+                ON dispatch_aliases(message_id);
+            """,
+        )
     # R6: the memories ordering index. schema.sql also creates it, but an
     # existing DB stamped at version 9 skips that script under init_db(fast=True).
     conn.execute(
@@ -381,8 +416,129 @@ def _migrate(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_intent_claims_fingerprint
             ON intent_claims(fingerprint, created_at);
+
+        CREATE TABLE IF NOT EXISTS restart_resumes (
+            message_id      TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            run_id          TEXT,
+            agent           TEXT,
+            session_id      TEXT,
+            checkpoint_path TEXT,
+            checkpoint_json TEXT,
+            state           TEXT NOT NULL DEFAULT 'pending',
+            reason          TEXT,
+            requested_at    TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL,
+            resumed_at      TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_restart_resumes_state
+            ON restart_resumes(state);
         """
     )
+    _repair_acknowledged_completion_times(conn)
+
+
+def _repair_acknowledged_completion_times(conn: sqlite3.Connection) -> int:
+    """Restore the original finish time on rows acknowledged from user_review.
+
+    Before ``set_state`` preserved the user_review completion stamp, every
+    ``user_review -> done`` acknowledgement overwrote ``completed_at`` with the
+    clear time, collapsing a batch of cleared reports onto one History stamp.
+    The audit trail still records the user_review entry and the reviewed
+    acknowledgement; use the entry time (falling back to the latest run's
+    ``ended_at`` for rows that predate that audit) when it precedes the stored
+    acknowledgement time. Only rows whose latest lifecycle audit is
+    ``message.reviewed`` are candidates, so a row requeued and run again is left
+    untouched. Idempotent: a repaired timestamp is never moved again.
+    """
+    actions = (
+        "message.enqueued",
+        "message.queued",
+        "message.running",
+        "message.done",
+        "message.reviewed",
+        "message.user_review",
+        "message.cancelled",
+        "message.dead",
+        "message.needs_input",
+        "message.requeued",
+        "message.waiting",
+    )
+    marks = ",".join("?" for _ in actions)
+    latest_id: dict[str, int] = {}
+    latest_action: dict[str, str] = {}
+    user_review_id: dict[str, int] = {}
+    user_review_ts: dict[str, str] = {}
+    reviewed_id: dict[str, int] = {}
+    for row in conn.execute(
+        f"SELECT id, ts, action, target FROM audit WHERE action IN ({marks})",
+        actions,
+    ):
+        target = row["target"]
+        if not target:
+            continue
+        audit_id = int(row["id"])
+        if audit_id >= latest_id.get(target, 0):
+            latest_id[target] = audit_id
+            latest_action[target] = row["action"]
+        if row["action"] == "message.user_review":
+            if audit_id >= user_review_id.get(target, 0):
+                user_review_id[target] = audit_id
+                user_review_ts[target] = row["ts"]
+        elif row["action"] == "message.reviewed":
+            if audit_id >= reviewed_id.get(target, 0):
+                reviewed_id[target] = audit_id
+    originals = {
+        target: user_review_ts[target]
+        for target in reviewed_id
+        if latest_action.get(target) == "message.reviewed" and target in user_review_ts
+    }
+    missing = [
+        target
+        for target in reviewed_id
+        if latest_action.get(target) == "message.reviewed" and target not in originals
+    ]
+    for start in range(0, len(missing), 500):
+        chunk = missing[start : start + 500]
+        chunk_marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT message_id, MAX(ended_at) AS ended_at FROM runs"
+            f" WHERE message_id IN ({chunk_marks}) AND ended_at IS NOT NULL"
+            " GROUP BY message_id",
+            chunk,
+        ):
+            if row["ended_at"]:
+                originals[row["message_id"]] = row["ended_at"]
+    updates: list[tuple[str, str]] = []
+    for target, original in originals.items():
+        row = conn.execute(
+            "SELECT state, completed_at FROM messages WHERE id = ?", (target,)
+        ).fetchone()
+        if row is None or row["state"] != "done":
+            continue
+        current = row["completed_at"]
+        if current is not None and current <= original:
+            continue
+        updates.append((original, target))
+    if not updates:
+        return 0
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.executemany(
+            "UPDATE messages SET completed_at = ? WHERE id = ?", updates
+        )
+        if started:
+            conn.execute("COMMIT")
+    except BaseException:
+        if started:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    return len(updates)
 
 
 @contextmanager

@@ -32,7 +32,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
 
     def test_verify_modules_parses_unittest_commands(self) -> None:
         notes = (
-            "owner ops. Verify: `python3 -m unittest system.tests.test_core "
+            "docs/behaviour-contract.md §6. owner ops. Verify: `python3 -m unittest system.tests.test_core "
             "system.tests.test_tools_recipes -v`. Residual: no cluster adopted."
         )
         self.assertEqual(
@@ -55,7 +55,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             text = HEADER + _row(
                 "SI-301",
                 "ready",
-                "owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
+                "docs/behaviour-contract.md §6. owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
             )
             items = backlog.parse(text)
             report = backlog.doctor(items, lambda _number: None, home=home)
@@ -73,7 +73,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             text = HEADER + _row(
                 "SI-302",
                 "ready",
-                "owner ops. Verify: `python3 -m unittest system.tests.test_exists`",
+                "docs/behaviour-contract.md §6. owner ops. Verify: `python3 -m unittest system.tests.test_exists`",
             )
             report = backlog.doctor(backlog.parse(text), lambda _number: None, home=home)
             self.assertEqual(report["findings"], [])
@@ -81,7 +81,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
     def test_only_ready_rows_are_checked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = self._home(tmp)
-            notes = "owner ops. Verify: python3 -m unittest system.tests.test_missing_module"
+            notes = "docs/behaviour-contract.md §6. owner ops. Verify: python3 -m unittest system.tests.test_missing_module"
             text = HEADER + (
                 _row("SI-303", "pending", notes, "pending row")
                 + _row("SI-304", "in_progress", notes, "running row")
@@ -97,7 +97,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             text = HEADER + _row(
                 "SI-307",
                 "ready",
-                "owner ops. Verify: `python3 -m unittest system.tests.test_exists "
+                "docs/behaviour-contract.md §6. owner ops. Verify: `python3 -m unittest system.tests.test_exists "
                 "system.tests.test_missing` -> Ran 1 test OK",
             )
             report = backlog.doctor(backlog.parse(text), lambda _number: None, home=home)
@@ -114,7 +114,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             text = HEADER + _row(
                 "SI-308",
                 "ready",
-                "owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
+                "docs/behaviour-contract.md §6. owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
             )
             path.write_text(text, encoding="utf-8")
             report = backlog.doctor(
@@ -133,7 +133,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             clean = HEADER + _row(
                 "SI-309",
                 "ready",
-                "owner ops. Verify: python3 -m unittest system.tests.test_exists",
+                "docs/behaviour-contract.md §6. owner ops. Verify: python3 -m unittest system.tests.test_exists",
             )
             path.write_text(clean, encoding="utf-8")
             args = argparse.Namespace(home=str(home), file=None, json=True, format="json")
@@ -149,7 +149,7 @@ class MissingVerifyModuleTests(unittest.TestCase):
             missing = HEADER + _row(
                 "SI-310",
                 "ready",
-                "owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
+                "docs/behaviour-contract.md §6. owner ops. Verify: python3 -m unittest system.tests.test_missing_module",
             )
             path.write_text(missing, encoding="utf-8")
             buffer = io.StringIO()

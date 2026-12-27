@@ -39,6 +39,16 @@ config and markdown. Charter: [`org/ORG.md`](org/ORG.md). Roster:
 `./agentsctl init` is idempotent; a second run is a no-op. Cheap read-only briefings:
 `waits`, `digest`, `report status|thread|pr|--project <slug>`, `claims`, `brief get <key>`.
 
+Full CLI verb reference grouped by module area: [`docs/cli-ref.md`](docs/cli-ref.md).
+Module boundaries, owners and tests: [`docs/rewrite-module-map.md`](docs/rewrite-module-map.md);
+the rule source is [`docs/behaviour-contract.md`](docs/behaviour-contract.md).
+
+**Tailnet sites (office + home):** human setup and safe checks are in
+[`docs/tailscale-runbook.md`](docs/tailscale-runbook.md); the tailnet message
+transport is in [`docs/tailscale-transport.md`](docs/tailscale-transport.md).
+The earlier Windows laptop plan ([`docs/laptop-tailscale-plan.md`](docs/laptop-tailscale-plan.md))
+is historical; a laptop agents install is not planned.
+
 ### Start the service
 
 ```bash
@@ -157,15 +167,18 @@ the pid is invisible, e.g. inside a run) — exit 3 is not an outage. Requests c
 the first ask fixes `requested_at`/`requested_by`, and later asks append a reason instead
 of queueing a second restart. **Agents cannot restart the supervisor directly** — they
 are its children. `restart` refuses inside a run (exit 2); agents queue `restart request`
-and the supervisor performs it between runs. The panel exposes
-`POST /api/restart {"reason": "…"}`. The consumed flag is logged and audited
-(`supervisor.restart`); `runtime/logs/supervisor.log` records
-`supervisor started: pid=…, build=<sha>`. See
+and the supervisor performs it once in-flight runs finish or reach their handoff point.
+While a request is pending, all new claims/dispatch stop immediately; active runs are
+never signalled, so they end normally instead of with exit 143 (`external_sigterm`).
+There is no time cap on the drain; the request is consumed and the daemon exits only
+once no run is active. The panel exposes `POST /api/restart {"reason": "…"}`. The
+consumed flag is logged and audited (`supervisor.restart`); `runtime/logs/supervisor.log`
+records `supervisor started: pid=…, build=<sha>`. See
 [`org/WORKFLOWS.md#restart-requests`](org/WORKFLOWS.md#restart-requests).
 
-Most changes need no restart: `org.json`, schedules, agents, projects and workspace
-grants are re-read per request or dispatch, and the last good config is kept if an edit
-is invalid. Restart after changing `system/agentsctl/*.py`, `copilot.env`, or units
+Most changes need no restart: `org.json`, `schedules.json`, agents, projects and
+workspace grants are re-read per request or dispatch, and the last good config is kept
+if an edit is invalid. Restart after changing `system/agentsctl/*.py`, `copilot.env`, or units
 (`daemon-reload` first).
 
 ### Updating an install
@@ -218,10 +231,18 @@ stable Copilot CLI surfaces without a manual check; it never bumps the pin itsel
   "summary": "1-3 sentences",
   "artifacts": [{"type": "pr", "url": "…", "description": "…"}],
   "questions": ["only when blocked"],
-  "next_actions": [{"to": "implementer", "type": "task", "subject": "…", "body": "…"}],
+  "recommendation": "optional: advised answer when asking a human",
+  "next_actions": [{"to": "implementer", "type": "task", "project": "agents", "subject": "…", "body": "…"}],
   "memories": [{"key": "…", "value": "…", "scope": "agent | shared"}]
 }
 ```
+
+Every `next_actions` entry may carry a top-level `project`; every dispatch for
+`agents`-org work (Track 1–4 / rewrite, panel, schedules, ops-tooling) MUST set
+`"project": "agents"` explicitly. A reply or child inherits its parent's project, and
+text inference excludes the org repo, so an untagged action stays untagged or is
+mis-tagged by a passing mention of another project name (`org/WORKFLOWS.md` "Every
+dispatch names its project").
 
 ## Layout
 
@@ -238,11 +259,48 @@ shared/memory/       gitignored: org-wide facts, decisions, journal
 projects/<slug>/     project notes; repos live wherever project.path says
 system/agentsctl/    supervisor, web panel, memory, MCP server
   static/index.html  the dashboard (one file, no build step)
-system/config/       org.json: agents, projects, schedules, policies
+system/config/       org.json: agents, projects, policies; schedules.json: ticks
 system/deploy/       systemd units and host runbooks
+docs/                module map, behaviour contract and operator runbooks
+  rewrite-module-map.md  module boundaries, owners and tests
+  cli-ref.md         CLI verbs grouped by module area
 runtime/             gitignored: DB, transcripts, mail, run output, logs
 copilot.env          gitignored, chmod 600: provider + SMTP credentials
 ```
+
+## Module map
+
+Module boundaries, owners and tests live in
+[`docs/rewrite-module-map.md`](docs/rewrite-module-map.md); the rules they
+implement are in [`docs/behaviour-contract.md`](docs/behaviour-contract.md)
+and the CLI verbs are grouped by module area in
+[`docs/cli-ref.md`](docs/cli-ref.md). The ten rows below are the regenerated
+summary at the current main head; the module map remains the source for planned
+splits and test detail.
+
+| # | Module (main head) | Boundary | Owner | Tests |
+|---|---|---|---|---|
+| 1 | `system/agentsctl/config.py`, `scheduler.py`, `schedule_store.py`, `freeze.py`, `backlog.py` | Typed loader for the shipped `system/config/org.json` plus the host `AGENTS_ORG_CONFIG`; one schedule store with slot idempotency (`<schedule_id>:<slot>`), site scoping and schedule guard; freeze state and `org.json` key audit. Contract sections 6, 8. Boundary: returns typed config and schedule objects only; no verbs, no prompt text. | `ops` | `test_org_json_schema.py`, `test_config_prompt_keys.py`, `test_track0_freeze.py`, `test_dispatch_idempotency.py`, `test_peak_window.py`, `test_offpeak_dispatch.py`, `test_core.py` (scheduler cases) |
+| 2 | `system/hooks/guard-tool.py`, `system/agentsctl/guard_rules.py` | One guard decision contract per tool call: one deny object or one operator one-shot approval; allow is no decision. Rules stay per incident and capped-read routing is expressed inside deny/approval, not a second channel. Contract section 3. Boundary: pure rule evaluation; no prompt assembly or process spawn. | `ops` (rules kept per incident; `reviewer` audits differential) | `test_tool_guard_hook.py`, `test_tool_pre_bash_guard.py`, `test_guard_differential.py`, `test_guard_approval.py`, `test_guard_create_preflight.py`, `test_guard_kill_pid.py`, `test_guard_shadowed_program.py`, `test_guard_notice_delivery.py` |
+| 3 | `system/agentsctl/prompts.py` | Named block composition in cache-safe order: static run context first, cache breakpoint, volatile run, memory, open loops, result path; memory caps, skills, notes, repo map, result contract and D3 close-out text. Contract sections 2, 5, 12. Boundary: pure message/state to prompt text; reads memory, never writes it. | `ops` (`reviewer` audits prompt differential) | `test_prompt_cache_prefix.py`, `test_prompt_segments.py`, `test_prompt_limits.py`, `test_prompt_memory_budget.py`, `test_prompt_project_notes.py`, `test_prompt_repomap.py`, `test_prompt_repo_work.py`, `test_prompt_skills.py`, `test_memory_injection_bytes.py`, `test_prompt_shadow_stage.py`, `test_prompt_shadow_remaining.py` |
+| 4 | `system/agentsctl/runner.py`, `context_budget.py`, `result_guard.py`, `stop_policy.py` | Named stages: claim, prompt, provider, tool loop, budget and spill, result classification and verify, settle. Result shape, fatal-only validation, opt-in schema, verify policy, turn/credit limits and loop guard. Contract sections 1, 2, 5, 14. Boundary: orchestration only; guard decisions come from the guard engine and prompt text from the prompt builder. | `ops` | `test_result_guard.py`, `test_result_schema.py`, `test_result_verify_required.py`, `test_runner_binary_preflight.py`, `test_spill_digest.py`, `test_spill_retention.py`, `test_tool_output_by_tool.py`, `test_concise_output.py`, `test_turn_budget_preflight.py`, `test_task_budget.py`, `test_result_recovery.py` |
+| 5 | `system/agentsctl/cli.py`, `metrics.py` | Thin operator and agent verbs with per-verb concise output policy; read-only metrics, spend, budget and report queries over the event store. Contract sections 8, 10, 12, 14. Boundary: CLI parses and formats; metrics answers by query and mutates nothing. | `ops` | `test_help.py`, `test_metrics.py`, `test_metrics_window.py`, `test_metrics_budget_headroom.py`, `test_backlog.py`, `test_context_budget_per_verb.py`, `test_prompt_economy_report.py`, `test_cost_per_deliverable.py`, `test_task_stage_costs.py`, `test_segment_cost_ledger.py`, `test_selfcheck_budget_caps.py` |
+| 6 | `system/agentsctl/web.py`, `static/index.html` | Read-only HTTP endpoints and panel views over the same schema and views: queue, runs, messages, notes, projects, PRs; self-improvement rows newest-first, `queueTitle`, sticky clicked run selection. Contract section 13. Boundary: reads only; no writes to messages or config. `web.py` read API is owned by `ops`, markup/client JS by `frontend`. | `ops` + `frontend` | `test_web_backlog.py`, `test_web_messages.py`, `test_web_queue.py`, `test_web_state.py`, `test_web_answer.py`, `test_web_health.py`, `test_web_logs.py`, `test_web_notes.py`, `test_web_outbox.py`, `test_web_projects.py`, `test_web_prs.py`, `test_web_service_poll.py`, `test_web_auth_loopback.py`, `test_static_index.py`, `test_panel_selection.py`, `test_panel_boot.py`, `test_panel_drift.py` |
+| 7 | `system/agentsctl/db.py`, `schema.sql`, `models.py`, `replay.py`, `corpus.py`, `equivalence.py` | Kept event store and run schema, FTS index on the fact table, result and message models, differential replay corpus extractor and equivalence comparator. Contract sections 1, 2, 7; the schema stays frozen except event growth behind the harness. Boundary: one fact and event store; no second markdown or FTS store. | `ops` | `test_result_schema.py`, `test_failure_corpus.py`, `test_corpus.py`, `test_replay_history.py`, `test_equivalence.py`, `test_result_classifier_differential.py`, `test_result_guard.py` |
+| 8 | `system/agentsctl/supervisor.py`, `inbox.py`, `worktree.py` | Supervisor lease and claim loop; atomic priority claim, gate sweep, duplicate and cancellation audit rows, per-sender+target coalesce with no silent drops; one dispatch path; private worktrees, protected-branch guard, clone fallback and retention. Contract sections 1, 4, 9. Boundary: owns message lifecycle and worktree allocation; no guard rule or prompt text. | `ops` | `test_inbound_coalesce.py`, `test_dispatch_idempotency.py`, `test_dispatch_routing.py`, `test_claims.py`, `test_cancel_coverage.py`, `test_gating.py`, `test_join.py`, `test_worktree_lifecycle.py`, `test_worktree_prune.py`, `test_worktree_cap_report.py`, `test_core.py` |
+| 9 | `system/agentsctl/memory.py` | Durable fact table with FTS index as its index; `state.json` open loops, human-answer tail, memory caps and ranking. Markdown mirrors and `.parsed.json` become read-only projections in Track 2/3; journal stays the contract section 7 record. Contract sections 5, 7. Boundary: SQLite fact table is the single store; no second-generation mirror. | `ops` (`resources` for the section 7 journal record) | `test_memory_lifecycle.py`, `test_memory_index_cache.py`, `test_memory_injection_bytes.py`, `test_prompt_memory_budget.py`, `test_human_answer_capture.py`, `test_citation_liveness.py` |
+| 10 | `system/agentsctl/deviation.py` | Trigger classes D0-D6, idempotent defect review per unexpected run outcome, reopen cap and retroactive triage. Contract section 9. Boundary: observes final result and events; never retries or rewrites a run. `ops` owns the module; `resources` owns trigger list wording. | `ops` + `resources` | `test_deviation.py`, `test_citation_liveness.py`, `test_result_recovery.py` |
+
+Track 3 switch modules present on main sit behind default-off environment flags
+or are the phase 1 typed config and schedule store: `guard_router.py`,
+`prompt_builder_v2.py`, `prompt_router.py`, `runner_router.py`,
+`runner_stages_v2.py`, `runner_stages_legacy.py`, `config.py`, `scheduler.py`,
+`schedule_store.py` and `expansion_profile.py` (contract sections 6 and 14).
+Old modules remain in place: Track 4 D2 retirement is deferred, so no old file
+is removed or omitted here. Planned splits in the module map (CLI v2 by area,
+panel static assets, prompt blocks, deviation split) are proposals, not current
+files; the CLI verbs are grouped by those areas in
+[`docs/cli-ref.md`](docs/cli-ref.md).
 
 ## Autonomy and per-project policy
 
@@ -319,8 +377,7 @@ approval needs a second write-access identity, which is a human credential decis
 `every` accepts `30s`, `15m`, `2h`, `1d`. `cron` accepts 5-field expressions; add
 `"tz": "America/New_York"` for local time (next fires are stored in UTC, so DST is
 handled). Every fire enqueues with an idempotency key of `schedule:slot`, so a restart
-cannot double-fire. Schedules reconcile with `org.json` by `id` (or a hash of agent/cron/every/subject):
-changed specs recompute and removed ones disable.
+cannot double-fire. Schedules reconcile with the schedule store (`system/config/schedules.json`, or the sibling of `AGENTS_ORG_CONFIG`/`AGENTS_SCHEDULES_CONFIG`) by `id` (or a hash of agent/cron/every/subject): changed specs recompute and removed ones disable. A legacy inline `schedules` block in `org.json` still loads when no sibling store exists.
 
 A `guard` avoids waking an agent for a no-op: exit 0 fires, any other exit skips and
 advances `next_run`. Helpers: `pr has-work --lead pm` (0 only with an open PR on a
@@ -368,7 +425,7 @@ row is `failed` and can be requeued.
     --reply-to msg_123 --in-reply-to '<abc@mail.example.com>'
 ./agentsctl outbox retry <id> | cancel <id>
 ./agentsctl outbox drain                  # host only; supervisor does this automatically
-./agentsctl outbox loopback --to office@example.com   # peer-mail heartbeat ping
+./agentsctl outbox loopback --to office              # peer-mail heartbeat ping (office from AGENTS_LOCATION_PEERS)
 ./agentsctl outbox loopback status [--json]           # last sent/received + stale flag
 ```
 
@@ -433,6 +490,9 @@ When a message has a project whose `path` (resolved against the org home when re
 is a git repository, the run gets its own
 checkout and branch: `repo.worktrees/msg_.../` on `agent/<agent>/<task>`, leaving your
 checkout untouched. Optional config: `worktrees`, `branch_prefix`, `worktree_base`.
+The proposed single location and cleanup standard (one `<repo>.worktrees/<task>` root
+per repo, including `/home/user/projects/agents.worktrees/<task>` for the org repo
+after migration) is [`docs/worktree-location-standard.md`](docs/worktree-location-standard.md).
 
 - The worktree and branch are stored on the message, so follow-ups reuse them;
   `AGENTS_WORKTREE` and `AGENTS_BRANCH` are exported and named in the prompt.
@@ -449,6 +509,7 @@ so a commit can land on another agent's branch. Org-repo work uses a run-owned w
 ./agentsctl worktree private --agent ops --task <slug>   # create or reuse
 ./agentsctl worktree list [--project my-app]
 ./agentsctl worktree inventory [--repo <path>] [--root dir] [--match glob] [--json]
+./agentsctl worktree report [--repo <path>] [--json]   # dry-run sweep: counts and bytes by age/agent
 ./agentsctl worktree scrub-clones [--agent name | --all-agents] [--root dir] [--quarantine dir] [--no-remote] [--apply] [--json]
 ./agentsctl worktree remove <message-id> [--branch] [--expect-tip <sha>] [--queue]
 ./agentsctl worktree request --path <worktree> --repo <repo> [--branch b --delete-branch] [--discard-dirty] [--json]
@@ -456,6 +517,13 @@ so a commit can land on another agent's branch. Org-repo work uses a run-owned w
 ./agentsctl worktree prune --days 7 [--branch] [--dry-run]
 ./agentsctl worktree prune --merged --older-than 3d [--apply] [--json]
 ```
+
+Private worktrees have a hard per-agent cap, `retention.worktrees.max_per_agent`
+in `system/config/org.json` (shipped default 20): creating a new
+`agents/<agent>/worktrees/<task>` above the cap fails with the current count and
+bytes; reuse is always allowed. `worktree report` is a read-only dry-run over
+`agents/<agent>/worktrees` and configured project worktrees, grouping counts and
+bytes by age and per agent.
 
 `--merged` garbage-collects private worktrees whose PR already merged: it reports
 (path, branch, PR/merge SHA, age) by default and only deletes with `--apply`, which
@@ -488,6 +556,29 @@ records a `maintenance.branches` audit row with counts, capped per-ref detail an
 no deletions. Set `"branches": {"prune": {"apply": true}}` in
 `system/config/org.json` (or `"branches": {"apply": true}`) to delete them;
 `unique` and worktree-held refs are never eligible in either mode.
+
+**Remote stale-branch hygiene.** The org repository keeps
+`delete_branch_on_merge=false` so deleting a merged base branch cannot auto-close
+stacked child PRs (`#1277`). Merged `agent/*` heads would otherwise accumulate, so
+the weekly zero-LLM `sched_branch_hygiene` job (`job: branch-hygiene`, `5 8 * * tue`
+UTC, home) audits every `origin` head and deletes only proven-safe `agent/*` refs
+with `git push origin --delete` (no force-push, no history rewrite):
+
+```bash
+./agentsctl branch stale [--repo <path>] [--json]            # read-only: evidence class per origin head
+./agentsctl branch stale --apply                             # delete only proven-safe agent/* refs
+```
+
+Each head gets one evidence class: `delete-pr-merged` (PR MERGED, head match or
+containment), `delete-superseded` (PR CLOSED and superseded with contained,
+patch-equivalent or scrubbed evidence), `delete-contained` (ancestor,
+patch-equivalent or content-present), and the retained classes `keep-protected`
+(`main`), `keep-open-pr`, `keep-base` (base of an open PR — stacked child
+protection), `keep-closed-retained` (closure asks to keep for history),
+`keep-unique` (unmerged commits with no PR) and `out-of-scope` (non-`agent/*`
+`feat/*`/`harness/*` refs). A run that deletes nothing finishes silently; a run
+that deletes writes `runtime/branch-hygiene/<date>.json`, audits `branch.hygiene`
+and queues one report to `main` with the deleted and retained lists.
 
 **Read-only `.git/worktrees` on sandboxed run hosts.** The run sandbox can mount the
 org repo's `.git/worktrees` read-only, so `git worktree add` fails with
@@ -636,6 +727,12 @@ deterministic signals, and an explicit project always wins:
   worktree path;
 - conflicting signals at the same strength stay untagged and are counted, never
   guessed. `refs.scope` is derived from the project and is not evidence.
+- Org-repo (`agents`) work is inferred from explicit `Qwarkster/agents` or
+  checkout-path signals, never from the bare word "agents"; for other projects a
+  bare name followed by "project" (for example "the raspberry project") is a
+  passing mention, not evidence.
+- `next_actions` carry a top-level `project` field; when a dispatcher omits it the
+  runner falls back to `inputs.project` and then the parent message's project.
 
 Inferred tags store `refs.project_source = "inferred"`; `ls` and `show` print the
 project and its source (`explicit`, `inferred` or `untagged`).
@@ -645,6 +742,9 @@ project and its source (`explicit`, `inferred` or `untagged`).
 ./agentsctl project backfill [--json]              # dry run: counts + sample
 ./agentsctl project backfill --apply               # one transaction, DB backup, audit rows
 ./agentsctl project backfill --revert-inferred     # undo rows still marked inferred
+./agentsctl project retag <id>... --project my-app [--reason "..."] --json  # dry run: audited move
+./agentsctl project retag <id>... --project my-app --apply --reason "..."   # audited retag + backup
+./agentsctl project retag <id>... --project my-app --revert                 # undo the latest retag
 ```
 
 ## WIP checkpoint commits
@@ -697,6 +797,18 @@ idle 600 s, max 8, opt-in and currently unused); rationale:
 [`org/WORKFLOWS.md#warm-pool-and-concurrency-decision-2026-11-17`](org/WORKFLOWS.md#warm-pool-and-concurrency-decision-2026-11-17).
 Mid-turn steering uses `POST /api/runs/<id>/steer` on warm ACP runs.
 
+Job-mode runs cannot be steered through their closed stdin. With
+`stop_policy.in_band_notices` enabled (`system/config/org.json`), the runner queues
+each mid-run notice under `runtime/out/<run_id>/notices` and loads the repo-owned
+Copilot CLI plugin `system/cli_plugin` via `--plugin-dir`; its `postToolUse` /
+`postToolUseFailure` hook claims the queue and returns it as `additionalContext` on
+the next tool completion. The model sees the turn-budget wrap-up at N-2 with two
+turns left to write `result.json`; queued supervisor-restart notices (PR #1657) use
+the same queue, and every delivery is recorded as a `session.steer` event
+(`channel="cli_hook"`) plus a delivered `steering` row. With
+the flag off those notices stay `delivery="trace_only"` and the start-of-run
+`# Limits` prompt block remains the only notice.
+
 ## Web panel
 
 ```bash
@@ -711,12 +823,16 @@ API (JSON, all local):
 
 ```
 GET  /api/overview
+GET  /api/tools?area=                       roles/capability sheets + tool recipes ([contract](docs/tools-api.md));
+                                            /api/capabilities is an alias
 GET  /api/email                             email/outbox state and recent tickets
 GET  /api/metrics?days=7
 GET  /metrics?days=7                        Prometheus text exposition
 GET  /api/messages?agent=&state=&limit=
 GET  /api/messages/<id>
-GET  /api/runs/<id>/events?after=<seq>
+GET  /api/runs/<id>                        run payload with turn/usage/timing telemetry
+GET  /api/runs/<id>/events?after=<seq>     events carry duration_ms; also returns timing summary
+GET  /api/runs/<id>/timing                 phases, per-turn and per-tool timing summary
 GET  /api/runs/<id>/stream?after=<seq>     SSE; emits `end` when the run finishes
 POST /api/restart                           queue a supervisor restart {"reason"}
 POST /api/messages                          {to,subject,body,type?,priority?,project?}
@@ -800,6 +916,7 @@ and write the same thing:
 ./agentsctl memory context "deploy the api"        # what the next prompt would inject
 ./agentsctl memory write --key build.tooling --value "repo uses pnpm"
 ./agentsctl memory write --key policy.merge --value "leads merge on green" --scope shared
+./agentsctl memory forget --key <key>               # retract DB row + facts.md line
 ./agentsctl memory note "Chose squash merges for the CLI repo"
 ./agentsctl memory state --set-focus "PR loop" --add-loop "add worktrees"
 ./agentsctl memory facts --scope shared
@@ -809,7 +926,12 @@ and write the same thing:
 ```
 
 Inside a run `AGENTS_AGENT` scopes `memory write` to the agent; `shared` is readable by
-everyone and written deliberately.
+everyone and written deliberately. `memory write` and `result.memories` only accept
+durable facts: run-status keys (`standup.*`, `pr.triage*`, `*.tick`,
+`self-improvement.*`) are rejected, values are capped at 4 KB, and dated transient keys
+derive `expires_at` (30 days; 14 for `incident` notes) unless `--expires-at`/`--ttl-days`
+is given (`decision.*`/`policy.*` keep no TTL). `memory forget` removes matching DB rows
+and `facts.md` lines (default `--scope auto`: this agent plus shared).
 
  (`memories_fts`, triggers keep it in sync); `search`
 orders by bm25 with the key weighted above the value and scores journal sections too.
@@ -906,6 +1028,7 @@ explicitly.
 |---|---|---|
 | `AGENTS_HOME` | repo root | org root directory |
 | `AGENTS_ORG_CONFIG` | `system/config/org.json` | org definition |
+| `AGENTS_PROJECT_REPOS` | `runtime/config/project-repos.json` | host-local `{slug: repo}` map replacing scrubbed placeholder repos (see `system/config/README.md`) |
 | `AGENTS_LOCATION` | `home` | this host's site name |
 | `AGENTS_LOCATION_PEERS` | (none) | other sites, `name=address` |
 | `AGENTS_MAX_PARALLEL` | 2 | concurrent Copilot processes (user service sets 4) |
@@ -943,12 +1066,12 @@ explicitly.
 | `AGENTS_MAX_EVENTS` | 10000 | abort a runaway run after this many durable events; 0 disables. Streaming deltas are not counted or persisted |
 | `AGENTS_MAX_REPEAT_CALLS` | 3 | abort when the exact same tool call repeats this many times; 0 disables |
 | `AGENTS_STOP_NOTICE_IN_PROMPT` | false | state the turn budget and the repeated-call cap in the run prompt. A job-mode child cannot be steered after its prompt is written, so the prompt is its only notice; `stop_policy.notice_in_prompt` in `org.json` wins |
+| `AGENTS_STOP_IN_BAND_NOTICES` | false | deliver job-mode mid-run `session.warning` notices (turn budget, loop guard, guard denials, read nudges, hook context, post-edit lint, skill triggers) through the CLI plugin hook (`system/cli_plugin`, loaded with `--plugin-dir`) as `additionalContext` on the next tool completion; `stop_policy.in_band_notices` in `org.json` wins |
 | `AGENTS_LOOP_SIMILARITY` | 0.95 | difflib similarity above which two calls count as repeated; 0.95 keeps progressive edits (~0.84) alive while catching near-identical loops (~0.995) |
 | `AGENTS_MAX_TOOL_CALLS` | 500 | absolute per-run tool-call cap; 0 disables |
 | `AGENTS_MAX_TOOL_CALLS_WITHOUT_PROGRESS` | 120 | abort after this many consecutive tool calls with no substantive assistant message; 0 disables |
 | `AGENTS_GUARD_TIMEOUT` | 60 | schedule-guard command timeout |
 | `AGENTS_POLL_SECONDS` | 2 | supervisor loop interval |
-| `AGENTS_RESTART_IDLE_STARVE_SECONDS` | 900 | honor a queued restart after this long pending even with runs active; 0 disables |
 | `AGENTS_SANDBOX` | `auto` | `auto`/`true`/`false`; auto probes the host |
 | `AGENTS_MAX_CREDITS` | 0 | default per-run credit cap (0 = none) |
 | `AGENTS_EXTRA_DIRS` | (none) | path-separator list of extra sandbox dirs; adds to `workspace.extra_dirs` |
@@ -977,7 +1100,13 @@ explicitly.
 logs, other) with byte and row caps plus `never_remove` paths; its live windows
 (14 days here) win over the env defaults above, and a `disk` block
 (`roots`, `project_root`, free-space thresholds and growth caps) sets the monitoring
-defaults described below.
+defaults described below. The `retention.cli_versions` block
+(`{"enabled": true, "keep_previous": 3}`) bounds side-by-side CLI installs under
+`runtime/cli` to the pinned current version plus the newest `keep_previous`
+installs; per-agent `cli_version` pins are always kept (with a warning when
+outside the window). `AGENTS_CLI_KEEP_PREVIOUS` overrides the count, and the same
+prune runs in `./agentsctl prune` (including `--dry-run`), the supervisor's
+retention cycle and the daily prune schedule.
 
 ## Security notes
 
@@ -1150,6 +1279,12 @@ Actions is dispatch-only (advisory). The same checks belong in a PR body:
 | `could not create directory of '.git/worktrees/…': Read-only file system` | run sandbox mounts `.git/worktrees` read-only; `worktree private` returns a clone automatically (a `--reference` clone, or a plain `--no-hardlinks` clone when the org repo is shallow); if no private checkout can be made the run fails rather than working in the shared root — work from a disposable clone and push the branch (see [Worktrees](#worktrees)) |
 
 ## Lifecycle hooks
+
+These are the org-runner hooks (`system/agentsctl/hooks.py`). The Copilot CLI's
+native hooks are not used in general; the one exception is the explicit
+`--plugin-dir system/cli_plugin` loaded for in-band job-mode notices
+(`stop_policy.in_band_notices`), which contributes only `postToolUse` /
+`postToolUseFailure` hooks.
 
 `system/config/org.json` accepts an optional top-level `hooks` object, moving
 audit/blocking policy for lifecycle points out of code and into configuration:

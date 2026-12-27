@@ -31,7 +31,10 @@ triggers:
 
 6. PR body: what changed and why, command plus result, `git diff --stat`, limits,
    and the trigger when a review was requested. Never force-push a shared branch.
-7. Do not merge. The project lead merges under policy; report the PR URL upward.
+7. Leave the private worktree clean: no uncommitted edits (revert pure tracked
+   deletions), or queue its removal with `./agentsctl worktree remove <message-id>
+   --branch` / `./agentsctl worktree request`. Never leave a dirty tree behind.
+8. Do not merge. The project lead merges under policy; report the PR URL upward.
 
 Example: branch `agent/generalist/docs-skills-catalog`, one commit, `gh pr create`
 returns `https://github.com/Qwarkster/agents/pull/<n>`.

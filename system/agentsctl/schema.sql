@@ -245,7 +245,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at       TEXT NOT NULL,
     sending_at       TEXT,
     sent_at          TEXT,
-    attachments      TEXT
+    attachments      TEXT,
+    transport        TEXT NOT NULL DEFAULT 'email',
+    next_attempt_at  TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_message_id ON outbox(message_id);
@@ -266,3 +268,22 @@ CREATE TABLE IF NOT EXISTS intent_claims (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intent_claims_fingerprint ON intent_claims(fingerprint, created_at);
+
+-- Queued-supervisor-restart resume intents. One row per interrupted message:
+-- the same task resumes in the same native session from the saved checkpoint
+-- after the new supervisor boots instead of being requeued as new work.
+CREATE TABLE IF NOT EXISTS restart_resumes (
+    message_id      TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    run_id          TEXT,
+    agent           TEXT,
+    session_id      TEXT,
+    checkpoint_path TEXT,
+    checkpoint_json TEXT,
+    state           TEXT NOT NULL DEFAULT 'pending',
+    reason          TEXT,
+    requested_at    TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    resumed_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_restart_resumes_state ON restart_resumes(state);

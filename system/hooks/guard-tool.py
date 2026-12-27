@@ -389,12 +389,25 @@ def _config_path() -> Path:
     return Path(__file__).resolve().parents[2] / "system" / "config" / "org.json"
 
 
+def _apply_expansion_profile(rules: dict) -> dict:
+    """Apply the opt-in shadow expansion profile caps; baseline on any error."""
+    try:
+        system_dir = Path(__file__).resolve().parents[1]
+        if str(system_dir) not in sys.path:
+            sys.path.insert(0, str(system_dir))
+        from agentsctl import expansion_profile
+
+        return expansion_profile.effective_tool_guards(rules)
+    except Exception:
+        return rules
+
+
 def _load_rules() -> dict:
     rules = dict(DEFAULTS)
     try:
         data = json.loads(_config_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return rules
+        return _apply_expansion_profile(rules)
     raw = data.get("tool_guards")
     if isinstance(raw, dict):
         if isinstance(raw.get("deny_git_in_org_root"), list):
@@ -475,7 +488,7 @@ def _load_rules() -> dict:
                 ):
                     caps[key.strip()] = max(0, value)
             rules["verb_caps"] = caps
-    return rules
+    return _apply_expansion_profile(rules)
 
 
 def _hint(rules: dict, rule: str) -> str:
@@ -2344,12 +2357,41 @@ def _pr_merge_reason(event: dict, rules: dict) -> str:
     )
 
 
+ROUTER_FLAG = "AGENTS_GUARD_ENGINE_V2"
+ROUTER_MODES = frozenset(
+    {"shadow", "audit", "warn", "warning", "on", "true", "1", "yes", "enforce"}
+)
+
+
+def _routed_evaluate(event: dict) -> dict | None:
+    """Default-off router flag: off keeps this guard as the only decider."""
+    raw = (os.environ.get(ROUTER_FLAG) or "").strip().lower()
+    if raw not in ROUTER_MODES:
+        return evaluate(event)
+    cache: list[dict | None] = []
+
+    def legacy(_event: dict) -> dict | None:
+        if not cache:
+            cache.append(evaluate(event))
+        return cache[0]
+
+    try:
+        system_dir = Path(__file__).resolve().parents[1]
+        if str(system_dir) not in sys.path:
+            sys.path.insert(0, str(system_dir))
+        from agentsctl import guard_router
+
+        return guard_router.decide(event, legacy)
+    except Exception:
+        return legacy(event)
+
+
 def main() -> None:
     try:
         event = json.loads(sys.stdin.read() or "{}")
         if not isinstance(event, dict):
             return
-        decision = evaluate(event)
+        decision = _routed_evaluate(event)
         if decision is not None:
             if decision.get("deny") and not decision.get("routed"):
                 rules = _load_rules()

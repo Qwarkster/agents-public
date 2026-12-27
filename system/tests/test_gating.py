@@ -131,6 +131,23 @@ class GatingTest(unittest.TestCase):
         self.assertIsNone(inbox.claim(self.conn, "ops", 60))
         self.assertEqual(self.row(dependent)["state"], "queued")
 
+    def test_cancelled_prerequisite_escalates_without_waiting_for_deadline(self) -> None:
+        prerequisite = self.enqueue("bootstrap repo")
+        dependent = self.enqueue("use repo", depends_on=[f"msg:{prerequisite}"])
+        inbox.claim(self.conn, "ops", 60)
+        inbox.set_state(
+            self.conn, prerequisite, "cancelled", reason="coalesced duplicate", code="duplicate"
+        )
+        self.assertIsNone(inbox.claim(self.conn, "ops", 60))
+        row = self.row(dependent)
+        self.assertEqual(row["state"], "needs_input")
+        self.assertIn(f"prerequisite msg:{prerequisite} was cancelled", row["last_error"] or "")
+        self.assertEqual(row["attempts"], 0)
+        audits = self.audit(dependent, "message.gate_escalated")
+        self.assertEqual(len(audits), 1)
+        detail = dict(audits[0])
+        self.assertIn(f"msg:{prerequisite}", str(detail))
+
     def test_unevaluable_precondition_fails_closed(self) -> None:
         # Bypass CLI validation to simulate a precondition no resolver knows.
         dependent = self.enqueue("use repo", depends_on=["mystery:thing"])
@@ -148,6 +165,93 @@ class GatingTest(unittest.TestCase):
     def test_unknown_precondition_kind_is_rejected_at_send(self) -> None:
         with self.assertRaises(ValueError):
             gates.validate_deps(self.conn, ["mystery:thing"])
+
+    def test_project_message_rejects_bare_pr_dep_at_send(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            gates.validate_deps(self.conn, ["pr:261"], project="ot-python")
+        message = str(caught.exception)
+        self.assertIn("pr:261", message)
+        self.assertIn("pr:Qwarkster/OT-Python#261", message)
+        self.assertEqual(
+            gates.validate_deps(
+                self.conn, ["pr:Qwarkster/OT-Python#261"], project="ot-python"
+            ),
+            ["pr:Qwarkster/OT-Python#261"],
+        )
+        # Non-project messages keep the bare default-repo form.
+        self.assertEqual(gates.validate_deps(self.conn, ["pr:261"]), ["pr:261"])
+
+    def test_project_bare_pr_evaluates_unknown_even_if_default_repo_pr_merged(self) -> None:
+        gates._GH_CACHE.clear()
+        merged = (0, '{"state": "MERGED"}', "")
+        with mock.patch.object(gates, "_gh", return_value=merged) as gh:
+            self.assertEqual(
+                gates.evaluate(self.conn, "pr:261", project="ot-python"), "unknown"
+            )
+            gh.assert_not_called()
+            # Untagged/ops messages still resolve the bare form against the default repo.
+            self.assertEqual(gates.evaluate(self.conn, "pr:261"), "done")
+            gh.assert_called_once_with(
+                ["pr", "view", "261", "--repo", "Qwarkster/agents", "--json", "state"],
+                "pr:Qwarkster/agents#261",
+            )
+            gates._GH_CACHE.clear()
+            gh.reset_mock()
+            self.assertEqual(
+                gates.evaluate(
+                    self.conn, "pr:Qwarkster/OT-Python#261", project="ot-python"
+                ),
+                "done",
+            )
+            gh.assert_called_once_with(
+                ["pr", "view", "261", "--repo", "Qwarkster/OT-Python", "--json", "state"],
+                "pr:Qwarkster/OT-Python#261",
+            )
+
+    def test_project_gate_release_audits_resolved_repo(self) -> None:
+        gates._GH_CACHE.clear()
+        dep = "pr:Qwarkster/OT-Python#261"
+        envelope = Envelope.from_dict(
+            {
+                "to": "ops",
+                "from": "main",
+                "type": "task",
+                "subject": "release ot-python",
+                "project": "ot-python",
+                "refs": {"depends_on": [dep]},
+            }
+        )
+        message_id = inbox.enqueue(self.conn, envelope, self.mailbox)
+        with mock.patch.object(
+            gates, "_gh", return_value=(0, '{"state": "MERGED"}', "")
+        ):
+            outcome = inbox.sweep_gates(self.conn)
+        self.assertEqual(outcome["released"], [message_id])
+        detail = json.loads(
+            self.audit(message_id, "message.gate_released")[0]["detail_json"]
+        )
+        self.assertEqual(detail["resolved"], {dep: "Qwarkster/OT-Python"})
+
+    def test_project_bare_pr_stays_gated_even_if_default_repo_pr_merged(self) -> None:
+        gates._GH_CACHE.clear()
+        envelope = Envelope.from_dict(
+            {
+                "to": "ops",
+                "from": "main",
+                "type": "task",
+                "subject": "stale bare gate",
+                "project": "ot-python",
+                "refs": {"depends_on": ["pr:261"]},
+            }
+        )
+        message_id = inbox.enqueue(self.conn, envelope, self.mailbox)
+        with mock.patch.object(
+            gates, "_gh", return_value=(0, '{"state": "MERGED"}', "")
+        ) as gh:
+            outcome = inbox.sweep_gates(self.conn)
+        self.assertEqual(outcome["released"], [])
+        gh.assert_not_called()
+        self.assertEqual(self.row(message_id)["state"], "queued")
 
     def test_merge_task_cannot_gate_on_its_own_pr(self) -> None:
         """showcase#52: a merge gated on the PR it merges can never release."""
@@ -482,6 +586,17 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(
             len(self.conn.execute("SELECT 1 FROM messages WHERE subject = 'orphan'").fetchall()), 0
         )
+
+    def test_action_gate_rejects_bare_pr_on_project_action(self) -> None:
+        deps, deadline, error = runner._action_gate(
+            self.conn,
+            {"depends_on": ["pr:261"], "subject": "project work", "body": ""},
+            None,
+            project="ot-python",
+        )
+        self.assertEqual(deps, [])
+        self.assertIsNone(deadline)
+        self.assertIn("pr:Qwarkster/OT-Python#261", error)
 
     def test_self_gated_merge_action_is_dropped_not_queued(self) -> None:
         """A next_action to merge #52 must not gate on pr:#52 (showcase#52)."""

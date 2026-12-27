@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,10 @@ VERSIONS_DIR_ENV = "AGENTS_CLI_VERSIONS_DIR"
 DEFAULT_VERSIONS_DIR = Path("runtime") / "cli"
 # npm creates this shim for ``npm install --prefix <root>/<version> ...``.
 LAUNCHER_TAIL = Path("node_modules") / ".bin" / "copilot"
+#: Installs kept on disk beyond the pinned current version (one-step rollback
+#: plus headroom). Overridden by ``retention.cli_versions.keep_previous`` in
+#: org.json or ``AGENTS_CLI_KEEP_PREVIOUS``; 0 keeps only pinned/agent pinned.
+DEFAULT_KEEP_PREVIOUS = 3
 
 
 def pinned_version() -> str | None:
@@ -88,6 +93,130 @@ def versions_dir(home: Path, override: str | None = None) -> Path:
 def versioned_launcher(home: Path, version: str, override: str | None = None) -> Path:
     """Launcher path for one installed version; existence is the caller's check."""
     return versions_dir(home, override) / version.strip() / LAUNCHER_TAIL
+
+
+def version_sort_key(version: str) -> tuple:
+    """Sort key following semver precedence (prereleases sort below releases).
+
+    Unparseable names sort lowest; callers normally filter with
+    :func:`is_cli_version` first.
+    """
+    text = (version or "").strip()
+    core, _, prerelease = text.partition("-")
+    parts = core.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return (-1, -1, -1, 0, ())
+    major, minor, patch = (int(part) for part in parts)
+    if not prerelease:
+        return (major, minor, patch, 1, ())
+    pre_key = tuple(
+        (0, int(chunk)) if chunk.isdigit() else (1, chunk)
+        for chunk in prerelease.split(".")
+    )
+    return (major, minor, patch, 0, pre_key)
+
+
+def installed_versions(root: Path) -> list[str]:
+    """Version directories under ``root``, newest first."""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    names = [
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and is_cli_version(entry.name)
+    ]
+    return sorted(names, key=version_sort_key, reverse=True)
+
+
+def _tree_size(path: Path) -> int:
+    try:
+        if path.is_symlink() or path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    except OSError:
+        pass
+    return 0
+
+
+def prune_versions(
+    root: Path,
+    *,
+    pinned: str | None = None,
+    keep_previous: int = DEFAULT_KEEP_PREVIOUS,
+    agent_pins: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Bound ``<versions root>`` to the pinned version plus the last N installs.
+
+    Selection is by version order, not directory mtime: the pinned current
+    version is always kept, the ``keep_previous`` newest remaining installs are
+    kept, and every version named by an agent's ``cli_version`` is kept as well
+    (warned when it falls outside the window). Only directories named like a
+    CLI version are candidates, so stray files under the root are untouched.
+    """
+    root = Path(root)
+    keep_previous = max(0, int(keep_previous))
+    installed = installed_versions(root)
+    pin = (pinned or "").strip() or None
+    if pin and not is_cli_version(pin):
+        pin = None
+    pins: dict[str, list[str]] = {}
+    for agent, raw in sorted((agent_pins or {}).items()):
+        value = str(raw or "").strip()
+        if value and is_cli_version(value):
+            pins.setdefault(value, []).append(str(agent))
+
+    others = [version for version in installed if version != pin]
+    window = others[:keep_previous]
+    keep = set(window)
+    if pin:
+        keep.add(pin)
+    keep.update(version for version in pins if version in installed)
+
+    warnings: list[str] = []
+    for version in sorted(pins, key=version_sort_key):
+        if version in installed and version not in window and version != pin:
+            warnings.append(
+                f"agent pin {version} ({', '.join(pins[version])}) kept outside"
+                f" the current+{keep_previous} window"
+            )
+
+    report = {
+        "root": str(root),
+        "dry_run": dry_run,
+        "pinned": pin,
+        "keep_previous": keep_previous,
+        "kept": [version for version in installed if version in keep],
+        "removed": [],
+        "would_remove": [],
+        "freed_bytes": 0,
+        "would_free_bytes": 0,
+        "agent_pins": pins,
+        "warnings": warnings,
+        "errors": [],
+    }
+    for version in installed:
+        if version in keep:
+            continue
+        path = root / version
+        size = _tree_size(path)
+        report["would_remove"].append(version)
+        report["would_free_bytes"] += size
+        if dry_run:
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
+        except OSError as exc:
+            report["errors"].append(f"{path}: {exc}")
+            continue
+        report["removed"].append(version)
+        report["freed_bytes"] += size
+    return report
 
 
 #: How long ``copilot --version`` may take before the probe gives up. The real

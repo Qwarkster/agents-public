@@ -64,6 +64,18 @@ DEFAULT_TURN_BUDGET = 0
 #: change; a job-mode child cannot be steered after its prompt is written, so
 #: the prompt is the only notice such a run can receive.
 DEFAULT_NOTICE_IN_PROMPT = False
+#: Whether job-mode mid-run notices are queued for the CLI postToolUse hook
+#: (``system/cli_plugin``), which returns them to the model as
+#: ``additionalContext`` at the next completed tool call. Off by default; with
+#: it off those notices stay ``delivery="trace_only"``.
+DEFAULT_IN_BAND_NOTICES = False
+#: Seconds a queued supervisor restart waits for active runs to checkpoint and
+#: end their turn before the graceful SIGTERM ladder takes over. Bounded so a
+#: long run can never hold a restart indefinitely.
+DEFAULT_RESTART_GRACE_SECONDS = 120
+#: Extra seconds allowed after every active run has checkpointed for its turn
+#: to end cleanly before the restart proceeds anyway.
+DEFAULT_RESTART_FINISH_GRACE_SECONDS = 15
 
 #: The kernel logs "Out of memory: Killed process ..." (and Chromium/node tend
 #: to surface "JavaScript heap out of memory"). Any of these on the run's log
@@ -155,6 +167,39 @@ def turn_budget_for(settings) -> int:
     if turns is None:
         turns = _positive_int(os.environ.get("AGENTS_TURN_BUDGET"))
     return turns or DEFAULT_TURN_BUDGET
+
+
+def _policy_number(settings, key: str, env_key: str, default: int) -> int:
+    block = _read_block(getattr(settings, "org_config_path", None))
+    value = _positive_int(block.get(key))
+    if value is None:
+        value = _positive_int(os.environ.get(env_key))
+    return default if value is None else value
+
+
+def restart_grace_seconds(settings) -> int:
+    """Bound on waiting for active runs before a queued restart escalates.
+
+    Precedence: ``stop_policy.restart_grace_seconds`` in the org config, then
+    ``AGENTS_RESTART_GRACE_SECONDS``, then
+    :data:`DEFAULT_RESTART_GRACE_SECONDS`.
+    """
+    return _policy_number(
+        settings,
+        "restart_grace_seconds",
+        "AGENTS_RESTART_GRACE_SECONDS",
+        DEFAULT_RESTART_GRACE_SECONDS,
+    )
+
+
+def restart_finish_grace_seconds(settings) -> int:
+    """Extra wait once every active run has checkpointed before restarting."""
+    return _policy_number(
+        settings,
+        "restart_finish_grace_seconds",
+        "AGENTS_RESTART_FINISH_GRACE_SECONDS",
+        DEFAULT_RESTART_FINISH_GRACE_SECONDS,
+    )
 
 
 def _read_document(path: Path | str | None) -> dict | None:
@@ -277,6 +322,75 @@ def notice_in_prompt(settings) -> bool:
     return str(value).strip().lower() in {"1", "true"}
 
 
+def in_band_notices(settings) -> bool:
+    """Whether job-mode notices ride the CLI plugin hook (default off).
+
+    A job-mode child cannot be steered through its closed stdin, so the runner
+    queues each mid-run notice under ``runtime/out/<run_id>/notices`` and the
+    repo-owned plugin loaded with ``--plugin-dir`` returns it to the model as
+    ``additionalContext`` on the next ``postToolUse``/``postToolUseFailure``.
+    With this on the job path marks those notices ``delivery="steer"`` and
+    records each actual hand-off as a ``session.steer`` event; with it off the
+    previous ``trace_only`` behaviour is byte-identical. Precedence:
+    ``stop_policy.in_band_notices`` in the org config, then
+    ``AGENTS_STOP_IN_BAND_NOTICES``, then off. Only ``1`` and ``true`` enable.
+    """
+    block = _read_block(getattr(settings, "org_config_path", None))
+    value = block.get("in_band_notices")
+    if value is None:
+        value = os.environ.get("AGENTS_STOP_IN_BAND_NOTICES")
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true"}
+
+
+SUBAGENT_LIFECYCLE_TYPES = frozenset(
+    {
+        "subagent.started",
+        "subagent.completed",
+        "subagent.failed",
+        "subagent.cancelled",
+        "subagent.stopped",
+    }
+)
+
+
+def event_agent_id(event: dict) -> str | None:
+    """The subagent id an event belongs to, or None for the main agent.
+
+    The CLI's event envelope carries ``agentId`` at the top level for subagent
+    events; older or normalized payloads may put the same field in
+    ``data.agentId``. ``agentId == ""`` is treated as main.
+    """
+    if not isinstance(event, dict):
+        return None
+    candidates = [event.get("agentId")]
+    data = event.get("data")
+    if isinstance(data, dict):
+        candidates.append(data.get("agentId"))
+    for value in candidates:
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return None
+
+
+def is_subagent_event(event: dict) -> bool:
+    """True when an event describes a spawned subagent rather than the main agent.
+
+    A subagent turn carries ``parentToolCallId`` in its data even when the
+    agent id is only on the envelope; either marker is enough to keep child
+    turns out of the parent's budget.
+    """
+    if not isinstance(event, dict):
+        return False
+    if str(event.get("type") or "") in SUBAGENT_LIFECYCLE_TYPES:
+        return True
+    if event_agent_id(event) is not None:
+        return True
+    data = event.get("data")
+    return isinstance(data, dict) and bool(str(data.get("parentToolCallId") or "").strip())
+
+
 class TurnBudget:
     """Count model turns and ask the run to wrap up before it is killed.
 
@@ -284,12 +398,30 @@ class TurnBudget:
     boundary, each completed ``assistant.message`` counts instead. At ``N-2``
     turns the run is told to finish and write a partial result; at ``N`` it is
     stopped with ``stop_cause=turn_budget`` so a result still lands.
+
+    Only the main agent's turns count against ``limit``. A CLI session can
+    spawn general-purpose subagents whose event stream interleaves with the
+    parent's: their events carry ``agentId`` (and turn events also
+    ``parentToolCallId``), ``assistant.message`` from a child never means a
+    main turn, and child turnIds restart at 0 per worker. Subagent turns are
+    tracked separately (``subagent_turns`` and ``subagent_turns_by_agent``)
+    so telemetry and the audit row stay honest without charging the parent's
+    limit.
+
+    The budget also tracks in-flight subagents, turns and tool calls so a
+    ``turn_budget`` stop can emit terminal closure for everything that was
+    still running instead of leaving a tool spinner open.
     """
 
     def __init__(self, turns: int) -> None:
         self.limit = max(0, int(turns or 0))
         self.count = 0
+        self.subagent_turns = 0
+        self.subagent_turns_by_agent: dict[str, int] = {}
         self._turn_start_seen = False
+        self._open_subagents: dict[str, dict] = {}
+        self._open_turns: list[dict] = []
+        self._open_tools: dict[str, dict] = {}
 
     @property
     def enabled(self) -> bool:
@@ -307,14 +439,163 @@ class TurnBudget:
             "run. Unfinished work will be picked up by the next tick."
         )
 
+    def active_subagents(self) -> list[dict]:
+        """Subagents whose ``subagent.started`` has no terminal event yet."""
+        return [dict(item) for item in self._open_subagents.values()]
+
+    def _agent_key(self, event: dict) -> str | None:
+        agent_id = event_agent_id(event)
+        if agent_id is not None:
+            return agent_id
+        if not is_subagent_event(event):
+            return None
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        parent_call = data.get("parentToolCallId")
+        return f"parent:{parent_call}" if parent_call else "unknown"
+
+    def _remember_subagent(self, event: dict, kind: str) -> None:
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        agent_key = self._agent_key(event)
+        if agent_key is None:
+            return
+        if kind == "subagent.started":
+            call_id = data.get("toolCallId") or data.get("tool_call_id")
+            self._open_subagents[agent_key] = {
+                "agent_id": agent_key,
+                "tool_call_id": call_id,
+                "name": data.get("agentName") or data.get("agentType") or "subagent",
+                "display_name": data.get("agentDisplayName") or data.get("name"),
+            }
+        elif kind in {"subagent.completed", "subagent.failed", "subagent.cancelled", "subagent.stopped"}:
+            self._open_subagents.pop(agent_key, None)
+            call_id = data.get("toolCallId") or data.get("tool_call_id")
+            if call_id:
+                for key, item in list(self._open_subagents.items()):
+                    if item.get("tool_call_id") == call_id:
+                        self._open_subagents.pop(key, None)
+
+    def _track_closure_state(self, event: dict, kind: str) -> None:
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        subagent_id = event_agent_id(event)
+        if kind in SUBAGENT_LIFECYCLE_TYPES:
+            self._remember_subagent(event, kind)
+            return
+        if kind == "assistant.turn_start":
+            turn_id = data.get("turnId")
+            self._open_turns.append(
+                {
+                    "agent_id": subagent_id,
+                    "turn_id": None if turn_id is None else str(turn_id),
+                    "parent_tool_call_id": data.get("parentToolCallId"),
+                }
+            )
+        elif kind == "assistant.turn_end":
+            turn_id = data.get("turnId")
+            turn_key = None if turn_id is None else str(turn_id)
+            for index in range(len(self._open_turns) - 1, -1, -1):
+                item = self._open_turns[index]
+                if item.get("agent_id") != subagent_id:
+                    continue
+                if turn_key is not None and item.get("turn_id") != turn_key:
+                    continue
+                self._open_turns.pop(index)
+                break
+        elif kind == "tool.execution_start":
+            call_id = data.get("toolCallId") or data.get("tool_call_id")
+            if call_id is not None and str(call_id).strip():
+                call_key = str(call_id)
+                self._open_tools[call_key] = {
+                    "tool_call_id": call_key,
+                    "tool_name": data.get("toolName") or data.get("tool") or "tool",
+                    "agent_id": subagent_id,
+                }
+        elif kind == "tool.execution_complete":
+            call_id = data.get("toolCallId") or data.get("tool_call_id")
+            if call_id is not None:
+                self._open_tools.pop(str(call_id), None)
+
+    def closure_events(self, reason: str = TURN_BUDGET) -> list[dict]:
+        """Terminal events for subagents, turns and tools still open at a stop.
+
+        Emitted before the child is killed so no tool row or subagent is left
+        spinning. Each event is marked ``cancelled`` with ``stop_cause``;
+        events are drained, so a second call returns an empty list.
+        """
+        events: list[dict] = []
+        label = f"Stopped at {reason}: tool did not complete"
+
+        open_tools = list(self._open_tools.values())
+        self._open_tools.clear()
+        for tool in open_tools:
+            data = {
+                "toolCallId": tool["tool_call_id"],
+                "toolName": tool["tool_name"],
+                "success": False,
+                "cancelled": True,
+                "stop_cause": reason,
+                "result": {"content": label},
+            }
+            event: dict = {"type": "tool.execution_complete", "data": data}
+            if tool.get("agent_id"):
+                event["agentId"] = tool["agent_id"]
+            events.append(event)
+
+        open_turns = list(self._open_turns)
+        self._open_turns.clear()
+        for turn in open_turns:
+            data = {
+                "turnId": turn.get("turn_id"),
+                "cancelled": True,
+                "stop_cause": reason,
+            }
+            if turn.get("parent_tool_call_id"):
+                data["parentToolCallId"] = turn["parent_tool_call_id"]
+            event = {"type": "assistant.turn_end", "data": data}
+            if turn.get("agent_id"):
+                event["agentId"] = turn["agent_id"]
+            events.append(event)
+
+        open_subagents = list(self._open_subagents.values())
+        self._open_subagents.clear()
+        for subagent in open_subagents:
+            data = {
+                "toolCallId": subagent.get("tool_call_id"),
+                "agentName": subagent.get("name"),
+                "agentDisplayName": subagent.get("display_name"),
+                "cancelled": True,
+                "stop_cause": reason,
+            }
+            event = {"type": "subagent.completed", "data": data}
+            agent_key = subagent.get("agent_id")
+            if agent_key and not str(agent_key).startswith(("parent:", "unknown")):
+                event["agentId"] = agent_key
+            events.append(event)
+        return events
+
     def observe(self, event: dict) -> str | None:
-        """Count one model turn; return ``warn`` at N-2, ``stop`` at N, else None."""
+        """Count one model turn; return ``warn`` at N-2, ``stop`` at N, else None.
+
+        Subagent turns are counted separately and never return ``warn``/``stop``.
+        """
         if not self.enabled:
             return None
         kind = str(event.get("type") or "")
+        self._track_closure_state(event, kind)
+        if kind in SUBAGENT_LIFECYCLE_TYPES:
+            return None
+        if kind not in ("assistant.turn_start", "assistant.message"):
+            return None
+        agent_key = self._agent_key(event)
+        if agent_key is not None:
+            if kind == "assistant.turn_start":
+                self.subagent_turns += 1
+                self.subagent_turns_by_agent[agent_key] = (
+                    self.subagent_turns_by_agent.get(agent_key, 0) + 1
+                )
+            return None
         if kind == "assistant.turn_start":
             self._turn_start_seen = True
-        elif kind == "assistant.message" and not self._turn_start_seen:
+        elif not self._turn_start_seen:
             pass
         else:
             return None
@@ -324,6 +605,14 @@ class TurnBudget:
         if self.count >= self.warn_at:
             return "warn"
         return None
+
+    def detail(self) -> dict:
+        """Audit/result fields: the main turns, the limit, and any subagent turns."""
+        payload: dict = {"turns": self.count, "limit": self.limit}
+        if self.subagent_turns:
+            payload["subagent_turns"] = self.subagent_turns
+            payload["subagent_turns_by_agent"] = dict(self.subagent_turns_by_agent)
+        return payload
 
 
 def signal_signum(exit_code: int | None) -> int | None:

@@ -351,7 +351,8 @@ class RegistryLoadTests(unittest.TestCase):
         shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "org.json"
         org = Org.load(shipped)
         self.assertEqual(org.projects["upstream-app"].exclusive_window, "office")
-        self.assertEqual(org.projects["upstream-app-home"].exclusive_window, "office")
+        self.assertIsNone(org.projects["upstream-app-home"].exclusive_window)
+        self.assertTrue(org.projects["upstream-app-home"].pr_triage)
         self.assertIn("office", org.locations)
 
     def test_site_and_scope_load_from_registry(self) -> None:

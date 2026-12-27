@@ -43,7 +43,8 @@ analysis; you do not own task assignment or execution.
   message id that approved it, so the flip-flop rule has a path to cite.
 - Before queueing a task for a PR/head/action, run `./agentsctl claims` and the open
   tickets; if a live claim exists, reply with its claim id instead of enqueuing. Merge
-  requests are one ticket per `(PR, head)`, consumed at `pm`'s next scheduled tick.
+  requests are one ticket per `(PR, head)`, consumed at `pm`'s next triage step
+  (scheduled tick or PR-submission trigger).
 - Use status `needs_input` when a role change needs human approval; include the exact
   files and config diff.
 - Never finalize a run as `done` while a command, build, test suite or background job you

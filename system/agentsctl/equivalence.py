@@ -36,12 +36,15 @@ _GIT_TIMEOUT = 30
 
 def _run(args: list[str], *, cwd: Path | None = None, stdin: str | None = None,
          timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess:
+    # A diff or log of a repo with binary or non-UTF-8 files is not valid text;
+    # decode with replacement so patch-id comparison never crashes pr status.
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
         input=stdin,
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
     )
 

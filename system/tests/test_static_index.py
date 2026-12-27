@@ -21,7 +21,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 INDEX = Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "index.html"
-PANELS = ["follow", "result", "agents", "queue", "backlog", "active", "inbox", "outbox", "artifacts", "prs", "projects", "metrics", "history", "logs", "notes", "providers", "project-services"]
+PANEL_QUEUE = Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "panel" / "panel-queue.js"
+PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox", "outbox", "artifacts", "prs", "projects", "metrics", "history", "logs", "notes", "providers", "tools", "project-services"]
 NODE = shutil.which("node")
 
 
@@ -71,6 +72,12 @@ class _PanelTree(HTMLParser):
                 return
 
 
+
+def s_panels(html_text: str) -> str:
+    start = html_text.index("const PANELS = [")
+    end = html_text.index("];", start)
+    return html_text[start:end]
+
 class StaticIndexTests(unittest.TestCase):
     def setUp(self) -> None:
         self.html = INDEX.read_text(encoding="utf-8")
@@ -81,10 +88,9 @@ class StaticIndexTests(unittest.TestCase):
     def test_dollar_id_lookups_use_a_hash_selector(self):
         """`$` is querySelector, so `$("low-power")` is a tag name, not an id.
 
-        The peak-rate and Low Power adapters shipped with bare-id lookups: the
-        rate badge stayed "unknown" and #low-power never unhid even when
-        /api/metrics carried cost.low_power. Every literal `$("...")` argument
-        must therefore be a real CSS selector.
+        The Low Power adapter shipped with a bare-id lookup: #low-power never
+        unhid even when /api/metrics carried cost.low_power. Every literal
+        `$("...")` argument must therefore be a real CSS selector.
         """
         bad = re.findall(r'\$\(\s*"(?!#|\.|\[)([^"]+)"\s*\)', self.html)
         self.assertEqual(bad, [])
@@ -403,7 +409,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertFalse(report["failed"]["deploying"])
         self.assertEqual("release " + sha[:7], report["failed"]["text"])
 
-    # ---- header cleanup: no queue button, right clock, moved verbose ------
+    # ---- header cleanup: no queue button, right clock ---------------------
 
     def test_header_drops_queue_button_and_right_aligns_a_digital_clock(self):
         header = self._block("<header>", "</header>")
@@ -423,96 +429,31 @@ class StaticIndexTests(unittest.TestCase):
         self.assertNotIn("width: 8.75rem;", self.html)
         self.assertNotIn("width: 6.5rem;", self.html)
 
-    def test_verbose_moved_below_the_header_above_the_transcript(self):
-        header = self._block("<header>", "</header>")
-        self.assertNotIn('id="verbose"', header)
-        follow = self._block('id="d-follow"', 'id="transcript"')
-        self.assertIn('id="verbose"', follow)
-        self.assertIn("verbose-toggle", follow)
-        # Right-aligned label, still a real <label> so the checkbox is keyboard
-        # reachable; state.verbose gating is unchanged.
-        self.assertIn(".verbose-toggle { margin-left: auto;", self.html)
-        self.assertIn('state.verbose = e.target.checked;', self.html)
-        self.assertIn('class="dim verbose-toggle" for="verbose"', follow)
-
-    def test_follow_toggles_persist_like_other_panel_prefs(self):
-        # Human request 2026-11-26: verbose and Agent Only must survive a
-        # reload instead of resetting on every refresh.
-        self.assertIn('const FOLLOW_VERBOSE_KEY = "agents.follow.verbose.v1";', self.html)
-        self.assertIn('const FOLLOW_AGENT_ONLY_KEY = "agents.follow.agentOnly.v1";', self.html)
-        verbose = self._block('$("#verbose").addEventListener', '$("#agent-only")')
-        self.assertIn("state.verbose = e.target.checked;", verbose)
-        self.assertIn("writeFollowFlag(FOLLOW_VERBOSE_KEY, state.verbose);", verbose)
-        agent_only = self._block('$("#agent-only").addEventListener', "// ---- Help")
-        self.assertIn("state.agentOnly = e.target.checked;", agent_only)
-        self.assertIn("writeFollowFlag(FOLLOW_AGENT_ONLY_KEY, state.agentOnly);", agent_only)
-        # Saved values land before restoreSelection() opens a run, so the first
-        # transcript render is already filtered.
-        self.assertIn("applyFollowPrefs();", self.html)
-        self.assertLess(self.html.index("applyFollowPrefs();"),
-                        self.html.index("restoreSelection();"))
-        # The dock placement/flip prefs stay on their own key.
-        block = self._block("const FOLLOW_VERBOSE_KEY", "// --8<-- end follow-prefs:pure")
-        self.assertNotIn("agents.dock.v1", block)
-
-    @unittest.skipUnless(NODE, "node is required to exercise the follow prefs")
-    def test_follow_prefs_round_trip_and_survive_blocked_storage(self):
-        prelude = (
-            "const __store = {};\n"
-            "const blocked = { read: false, write: false };\n"
-            "const localStorage = {\n"
-            "  getItem: (k) => { if (blocked.read) throw new Error('blocked');\n"
-            "    return k in __store ? __store[k] : null; },\n"
-            "  setItem: (k, v) => { if (blocked.write) throw new Error('blocked');\n"
-            "    __store[k] = String(v); } };\n"
-            "const state = { verbose: false, agentOnly: false };\n"
-            "const els = { '#verbose': {}, '#agent-only': {} };\n"
-            "const $ = (sel) => els[sel] || null;\n"
-        )
-        body = (
-            "const fresh = loadFollowPrefs();\n"
-            "writeFollowFlag(FOLLOW_VERBOSE_KEY, true);\n"
-            "writeFollowFlag(FOLLOW_AGENT_ONLY_KEY, true);\n"
-            "const stored = { verbose: __store[FOLLOW_VERBOSE_KEY],\n"
-            "  agentOnly: __store[FOLLOW_AGENT_ONLY_KEY] };\n"
-            "applyFollowPrefs();\n"
-            "const applied = { verbose: state.verbose, agentOnly: state.agentOnly,\n"
-            "  verboseChecked: els['#verbose'].checked === true,\n"
-            "  agentOnlyChecked: els['#agent-only'].checked === true };\n"
-            "__store[FOLLOW_VERBOSE_KEY] = 'yes';\n"
-            "__store[FOLLOW_AGENT_ONLY_KEY] = '{not json';\n"
-            "const corrupt = loadFollowPrefs();\n"
-            "blocked.read = true;\n"
-            "const blockedRead = loadFollowPrefs();\n"
-            "blocked.write = true;\n"
-            "writeFollowFlag(FOLLOW_VERBOSE_KEY, true);\n"
-            "writeFollowFlag(FOLLOW_AGENT_ONLY_KEY, true);\n"
-            "applyFollowPrefs();\n"
-            "const blockedApplied = { verbose: state.verbose,\n"
-            "  agentOnly: state.agentOnly };\n"
-            "console.log(JSON.stringify({ fresh, stored, applied, corrupt,\n"
-            "  blockedRead, blockedApplied }));\n"
-        )
-        out = self._dock_js("// --8<-- follow-prefs:pure",
-                            "// --8<-- end follow-prefs:pure", prelude, body)
-        report = json.loads(out)
-        # Fresh profile: both toggles off, so nothing is filtered silently.
-        self.assertFalse(report["fresh"]["verbose"])
-        self.assertFalse(report["fresh"]["agentOnly"])
-        # A click is written; a reload reads it back into state AND the boxes.
-        self.assertEqual(report["stored"], {"verbose": "1", "agentOnly": "1"})
-        self.assertTrue(report["applied"]["verbose"])
-        self.assertTrue(report["applied"]["agentOnly"])
-        self.assertTrue(report["applied"]["verboseChecked"])
-        self.assertTrue(report["applied"]["agentOnlyChecked"])
-        # Unparseable/unknown values are off, never thrown.
-        self.assertFalse(report["corrupt"]["verbose"])
-        self.assertFalse(report["corrupt"]["agentOnly"])
-        # Blocked storage: reads default off and writes do not raise.
-        self.assertFalse(report["blockedRead"]["verbose"])
-        self.assertFalse(report["blockedRead"]["agentOnly"])
-        self.assertFalse(report["blockedApplied"]["verbose"])
-        self.assertFalse(report["blockedApplied"]["agentOnly"])
+    def test_verbose_and_agent_only_controls_are_gone(self):
+        # Follow controls drop verbose and Agent Only: default event set only.
+        for stale in ('id="verbose"', 'for="verbose"', 'id="agent-only"',
+                      'for="agent-only"', "Agent Only", "verbose-toggle",
+                      "FOLLOW_VERBOSE_KEY", "FOLLOW_AGENT_ONLY_KEY",
+                      "readFollowFlag", "writeFollowFlag", "loadFollowPrefs",
+                      "applyFollowPrefs", "state.verbose", "state.agentOnly",
+                      "agentOnly: false", "verbose: false",
+                      "agents.follow.verbose.v1", "agents.follow.agentOnly.v1"):
+            self.assertNotIn(stale, self.html)
+        follow = self._block('id="run-progress"', 'id="transcript"')
+        self.assertNotIn("verbose", follow)
+        self.assertNotIn("agent-only", follow)
+        node = self._block("function eventNode", "function appendEvents")
+        self.assertNotIn("state.agentOnly", node)
+        self.assertNotIn("state.verbose", node)
+        # Default rendering still includes the normal event set.
+        for branch in ('t === "user.message"', 't === "session.steer"',
+                       't === "assistant.message"', 't === "tool.execution_start"',
+                       't === "tool.execution_complete"', 't === "result"'):
+            self.assertIn(branch, node)
+        self.assertNotIn('t === "raw"', node)
+        self.assertIn("return null;", node)
+        self.assertNotIn("// --8<-- follow-prefs:pure", self.html)
+        self.assertIn("restoreSelection();", self.html)
 
     # ---- Send work on the left, observations on the right ----------------
 
@@ -544,119 +485,79 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn("flex: 0 1 auto;", fixed)
         self.assertNotIn("grid-column", fixed)
         self.assertIn("function applyPanelWidth(id, value) {", self.html)
-        self.assertIn('applyPanelWidth("compose", dock.composeWidth);', self.html)
+        # The leftover Send-work width row is gone with its dead wiring; boxes
+        # and Following keep the shared width control.
+        self.assertNotIn("applyComposeWidth", self.html)
+        self.assertNotIn("setComposeWidth", self.html)
+        self.assertNotIn("Panel width", self.html)
 
-    def test_result_is_a_dock_panel_not_an_overlay(self):
-        # #744's selection-driven overlay is retired: the structured result is
-        # a dock panel again (#742's #result-panel, adapted to the current
-        # columns layout), placed and sized by the human.
+    def test_result_panel_is_retired_from_the_dock(self):
+        # The Result dock panel was removed: selection flows into the Following
+        # panel and a needs_input question flows into Send work's Respond tab.
         left = self._block('<section id="left"', "</section>")
         self.assertIn('id="follow-dock" data-panel="follow" data-name="Following"', left)
-        self.assertIn('id="result-panel" data-panel="result" data-name="Result"', left)
-        self.assertIn('id="result-width" class="seg" data-panel-width="result"', left)
-        # Drawer-only chrome is gone: no drawer, scrim, sheet, close button or
-        # Esc-to-close handler survives.
-        self.assertNotIn('id="result-drawer"', self.html)
-        self.assertNotIn('id="result-close"', self.html)
-        self.assertNotIn("result-scrim", self.html)
-        self.assertNotIn("result-sheet", self.html)
-        self.assertNotIn("openResultOverlay", self.html)
-        self.assertNotIn("closeResultOverlay", self.html)
-        self.assertNotIn("initResultOverlay", self.html)
-        # Result is a normal dock section: in the registry, with a default home
-        # and the same full-height body rules as Following.
-        self.assertIn('const PANELS = ["follow", "result",', self.html)
-        self.assertIn('follow: "w1", result: "w1",', self.html)
-        self.assertIn("#follow-dock, #result-panel { display: flex;", self.html)
-        self.assertIn("#follow-dock #d-side, #result-panel #d-main {", self.html)
-        follow = self._block('id="follow-dock"', 'id="result-panel"')
-        self.assertIn('id="d-side"', follow)
-        self.assertNotIn('id="d-main"', follow)
-        self.assertEqual(self.html.count('id="d-main"'), 1)
+        self.assertEqual(self.html.count('data-panel="result"'), 0)
+        self.assertNotIn('id="result-panel"', self.html)
+        self.assertNotIn('id="result-width"', self.html)
+        self.assertNotIn('id="d-main"', self.html)
+        self.assertNotIn('id="d-result"', self.html)
+        # Drawer-only chrome stays gone too.
+        for gone in ('id="result-drawer"', 'id="result-close"', "result-scrim",
+                     "result-sheet", "openResultOverlay", "closeResultOverlay",
+                     "initResultOverlay"):
+            self.assertNotIn(gone, self.html)
+        # Result is no longer a registry entry or a default workspace panel.
+        self.assertIn('const PANELS = ["follow", "agents",', self.html)
+        self.assertNotIn('"result"', s_panels(self.html))
+        self.assertNotIn('result: "w1"', self.html)
+        self.assertIn("#follow-dock { display: flex;", self.html)
         self.assertEqual(self.html.count('id="d-side"'), 1)
-        panel = self._block('id="result-panel"', 'data-panel="agents"')
-        self.assertIn('id="d-main"', panel)
-        # Result offers the same flex/30/40/50 set as every other panel.
-        for width in ('data-width="flex"', 'data-width="30"',
-                      'data-width="40"', 'data-width="50"'):
-            self.assertIn(width, panel)
         # The old console/result tab pair stays retired.
         self.assertNotIn("follow-tabs", self.html)
         self.assertNotIn("data-follow-tab", self.html)
         self.assertNotIn("followTab", self.html)
         self.assertNotIn("setFollowTab", self.html)
-        self.assertNotIn('data-tab="result"', self.html)
-        # Width is a viewport percentage in its own versioned key, migrated
-        # once from #744's overlay key (or #742's dock.resultWidth).
-        self.assertIn('const RESULT_WIDTH_KEY = "agents.result.panelWidth.v1";', self.html)
-        self.assertIn(
-            'const RESULT_LEGACY_WIDTH_KEY = "agents.result.overlayWidth.v1";',
-            self.html)
-        self.assertIn("function resultWidthValue(raw) {", self.html)
-        self.assertIn("migrateResultWidth(raw.resultWidth);", self.html)
-        self.assertNotIn("dock.resultWidth =", self.html)
-        # Result goes through the shared applying path, so "flex" and the
-        # gap-share pin work exactly like Send work and Following.
-        self.assertIn('applyPanelWidth("result", storedResultWidth());', self.html)
-        self.assertNotIn("--result-w", self.html)
-        self.assertNotIn("height: calc(100vh - 430px)", self.html)
-        # Selection updates the dock panel in place but never auto-opens it:
-        # a hidden/other-workspace Result leaves the layout untouched, and the
-        # hidden-panel restore chip is the manual way to show it.
-        self.assertIn("function revealResultPanel() {", self.html)
-        self.assertNotIn("if (reveal) revealResultPanel();", self.html)
-        message = self._block("async function openMessage", "// --8<-- result-url:pure")
+        # Retired width keys/helpers are gone with the panel.
+        for gone in ("RESULT_WIDTH_KEY", "storedResultWidth", "migrateResultWidth",
+                     "revealResultPanel", "resultPanelInView", "initResultWidth",
+                     "--result-w"):
+            self.assertNotIn(gone, self.html)
+        # Selection still flows into the Following panel and Respond tab and
+        # never opens or focuses a dock panel (human decision 2026-11-27).
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
         run = self._block("async function openRun", '$("#send").addEventListener')
+        self.assertIn("rememberRespondMessage(m);", message)
+        self.assertNotIn("revealResultPanel", message)
+        self.assertNotIn("showPanel(\"result\")", message)
         for block in (message, run):
             self.assertNotIn("revealResultPanel", block)
             self.assertNotIn("showPanel(\"result\")", block)
-        # A hidden panel comes back by dragging its header chip into a box; a
-        # click must never place it (2026-11-28 box-only invariant).
         self.assertIn("wirePanelChip(box, id, {", self.html)
         self.assertNotIn("chip.onclick = () => showPanel(id);", self.html)
-        self.assertIn("function initResultWidth() {", self.html)
-        # No dock height controls and no legacy heights payload support.
         self.assertNotIn("data-panel-height", self.html)
         self.assertIn('if ("heights" in raw) migrated = true;', self.html)
-        # Auto paths must not reveal it; every selection path passes a trigger.
         self.assertIn("openRun(saved.runId, { reveal: false })", self.html)
         self.assertIn("openRun(run.run_id, { trigger: row })", self.html)
         self.assertIn("openMessage(m.id, { trigger: el })", self.html)
-        self.assertIn("openOutboxMessage(target, row)", self.html)
-        self.assertIn("openRun(r.id, { trigger: row })", self.html)
 
-    def test_follow_panel_has_send_work_width_controls(self):
-        # The Following panel uses the same flex/30/40/50 control as Send work,
-        # through one shared implementation.
+    def test_follow_panel_has_width_control(self):
+        # The Following panel uses the shared flex/30/40/50 control; Send work
+        # no longer carries its own leftover width row.
         panel = self._block('id="follow-dock"', 'data-panel="agents"')
         self.assertIn('id="follow-width" class="seg" data-panel-width="follow"', panel)
         for width in ('data-width="flex"', 'data-width="30"', 'data-width="40"',
                       'data-width="50"'):
             self.assertIn(width, panel)
         compose = self._block('id="compose-panel"', "</main>")
-        self.assertIn('id="compose-width" data-panel-width="compose"', compose)
-        width = self._block("function applyPanelWidth", "function applyComposeWidth")
+        self.assertNotIn('id="compose-width"', compose)
+        self.assertNotIn('data-panel-width="compose"', compose)
+        self.assertNotIn("Panel width", compose)
+        width = self._block("function applyPanelWidth", "function applyFollowWidth")
         self.assertIn('data-panel-width="\' + id + \'"', width)
         self.assertIn("function setFollowWidth(value) {", self.html)
         self.assertIn('setFollowWidth(btn.dataset.width)', self.html)
         # Reload restores the width from agents.dock.v1.
         self.assertIn("if (raw.followWidth !== undefined)", self.html)
-
-    def test_agent_only_filters_the_transcript_to_agent_messages(self):
-        # Agent Only is the second checkbox beside Verbose: it keeps only the
-        # agent's own messages. The filter runs before every other event
-        # branch, so verbose can never add prompt/tool events back.
-        bar = self._block('<div class="row" id="d-follow">', 'id="transcript"')
-        self.assertIn('for="verbose"', bar)
-        self.assertIn('for="agent-only"', bar)
-        self.assertIn('Agent Only', bar)
-        node = self._block("function eventNode", "function appendEvents")
-        self.assertIn('if (state.agentOnly && t !== "assistant.message") return null;', node)
-        self.assertLess(node.index("state.agentOnly"),
-                        node.index('t === "user.message"'))
-        self.assertLess(node.index("state.agentOnly"), node.index('t === "tool.execution_start"'))
-        self.assertIn("agentOnly: false", self.html)
-        self.assertIn("state.agentOnly = e.target.checked;", self.html)
 
     def test_panels_are_always_full_height(self):
         # Height controls are gone: every panel is the whole dock band, and no
@@ -705,7 +606,7 @@ class StaticIndexTests(unittest.TestCase):
                           "hasFollowTab": False})
 
     def test_no_split_panel_markup_in_any_combination(self):
-        for markup in ('id="d-side"', 'id="d-main"', 'id="follow-dock"'):
+        for markup in ('id="d-side"', 'id="follow-dock"'):
             self.assertEqual(self.html.count(markup), 1, markup)
         self.assertNotIn('id="detail"', self.html)
         self.assertNotIn("flip-follow", self.html)
@@ -873,7 +774,7 @@ class StaticIndexTests(unittest.TestCase):
             self.assertIn("panel-body", (direct[1][1].get("class") or "").split())
         self.assertNotIn("mode-tabs", self.html)
         self.assertIn("height: 100vh; height: 100dvh; overflow: hidden;", self.html)
-        self.assertIn("#follow-dock, #result-panel { display: flex; flex-direction: column;", self.html)
+        self.assertIn("#follow-dock { display: flex; flex-direction: column;", self.html)
 
     def test_every_panel_has_one_scroll_body_after_its_head(self):
         sections = self._block('<section id="left" class="mode-columns">', "</section>")
@@ -916,9 +817,16 @@ class StaticIndexTests(unittest.TestCase):
         self.assertNotIn("78dvh", declarations)
         self.assertIn("height: auto;", declarations)
 
-    def test_answer_box_sits_above_actions(self):
-        self.assertLess(self.ids.index("d-answer"), self.ids.index("d-actions"))
-        self.assertLess(self.ids.index("d-meta"), self.ids.index("d-answer"))
+    def test_respond_tab_hosts_the_shared_answer_box(self):
+        compose = self._block('id="compose-panel"', "</section>")
+        self.assertIn('id="compose-pane-respond"', compose)
+        self.assertLess(compose.index('id="compose-tabs"'),
+                        compose.index('id="d-answer"'))
+        self.assertLess(compose.index('id="compose-pane-respond"'),
+                        compose.index('id="d-answer"'))
+        follow = self._block('id="follow-dock"', 'data-panel="agents"')
+        self.assertLess(follow.index('id="d-failure"'), follow.index('id="d-actions"'))
+        self.assertLess(follow.index('id="d-actions"'), follow.index('id="transcript"'))
         self.assertIn('"/answer"', self.html)
         self.assertIn('{ body: text }', self.html)
         self.assertIn("Send answer", self.html)
@@ -1075,7 +983,7 @@ class StaticIndexTests(unittest.TestCase):
 
     def test_a_message_refresh_keeps_the_watched_run(self):
         # Clicking a message may show its newest run; a keepRun refresh may not.
-        message = self._block("async function openMessage", "function renderResult")
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
         self.assertIn("if (latest && !keepRun) {", message)
         self.assertLess(message.index("if (latest && !keepRun) {"),
                         message.index("await openRun(latest.id"))
@@ -1085,216 +993,184 @@ class StaticIndexTests(unittest.TestCase):
         # the answered task after they had selected another one.
         self.assertNotIn("setTimeout(() => {\n        if (state.messageId === m.id)", self.html)
 
-    def test_only_http_artifact_urls_become_links(self):
-        # Allowlist the scheme: http(s) opens in a new tab, everything else
-        # (paths, relative refs, javascript:, mailto) stays inert text.
-        block = self._block("function renderResult", "async function openRun")
-        self.assertIn("safeResultUrl(url)", block)
-        assignments = [m.group(1).strip() for m in re.finditer(r"innerHTML\s*=\s*([^;\n]*)", block)]
-        self.assertEqual(set(assignments), {'""'})
-        self.assertIn('target = "_blank"', block)
-        self.assertIn('rel = "noopener noreferrer"', block)
-
-    @unittest.skipUnless(NODE, "node is required to exercise renderResult")
-    def test_render_result_links_only_http_artifact_urls(self):
-        prelude = (
-            'const nodes = {};\n'
-            'function makeEl(tag) {\n'
-            '  return { tag, className: "", textContent: "", children: [], _html: "",\n'
-            '    href: "", target: "", rel: "",\n'
-            '    set innerHTML(v) { this._html = String(v); if (!v) this.children = []; },\n'
-            '    get innerHTML() { return this._html; },\n'
-            '    append(...els) { els.forEach((e) => this.children.push(e)); },\n'
-            '    appendChild(e) { this.children.push(e); } };\n'
-            '}\n'
-            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl(sel));\n'
-            'const document = { createElement: (tag) => makeEl(tag) };\n'
-            + self._block("// --8<-- result-url:pure", "// --8<-- end result-url:pure") + "\n"
-        )
-        body = (
-            'renderResult({ result: { status: "done", summary: "see https://example.com/x",\n'
-            '  questions: [], artifacts: [\n'
-            '    { type: "pr", url: "https://github.com/o/r/pull/1", description: "the pr" },\n'
-            '    { type: "file", url: "/tmp/report.md", description: "local file" },\n'
-            '    { type: "url", url: "javascript:alert(1)", description: "bad" },\n'
-            '    { type: "note", url: "", description: "no url" },\n'
-            '    { type: "mail", url: "mailto:a@b.c", description: "mail" }\n'
-            '  ] } });\n'
-            'const card = $("#d-result").children[0];\n'
-            'const list = card.children.find((c) => c.tag === "ul");\n'
-            'const links = [];\n'
-            'const htmls = [];\n'
-            'const texts = [];\n'
-            'for (const li of list.children) {\n'
-            '  const a = li.children.find((c) => c.tag === "a");\n'
-            '  if (a) links.push({ href: a.href, target: a.target, rel: a.rel,\n'
-            '                      text: a.textContent });\n'
-            '  htmls.push(li._html, li.innerHTML);\n'
-            '  texts.push(li.textContent);\n'
-            '}\n'
-            'console.log(JSON.stringify({ links, htmls, texts,\n'
-            '  boxHtml: $("#d-result").innerHTML, summary: card.children[1].textContent,\n'
-            '  safe: ["https://example.com/a", "HTTPS://Example.com", "/tmp/x", "x/y",\n'
-            '         "javascript:alert(1)", "mailto:a@b.c", "//evil.example/x",\n'
-            '         "ftp://example.com/f", "   ", null, 7].map(safeResultUrl) }));\n'
-        )
-        report = json.loads(self._dock_js("function renderResult", "async function openRun",
-                                          prelude, body))
-        self.assertEqual(report["links"], [{
-            "href": "https://github.com/o/r/pull/1",
-            "target": "_blank",
-            "rel": "noopener noreferrer",
-            "text": "https://github.com/o/r/pull/1",
-        }])
-        # Non-http values stay whole plain text in their <li>.
-        self.assertIn("/tmp/report.md", report["texts"][1])
-        self.assertIn("javascript:alert(1)", report["texts"][2])
-        self.assertIn("mailto:a@b.c", report["texts"][4])
-        self.assertIn("no url", report["texts"][3])
-        # Nothing was injected as markup: no innerHTML assignment but resets.
-        self.assertEqual(report["htmls"], [""] * 10)
-        self.assertEqual(report["boxHtml"], "")
-        # Summary linkification is intentionally out of scope.
-        self.assertIn("https://example.com/x", report["summary"])
-        self.assertEqual(report["safe"], [
-            "https://example.com/a", "https://example.com/",
-        ] + [""] * 9)
-        # safeResultUrl maps every rejected value to the empty string.
-        self.assertEqual(report["safe"][:2],
-                         ["https://example.com/a", "https://example.com/"])
-        self.assertEqual(report["safe"][2:], [""] * 9)
-
-
-    @unittest.skipUnless(NODE, "node is required to exercise result panel selection")
-    def test_active_run_selection_refreshes_the_result_panel_and_run_list(self):
-        # Human report 2026-12-21: selecting a run from Active repainted the
-        # result card but left the previous message's run list in #d-runs.
+    @unittest.skipUnless(NODE, "node is required to exercise the Respond tab")
+    def test_respond_tab_attention_and_count_mirror_needs_input(self):
         prelude = (
             'function makeEl(tag) {\n'
-            '  const el = { tag, className: "", textContent: "", children: [],\n'
-            '    hidden: false, _html: "", onclick: null, href: "", target: "", rel: "",\n'
-            '    append(...items) { items.forEach((it) => this.children.push(it)); },\n'
+            '  const el = { tag, className: "", textContent: "", children: [], hidden: false,\n'
+            '    dataset: {}, attrs: {}, tabIndex: 0, onclick: null, onkeydown: null,\n'
+            '    classList: { toggle(cls, on) { el._cls = el._cls || {}; el._cls[cls] = !!on; },\n'
+            '                  add(cls) { el._cls = el._cls || {}; el._cls[cls] = true; },\n'
+            '                  remove(cls) { el._cls = el._cls || {}; el._cls[cls] = false; },\n'
+            '                  contains(cls) { return !!(el._cls && el._cls[cls]); } },\n'
+            '    setAttribute(k, v) { this.attrs[k] = v; },\n'
+            '    removeAttribute(k) { delete this.attrs[k]; },\n'
             '    appendChild(c) { this.children.push(c); return c; },\n'
-            '    set innerHTML(v) { this._html = String(v); if (!v) this.children = []; },\n'
-            '    get innerHTML() { return this._html; } };\n'
+            '    append(...cs) { this.children.push(...cs); },\n'
+            '    querySelector() { return null; } };\n'
             '  return el;\n'
             '}\n'
-            'function textOf(el) {\n'
-            '  let out = el.textContent || "";\n'
-            '  (el.children || []).forEach((c) => { out += " " + textOf(c); });\n'
-            '  return out;\n'
-            '}\n'
             'const nodes = {};\n'
-            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl(sel));\n'
-            'let focusCalls = 0; let revealCalls = 0;\n'
-            'const document = { createElement: makeEl, activeElement: null };\n'
-            'function showPanel() { revealCalls += 1; }\n'
-            'function revealResultPanel() { revealCalls += 1; }\n'
-            'function esc(v) { return String(v == null ? "" : v); }\n'
-            'function badge(text) { const b = makeEl("span"); b.className = "badge " + text;\n'
-            '  b.textContent = text; return b; }\n'
-            'function stampAgo(el) { el.textContent = "5m ago"; return el; }\n'
-            'function stopStream() {}\n'
-            'function setFollow() {}\n'
-            'function startStream() {}\n'
-            'function rememberSelection() {}\n'
-            'function renderOverview() {}\n'
-            'function renderRunFailure() {}\n'
+            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));\n'
+            'const document = { createElement: makeEl, activeElement: null,\n'
+            '  querySelectorAll(sel) {\n'
+            '    if (sel === "#compose-tabs [data-compose-tab]" )\n'
+            '      return [Object.assign(makeEl("button"), { dataset: { composeTab: "send" } }),\n'
+            '              Object.assign(makeEl("button"), { dataset: { composeTab: "respond" } })];\n'
+            '    return [];\n'
+            '  },\n'
+            '  querySelector() { return null; } };\n'
+            'const COMPOSE = "compose";\n'
+            'const answerDetails = new Map();\n'
+            'const answeredMessages = new Map();\n'
+            'let answerMessageId = null;\n'
+            'const dock = { workspace: "w1", hidden: {} };\n'
+            'function panelWorkspace() { return "w1"; }\n'
+            'function workspaceById(id) { return id; }\n'
+            'function answerEntry(m) { return answeredMessages.get(m.id) || null; }\n'
+            'function renderAnswerBox() {}\n'
             'function clearAnswerPanel() {}\n'
-            'function answerPanelOwner() { return ""; }\n'
-            'function post() { return Promise.resolve({}); }\n'
-            'function loadOverview() {}\n'
-            'function detailReviewDoneButton() { return makeEl("button"); }\n'
-            'const state = { runId: null, lastSeq: 0, finishedRuns: ["run_a_fail"],\n'
-            '                messageId: null };\n'
-            'const runRows = {\n'
-            '  run_a_fail: { id: "run_a_fail", message_id: "m_old", status: "failed",\n'
-            '    exit_code: 1, started_at: "2026-12-21T00:00:00Z",\n'
-            '    result: { status: "failed", summary: "old failed card",\n'
-            '              questions: [], artifacts: [] } },\n'
-            '  run_b_done: { id: "run_b_done", message_id: "m_new", status: "completed",\n'
-            '    exit_code: 0, started_at: "2026-12-21T01:00:00Z",\n'
-            '    result: { status: "done", summary: "new done card",\n'
-            '              questions: [], artifacts: [] } },\n'
-            '  run_b_active: { id: "run_b_active", message_id: "m_new", status: "running",\n'
-            '    exit_code: null, started_at: "2026-12-21T02:00:00Z", result: null },\n'
-            '};\n'
-            'function msg(id, subject) { return { id, subject, state: "done", type: "task",\n'
-            '  recipient: "frontend", attempts: 1, max_attempts: 3 }; }\n'
-            'const messages = {\n'
-            '  m_old: { message: msg("m_old", "Old task"), runs: [runRows.run_a_fail] },\n'
-            '  m_new: { message: msg("m_new", "New task"),\n'
-            '           runs: [runRows.run_b_done, runRows.run_b_active] },\n'
-            '};\n'
-            'async function api(path) {\n'
-            '  const m = path.match(/^\\/api\\/runs\\/([^/]+)\\/events/);\n'
-            '  if (m) return { run: runRows[m[1]], events: [] };\n'
-            '  const msgMatch = path.match(/^\\/api\\/messages\\/(.+)$/);\n'
-            '  if (msgMatch) return messages[msgMatch[1]];\n'
-            '  throw new Error("unexpected " + path);\n'
-            '}\n'
-            'async function loadEvents(id) {\n'
-            '  const run = runRows[id];\n'
-            '  return Object.assign({}, run, { events: [] });\n'
-            '}\n'
-            + self._block("// --8<-- result-url:pure",
-                          "// --8<-- end result-url:pure") + "\n"
+            'function outboxUnseenNeeds() { return []; }\n'
+            'function outboxVisibleHere() { return true; }\n'
+            'function api() { return Promise.resolve({}); }\n'
+            'function rememberAnswerDetail() {}\n'
+            'const state = { overview: { messages: [\n'
+            '  { id: "m1", state: "needs_input", subject: "first", created_at: "2026-12-26T01:00:00Z" },\n'
+            '  { id: "m2", state: "needs_input", subject: "second", created_at: "2026-12-26T02:00:00Z" },\n'
+            '  { id: "m3", state: "done", subject: "done", created_at: "2026-12-26T03:00:00Z" } ] } };\n'
         )
         body = (
-            '(async () => {\n'
-            '  const snapRuns = () => $("#d-runs").children.map((row) => ({\n'
-            '    sel: (" " + row.className + " ").includes(" sel "), html: row.innerHTML }));\n'
-            '  // Start from the old message, whose failed run is selected and whose\n'
-            '  // structured result card is on screen.\n'
-            '  state.messageId = "m_old";\n'
-            '  state.runId = "run_a_fail";\n'
-            '  renderRunList(messages.m_old.runs);\n'
-            '  renderResult(runRows.run_a_fail);\n'
-            '  const before = { runs: snapRuns(), result: textOf($("#d-result")) };\n'
-            '  // Select the Active-panel run: another message, still running, no result.\n'
-            '  await openRun("run_b_active", {});\n'
-            '  const active = {\n'
-            '    state: { runId: state.runId, messageId: state.messageId },\n'
-            '    title: $("#d-title").textContent,\n'
-            '    meta: $("#d-meta").innerHTML,\n'
-            '    result: textOf($("#d-result")),\n'
-            '    runs: snapRuns(),\n'
-            '  };\n'
-            '  // Selecting a completed run of the same message paints its card.\n'
-            '  await openRun("run_b_done", {});\n'
-            '  const done = { result: textOf($("#d-result")), runs: snapRuns() };\n'
-            '  console.log(JSON.stringify({ before, active, done, revealCalls,\n'
-            '    focusCalls }));\n'
-            '})();\n'
+            'const before = { tab: composeTab, count: respondPendingCount(),\n'
+            '  waiting: respondWaiting().map((m) => m.id) };\n'
+            'applyRespondAttention();\n'
+            'const tab = nodes["#compose-tab-respond"];\n'
+            'const badge = nodes["#respond-badge"];\n'
+            'const cue = nodes["#respond-cue"];\n'
+            'const panel = nodes["#compose-panel"];\n'
+            'const after = { badge: badge.textContent, badgeHidden: badge.hidden,\n'
+            '  cue: cue.textContent, cueHidden: cue.hidden,\n'
+            '  needs: tab.classList.contains("needs"), current: tab.attrs["aria-current"],\n'
+            '  label: tab.attrs["aria-label"], alert: panel.classList.contains("needs-alert") };\n'
+            'answeredMessages.set("m2", { text: "yes", attempts: 1 });\n'
+            'const answered = { count: respondPendingCount(), waiting: respondWaiting().map((m) => m.id) };\n'
+            'applyRespondAttention();\n'
+            'const quiet = { badge: badge.textContent, hidden: badge.hidden,\n'
+            '  needs: tab.classList.contains("needs"), current: tab.attrs["aria-current"] };\n'
+            'state.overview.messages = [];\n'
+            'answeredMessages.clear();\n'
+            'applyRespondAttention();\n'
+            'console.log(JSON.stringify({ before, after, answered, quiet,\n'
+            '  empty: { badge: badge.textContent, hidden: badge.hidden, cue: cue.textContent,\n'
+            '           cueHidden: cue.hidden, alert: panel.classList.contains("needs-alert") } }));\n'
         )
-        report = json.loads(self._dock_js(
-            "function renderRunList", '$("#send").addEventListener',
-            prelude, body))
-        self.assertEqual(report["before"]["result"].count("old failed card"), 1)
-        self.assertEqual(len(report["before"]["runs"]), 1)
-        self.assertTrue(report["before"]["runs"][0]["sel"])
-        # Active-panel selection repaints title/meta and the run list for the
-        # run's message, with only the selected run marked .sel.
-        self.assertEqual(report["active"]["state"],
-                         {"runId": "run_b_active", "messageId": "m_new"})
-        self.assertEqual(report["active"]["title"], "New task")
-        self.assertIn("run_b_active", report["active"]["meta"])
-        self.assertEqual(report["active"]["result"], "")
-        self.assertEqual(len(report["active"]["runs"]), 2)
-        self.assertEqual([r["sel"] for r in report["active"]["runs"]],
-                         [True, False])
-        selected = [r["html"] for r in report["active"]["runs"] if r["sel"]]
-        self.assertIn("run_b_active", selected[0])
-        self.assertNotIn("run_a_fail",
-                         " ".join(r["html"] for r in report["active"]["runs"]))
-        # A completed run from that message shows its own card and stays selected.
-        self.assertIn("new done card", report["done"]["result"])
-        self.assertEqual([r["sel"] for r in report["done"]["runs"]],
-                         [False, True])
-        # Selection only updates content: never reveals the Result panel or
-        # moves focus.
-        self.assertEqual(report["revealCalls"], 0)
-        self.assertEqual(report["focusCalls"], 0)
+        out = self._dock_js(
+            "function answerAskLine", "// ---- outbox panel",
+            prelude, body)
+        report = json.loads(out)
+        self.assertEqual(report["before"], {"tab": "send", "count": 2,
+                                            "waiting": ["m2", "m1"]})
+        self.assertEqual(report["after"]["badge"], "2")
+        self.assertFalse(report["after"]["badgeHidden"])
+        self.assertIn("2 waiting", report["after"]["cue"])
+        self.assertFalse(report["after"]["cueHidden"])
+        self.assertTrue(report["after"]["needs"])
+        self.assertEqual(report["after"]["current"], "true")
+        self.assertIn("2 questions waiting", report["after"]["label"])
+        self.assertTrue(report["after"]["alert"])
+        # A locally answered message drops out of the pending count at once.
+        self.assertEqual(report["answered"], {"count": 1, "waiting": ["m1"]})
+        self.assertTrue(report["quiet"]["needs"])
+        self.assertEqual(report["quiet"]["current"], "true")
+        # No needs_input message: the badge, cue and panel highlight go quiet,
+        # while the Respond tab itself stays present with its empty state.
+        self.assertEqual(report["empty"], {"badge": "", "hidden": True, "cue": "",
+                                           "cueHidden": True, "alert": False})
+
+    @unittest.skipUnless(NODE, "node is required to exercise the Respond tab")
+    def test_respond_tab_keeps_a_hidden_or_off_workspace_cue_in_the_header(self):
+        prelude = (
+            'function makeEl(tag) {\n'
+            '  const el = { tag, className: "", textContent: "", children: [], hidden: false,\n'
+            '    dataset: {}, attrs: {}, classList: { toggle(c, on) { el._cls = el._cls || {};\n'
+            '      el._cls[c] = !!on; }, add(c) { (el._cls = el._cls || {})[c] = true; },\n'
+            '      remove(c) { (el._cls = el._cls || {})[c] = false; },\n'
+            '      contains(c) { return !!(el._cls && el._cls[c]); } },\n'
+            '    setAttribute(k, v) { this.attrs[k] = v; },\n'
+            '    removeAttribute(k) { delete this.attrs[k]; },\n'
+            '    appendChild(c) { this.children.push(c); return c; } };\n'
+            '  return el;\n'
+            '}\n'
+            'const nodes = {};\n'
+            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));\n'
+            'const document = { createElement: makeEl, querySelectorAll() { return []; } };\n'
+            'const COMPOSE = "compose";\n'
+            'let hiddenCompose = false;\n'
+            'const answeredMessages = new Map();\n'
+            'function answerEntry() { return null; }\n'
+            'function outboxUnseenNeeds() { return []; }\n'
+            'const dock = { workspace: "w1", hidden: {} };\n'
+            'function workspaceById(id) { return id; }\n'
+            'function panelWorkspace(id) { return id === "compose" ? "w1" : "w1"; }\n'
+            'const state = { overview: { messages: [\n'
+            '  { id: "m1", state: "needs_input", subject: "q", created_at: "2026-12-26T01:00:00Z" } ] } };\n'
+        )
+        body = (
+            'const panel = $("#compose-panel");\n'
+            'const add = $("#dock-add-panel");\n'
+            'const shown = { hidden: respondHiddenAttention() };\n'
+            'applyRespondAttention();\n'
+            'const beforeAdd = add.classList.contains("needs");\n'
+            'panel.classList.add("hidden-panel");\n'
+            'const hidden = { hidden: respondHiddenAttention() };\n'
+            'applyRespondAttention();\n'
+            'const afterAdd = add.classList.contains("needs");\n'
+            'state.overview.messages = [];\n'
+            'applyRespondAttention();\n'
+            'console.log(JSON.stringify({ shown, beforeAdd, hidden, afterAdd,\n'
+            '  quietAdd: add.classList.contains("needs") }));\n'
+        )
+        out = self._dock_js("function answerAskLine", "// ---- outbox panel", prelude, body)
+        report = json.loads(out)
+        self.assertFalse(report["shown"]["hidden"])
+        self.assertFalse(report["beforeAdd"])
+        self.assertTrue(report["hidden"]["hidden"])
+        self.assertTrue(report["afterAdd"])
+        self.assertFalse(report["quietAdd"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the saved dock payload")
+    def test_saved_dock_payload_tolerates_the_removed_result_panel(self):
+        binder = ("const __store = {};\n"
+                  "const localStorage = { getItem: (k) => (k in __store ? __store[k] : null),"
+                  " setItem: (k, v) => { __store[k] = String(v); }, removeItem: (k) => { delete __store[k]; } };\n")
+        out = self._dock_js(
+            "const PANELS =", "// --8<-- end dock-state", binder,
+            'localStorage.setItem("agents.dock.v1", JSON.stringify({\n'
+            '  workspace: "w1", order: ["follow", "result", "agents", "queue"],\n'
+            '  placement: { follow: "w1", result: "w1", queue: "w2" },\n'
+            '  boxes: ["box1", "box2"],\n'
+            '  boxPlacement: { box1: "w1", box2: "w1" },\n'
+            '  boxParent: { follow: "box1", result: "box2" },\n'
+            '  hidden: { result: true },\n'
+            '  hiddenWs: { w1: { result: true }, w2: {}, w3: {}, w4: {} } }));\n'
+            "loadDock();\n"
+            "saveDock();\n"
+            "const saved = JSON.parse(localStorage.getItem(\"agents.dock.v1\"));\n"
+            "console.log(JSON.stringify({ order: dock.order,\n"
+            "  boxes: dock.boxes, placement: Object.keys(dock.placement),\n"
+            "  parent: dock.boxParent, hiddenW1: Object.keys(dock.hiddenWs.w1),\n"
+            "  savedOrder: saved.order, savedBoxes: saved.boxes,\n"
+            "  inOrder: dock.order.indexOf(\"result\"), inPlacement: \"result\" in dock.placement }));\n",
+        )
+        report = json.loads(out)
+        self.assertEqual(report["inOrder"], -1)
+        self.assertFalse(report["inPlacement"])
+        self.assertEqual(report["boxes"], ["box1"])
+        self.assertNotIn("result", report["order"])
+        self.assertNotIn("result", report["parent"])
+        self.assertNotIn("result", report["hiddenW1"])
+        self.assertNotIn("result", report["savedOrder"])
+        self.assertEqual(report["savedBoxes"], ["box1"])
+        self.assertIn("follow", report["parent"])
 
     @unittest.skipUnless(NODE, "node is required to exercise run failure rendering")
     def test_failed_run_renders_failure_class_and_tool_error_class(self):
@@ -1354,7 +1230,7 @@ class StaticIndexTests(unittest.TestCase):
             '}));\n'
         )
         report = json.loads(self._dock_js(
-            "// --8<-- run-failure:pure", "function renderResult",
+            "// --8<-- run-failure:pure", "async function openRun",
             prelude, body))
         self.assertEqual(report["failedModel"], {
             "failureClass": "thinking_400",
@@ -1393,7 +1269,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn("renderRunFailure(run, run.events);", run)
         events_read = self._block("async function loadEvents", "function stopStream")
         self.assertIn("events: Array.isArray(data.events) ? data.events : []", events_read)
-        message = self._block("async function openMessage", "// --8<-- result-url:pure")
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
         self.assertIn("renderRunFailure(null, []);", message)
         self.assertIn('id="d-failure"', self.html)
 
@@ -1403,32 +1279,26 @@ class StaticIndexTests(unittest.TestCase):
         run = self._block("async function openRun", '$("#send").addEventListener')
         self.assertIn("rememberSelection();", run)
         self.assertLess(run.index("rememberSelection();"), run.index("renderOverview();"))
-        # Opening a run clears its own "finished" marker.
-        self.assertLess(run.index("state.finishedRuns = state.finishedRuns.filter"),
-                        run.index("stopStream()"))
         # A reload restores only a selection the human made earlier.
         self.assertIn("restoreSelection();", self.html)
         self.assertIn("if (!saved || !saved.runId) return;", self.html)
-        self.assertIn("Select a message or a running agent", self.html)
 
-    def test_attention_is_a_passive_badge_not_navigation(self):
-        chip = self._block("function renderAttention", "async function loadEvents")
-        self.assertIn('chip.textContent = parts.join(" \u00b7 ");', chip)
-        self.assertIn("chip.hidden = !parts.length;", chip)
-        self.assertIn('if (input) parts.push(input + (input === 1 ? " needs" : " need") + " input");', chip)
-        self.assertIn('if (finished) parts.push(finished + " finished");', chip)
-        self.assertNotIn("openMessage(", chip)
-        self.assertNotIn("innerHTML", chip)
-        self.assertIn('<span id="attention" class="dim" role="status"', self.html)
-        self.assertNotIn('<button id="attention"', self.html)
-        self.assertIn('id="open-latest"', self.html)
-        # Run ids already start with run_, so the label never repeats the word.
-        self.assertIn('btn.textContent = "Open " + latest;', chip)
-        self.assertNotIn('"Open run "', self.html)
-        self.assertIn("btn.onclick = () => openRun(latest, { trigger: btn }).catch(() => {});", chip)
+    def test_completed_runs_controls_and_markers_are_gone(self):
+        for stale in ('id="attention"', 'id="clear-finished"', 'id="open-latest"',
+                      'id="d-follow"', "Clear all", 'btn.textContent = "Open "',
+                      "renderAttention", "clearFinishedRuns", "clearFinishedMarkers",
+                      "finishedClearVisible", "noteRunTransitions", "attentionCounts",
+                      "state.finishedRuns", "finishedRuns:", "finished since you left",
+                      "badge att", ".badge.att", "#open-latest", "#clear-finished",
+                      "#attention", "finished-clear", "#d-follow {"):
+            self.assertNotIn(stale, self.html)
+        # History stays; the retired Result panel's run list and cards are gone.
+        self.assertIn('id="history"', self.html)
+        for gone in ('id="d-runs"', "renderRunList", "renderResult",
+                     "safeResultUrl", "result-url"):
+            self.assertNotIn(gone, self.html)
 
     def test_clicking_a_run_or_message_still_opens_it(self):
-        self.assertIn("row.onclick = () => openRun(r.id, { trigger: row });", self.html)
         self.assertIn("el.onclick = () => openMessage(m.id, { trigger: el });", self.html)
         self.assertIn("el.onclick = () => openRun(r.run_id, { trigger: el });", self.html)
 
@@ -1535,11 +1405,12 @@ class StaticIndexTests(unittest.TestCase):
     def test_runs_that_need_input_are_marked_without_opening(self):
         self.assertIn('(m.state === "needs_input" ? " needs-input" : "")', self.html)
         self.assertIn('.msg.needs-input { border-left: 3px solid var(--warn); }', self.html)
-        note = self._block("function noteRunTransitions", "function attentionCounts")
-        self.assertIn("state.finishedRuns.push(id)", note)
-        # A poll may record the marker; it must not navigate.
-        self.assertNotIn("openRun(", note)
-        self.assertNotIn("openMessage(", note)
+        rendered = self._block('const list = $("#messages");', 'if (!shown.length)')
+        # The list only marks the row; opening still needs a click.
+        self.assertEqual(rendered.count("openMessage("), 1)
+        before = rendered[:rendered.index("openMessage(")]
+        self.assertIn("el.onclick = () => ", before[before.rindex("\n") + 1:])
+        self.assertNotIn("followActiveRun", self.html)
 
     # ---- a needs_input answer in progress is never disturbed ------------
 
@@ -1771,6 +1642,55 @@ class StaticIndexTests(unittest.TestCase):
         self.assertTrue(report["later"]["hasTextarea"])
 
     @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
+    def test_question_headline_is_short_and_full_details_stay_collapsed(self):
+        out = self._answer_js(
+            'async function post() { throw new Error("unused"); }\n',
+            '(async () => {\n'
+            '  const longWhy = "I investigated the failing deploy twice and checked the\\n"\n'
+            '    + "rollback history in detail before concluding the release is blocked.";\n'
+            '  const q1 = "Context paragraph one. The release is blocked on the vendor. Which release should ship?";\n'
+            '  const q2 = "Should the old tag stay live until Monday?";\n'
+            '  const m = { id: "m1", state: "needs_input",\n'
+            '    body: "Full message body with all the background and links." };\n'
+            '  renderAnswerBox(m, { status: "blocked", summary: longWhy,\n'
+            '    explanation: "Explanation text for the blocked run.",\n'
+            '    questions: [q1, q2] });\n'
+            '  const box = $("#d-answer");\n'
+            '  const details = box.querySelector("details");\n'
+            '  console.log(JSON.stringify({\n'
+            '    heading: box.querySelector("h3").textContent,\n'
+            '    ask: box.querySelector(".answer-ask").textContent,\n'
+            '    more: box.querySelectorAll("ol").map((o) => o.children.map((li) => li.textContent)),\n'
+            '    hasDetails: !!details, open: details ? !!details.open : null,\n'
+            '    detailsText: details ? details.children.map((c) => c.textContent).join("|") : "",\n'
+            '    detailsHasQuestions: details ? details.querySelectorAll("li").map((li) => li.textContent) : [],\n'
+            '    hasTextarea: !!box.querySelector("textarea"),\n'
+            '  }));\n'
+            '})();\n'
+        )
+        report = json.loads(out)
+        self.assertEqual(report["heading"], "Answer required")
+        # One line, the ask itself (the question sentence, not the preamble).
+        self.assertEqual(report["ask"],
+                         "Which release should ship?")
+        self.assertLessEqual(len(report["ask"]), 160)
+        # Remaining questions are listed up front rather than hidden.
+        self.assertTrue(any("Should the old tag stay live until Monday?" in
+                            " ".join(items) for items in report["more"]))
+        # Full verbosity is behind a details disclosure, collapsed by default.
+        self.assertTrue(report["hasDetails"])
+        self.assertFalse(report["open"])
+        self.assertIn("I investigated the failing deploy", report["detailsText"])
+        self.assertIn("Full message body with all the background and links.",
+                      report["detailsText"])
+        self.assertIn("Explanation text for the blocked run.", report["detailsText"])
+        self.assertEqual(report["detailsHasQuestions"], [
+            "Context paragraph one. The release is blocked on the vendor. Which release should ship?",
+            "Should the old tag stay live until Monday?",
+        ])
+        self.assertTrue(report["hasTextarea"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
     def test_answer_sent_entry_is_scoped_to_its_message(self):
         out = self._answer_js(
             'async function post(path, body) { posted = { path, body };'
@@ -1943,13 +1863,14 @@ class StaticIndexTests(unittest.TestCase):
             'const KEY = "agents.dock.v1";\n'
             'loadDock();\n'
             'const fresh = { rev: dock.rev, boxes: dock.boxes.slice(),\n'
-            '  boxed: PANELS.filter((id) => id !== "logs" && id !== "project-services")'
-            '.every((id) => !!boxForPanel(id)),\n'
+            '  boxed: PANELS.filter((id) => id !== "logs" && id !== "project-services"'
+            ' && id !== "tools").every((id) => !!boxForPanel(id)),\n'
             '  logsUnboxed: !boxForPanel("logs"),\n'
-            '  homes: PANELS.filter((id) => id !== "logs").every((id) =>\n'
+            '  homes: PANELS.filter((id) => id !== "logs" && id !== "tools").every((id) =>\n'
             '    boxWorkspace(boxForPanel(id)) === panelWorkspace(id)),\n'
             '  composeFree: !boxForPanel(COMPOSE),\n'
             '  projectServicesUnboxed: !boxForPanel("project-services"),\n'
+            '  toolsUnboxed: !boxForPanel("tools"),\n'
             '  stored: localStorage.getItem(KEY) };\n'
             'loadDock();\n'
             'const again = localStorage.getItem(KEY);\n'
@@ -1959,10 +1880,11 @@ class StaticIndexTests(unittest.TestCase):
             'loadDock();\n'
             'const legacy = { rev: dock.rev, boxes: dock.boxes.length,\n'
             '  boxed: PANELS.filter((id) => id !== "logs" && id !== "notes" &&'
-            ' id !== "project-services").every((id) => !!boxForPanel(id)),\n'
+            ' id !== "project-services" && id !== "tools").every((id) => !!boxForPanel(id)),\n'
             '  logsUnboxed: !boxForPanel("logs"),\n'
             '  notesUnboxed: !boxForPanel("notes"),\n'
-            '  projectServicesUnboxed: !boxForPanel("project-services") };\n'
+            '  projectServicesUnboxed: !boxForPanel("project-services"),\n'
+            '  toolsUnboxed: !boxForPanel("tools") };\n'
             'const legacyStored = JSON.parse(localStorage.getItem(KEY));\n'
             'localStorage.setItem(KEY, JSON.stringify({ rev: 3, workspace: "w1",\n'
             '  order: ["inbox", "agents", "queue"],\n'
@@ -1983,6 +1905,7 @@ class StaticIndexTests(unittest.TestCase):
             'console.log(JSON.stringify({ fresh: { rev: fresh.rev, boxes: fresh.boxes,\n'
             '  boxed: fresh.boxed, logsUnboxed: fresh.logsUnboxed,\n'
             '  projectServicesUnboxed: fresh.projectServicesUnboxed,\n'
+            '  toolsUnboxed: fresh.toolsUnboxed,\n'
             '  homes: fresh.homes,\n'
             '  composeFree: fresh.composeFree }, same: again === fresh.stored,\n'
             '  legacy, legacyStoredRev: legacyStored.rev, mixed, noBoxes }));\n'
@@ -1994,6 +1917,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertTrue(report["fresh"]["boxed"])
         self.assertTrue(report["fresh"]["logsUnboxed"])
         self.assertFalse(report["fresh"]["projectServicesUnboxed"])
+        self.assertTrue(report["fresh"]["toolsUnboxed"])
         self.assertTrue(report["fresh"]["homes"])
         # Send work keeps its own dock slot; it is the one non-panel section.
         self.assertTrue(report["fresh"]["composeFree"])
@@ -2002,7 +1926,8 @@ class StaticIndexTests(unittest.TestCase):
         self.assertEqual(report["legacy"], {"rev": 8, "boxes": 4, "boxed": True,
                                            "logsUnboxed": True,
                                            "notesUnboxed": True,
-                                           "projectServicesUnboxed": True})
+                                           "projectServicesUnboxed": True,
+                                           "toolsUnboxed": True})
         self.assertEqual(report["legacyStoredRev"], 8)
         # A payload that already has a container is not re-seeded: the unboxed
         # ids keep their order slot and placement, they are just not painted.
@@ -2067,11 +1992,35 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn("delete dock.boxParent[pid];", box)
         self.assertNotIn("if (members.length) return false;", box)
 
-    def test_result_width_defaults_to_flex_like_every_panel(self):
-        self.assertIn('const RESULT_WIDTH_DEFAULT = "flex";', self.html)
-        result = self._block('id="result-width"', "</div>")
-        self.assertIn('data-width="flex" aria-pressed="true"', result)
-        self.assertNotIn('data-width="40" aria-pressed="true"', result)
+    def test_send_work_is_a_tabbed_panel(self):
+        compose = self._block('id="compose-panel"', "</section>")
+        self.assertIn('id="compose-tabs"', compose)
+        self.assertIn('role="tablist"', compose)
+        self.assertIn('id="compose-tab-send"', compose)
+        self.assertIn('id="compose-tab-respond"', compose)
+        self.assertIn('aria-controls="compose-pane-send"', compose)
+        self.assertIn('aria-controls="compose-pane-respond"', compose)
+        self.assertIn('id="compose-pane-send"', compose)
+        self.assertIn('id="compose-pane-respond"', compose)
+        self.assertIn('aria-labelledby="compose-tab-send"', compose)
+        self.assertIn('aria-labelledby="compose-tab-respond"', compose)
+        # The Respond tab exists even when nothing is waiting: its empty state
+        # is part of the served markup, not a JS-only branch.
+        self.assertIn('id="respond-empty"', compose)
+        self.assertIn("Nothing waiting on you.", compose)
+        self.assertIn('id="respond-badge"', compose)
+        self.assertIn('id="respond-cue"', compose)
+        self.assertIn('role="status"', compose)
+        self.assertIn('aria-live="polite"', compose)
+        # The composer markup stays intact inside its own pane.
+        self.assertIn('id="send"', compose)
+        self.assertNotIn('id="compose-width"', compose)
+        # The attention cue paints while Send work is the active tab too: the
+        # cue lives in the compose head, outside both panes.
+        self.assertLess(compose.index('id="respond-cue"'),
+                        compose.index('id="compose-pane-send"'))
+        self.assertLess(compose.index('id="respond-cue"'),
+                        compose.index('id="compose-pane-respond"'))
 
     def test_mobile_pinned_width_fills_the_swipe_page(self):
         self.assertIn("flex: 0 0 100%; width: 100%; max-width: 100%;", self.html)
@@ -2434,7 +2383,7 @@ class StaticIndexTests(unittest.TestCase):
             "function saveDock() {}\n"
             "function applyDock() {}\n"
             "function loadWorkspacePanels() {}\n"
-            + self._block("function assignPanel", "function setComposeWidth")
+            + self._block("function assignPanel", "function applyFollowWidth")
             + "\n" + self._block("function hidePanel", "function showPanel")
             + "\n" + self._block("// --8<-- dock-order:pure", "function applyPanelOrder")
             + "\n"
@@ -2489,22 +2438,22 @@ class StaticIndexTests(unittest.TestCase):
         report = json.loads(out)
         # Default order keeps History last, and it is a persisted dock section.
         self.assertEqual(report["initial"],
-                         ["follow", "result", "agents", "queue", "backlog", "active", "inbox",
+                         ["follow", "agents", "queue", "backlog", "active", "inbox",
                           "outbox", "artifacts", "prs", "projects", "metrics", "history",
-                          "logs", "notes", "providers", "project-services"])
+                          "logs", "notes", "providers", "tools", "project-services"])
         self.assertEqual(report["moved"],
-                         ["follow", "result", "agents", "queue", "backlog", "active", "inbox",
+                         ["follow", "agents", "queue", "backlog", "active", "inbox",
                           "outbox", "artifacts", "prs", "projects", "history", "metrics",
-                          "logs", "notes", "providers", "project-services"])
+                          "logs", "notes", "providers", "tools", "project-services"])
         # movePanel writes the new order straight into agents.dock.v1.
         self.assertEqual(report["storedAfterMove"], report["moved"])
         # Right moves it back; logs sits after History, so the first step lands
         # History between metrics and logs and the return restores the start.
         self.assertEqual(report["movedBack"], report["initial"])
         self.assertEqual(report["clamped"],
-                         ["follow", "result", "agents", "queue", "backlog", "active", "inbox",
+                         ["follow", "agents", "queue", "backlog", "active", "inbox",
                           "outbox", "artifacts", "prs", "projects", "metrics", "logs",
-                          "history", "notes", "providers", "project-services"])
+                          "history", "notes", "providers", "tools", "project-services"])
 
     def test_hiding_history_keeps_it_pollable_and_restorable(self):
         # Hide/show only toggles a class: the panel content, the polling path
@@ -2535,51 +2484,6 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn("raw = await api(historyQuery(", self.html)
         self.assertIn("while (silent && offset < target)", self.html)
         self.assertIn("loadHistory({ silent: true });", self.html)
-
-    @unittest.skipUnless(NODE, "node is required to exercise follow placement")
-    def test_result_width_migrates_from_dock_v1_to_the_overlay_key(self):
-        binder = ("const __store = {};\n"
-                  "const localStorage = { getItem: (k) => (k in __store ? __store[k] : null),"
-                  " setItem: (k, v) => { __store[k] = String(v); }, removeItem: (k) => { delete __store[k]; } };\n")
-        out = self._dock_js(
-            "const PANELS =", "// --8<-- end dock-state", binder,
-            'localStorage.setItem("agents.dock.v1", JSON.stringify('
-            '{ followTab: "result", followWidth: 40, resultWidth: 30 }));\n'
-            "loadDock();\n"
-            "const loaded = { follow: dock.followWidth,"
-            " hasResult: \"resultWidth\" in dock, panel: storedResultWidth(),"
-            " tab: \"followTab\" in dock };\n"
-            "saveDock();\n"
-            'const stored = JSON.parse(localStorage.getItem("agents.dock.v1"));\n'
-            "console.log(JSON.stringify({ loaded, stored: { follow: stored.followWidth,"
-            " hasResult: \"resultWidth\" in stored } }));\n",
-        )
-        # #742's dock.resultWidth seeds the Result panel's viewport-% key
-        # once; the retired dock key is neither loaded nor written back.
-        self.assertEqual(json.loads(out), {
-            "loaded": {"follow": 40, "hasResult": False, "panel": 30,
-                       "tab": False},
-            "stored": {"follow": 40, "hasResult": False},
-        })
-
-    @unittest.skipUnless(NODE, "node is required to exercise follow placement")
-    def test_result_width_removes_the_legacy_key_when_the_new_key_exists(self):
-        binder = ("const __store = {};\n"
-                  "const localStorage = { getItem: (k) => (k in __store ? __store[k] : null),"
-                  " setItem: (k, v) => { __store[k] = String(v); }, removeItem: (k) => { delete __store[k]; } };\n")
-        out = self._dock_js(
-            "const PANELS =", "// --8<-- end dock-state", binder,
-            'localStorage.setItem("agents.dock.v1", "{}");\n'
-            'localStorage.setItem("agents.result.panelWidth.v1", "45");\n'
-            'localStorage.setItem("agents.result.overlayWidth.v1", "70");\n'
-            "loadDock();\n"
-            "const loaded = { panel: storedResultWidth(),"
-            " legacy: localStorage.getItem(\"agents.result.overlayWidth.v1\") };\n"
-            "console.log(JSON.stringify(loaded));\n",
-        )
-        # #744's retired overlay key must go even on the path where the
-        # current key already wins; the stored 45 is untouched.
-        self.assertEqual(json.loads(out), {"panel": 45, "legacy": None})
 
     def test_legacy_follow_placement_controls_are_gone(self):
         # Bar above/below and Console: left/right are retired with the tabbed
@@ -2590,10 +2494,10 @@ class StaticIndexTests(unittest.TestCase):
                       'function flipFollowSide', 'function applyFollowLayout',
                       'function initFollowLayout', "dock.followPlace", "dock.followSide"):
             self.assertNotIn(stale, self.html)
-        bar = self._block('<div class="row" id="d-follow">', 'id="transcript"')
-        self.assertIn('for="verbose"', bar)
-        self.assertIn('id="agent-only"', bar)
-        self.assertIn("#d-follow { flex: 0 0 auto; flex-wrap: wrap; row-gap: 4px; }", self.html)
+        self.assertNotIn('id="d-follow"', self.html)
+        self.assertNotIn("#d-follow {", self.html)
+        self.assertNotIn('for="verbose"', self.html)
+        self.assertNotIn('id="agent-only"', self.html)
 
     def test_reorder_controls_look_clickable_after_the_restyle(self):
         # The header restyle dropped the pointer cursor, so the arrows read as
@@ -3157,57 +3061,6 @@ console.log(JSON.stringify(out));
         self.assertEqual(json.loads(report["saved"][-1]),
                          {"order": ["inbox", "observation", "detail"], "composeAt": 1})
 
-    # ---- clear-all dismisses finished markers -----------------------------
-
-    @unittest.skipUnless(NODE, "node is required to exercise the clear-all guard")
-    def test_clear_all_finished_only_appears_above_one_marker(self):
-        out = self._dock_js(
-            "// --8<-- finished-clear:pure", "// --8<-- end finished-clear",
-            "",
-            'console.log(JSON.stringify({'
-            ' zero: finishedClearVisible(0), one: finishedClearVisible(1),'
-            ' two: finishedClearVisible(2), three: finishedClearVisible(3) }));',
-        )
-        self.assertEqual(json.loads(out),
-                         {"zero": False, "one": False, "two": True, "three": True})
-        # A real ghost button sitting beside the finished count, naming what
-        # it clears so screen readers do not have to guess.
-        follow = self._block('<div class="row" id="d-follow">', 'id="transcript"')
-        self.assertIn('id="clear-finished"', follow)
-        self.assertIn('type="button"', follow)
-        self.assertIn('class="ghost"', follow)
-        self.assertLess(follow.index('id="attention"'), follow.index('id="clear-finished"'))
-        self.assertLess(follow.index('id="clear-finished"'), follow.index('id="open-latest"'))
-        self.assertIn('aria-label="Clear all finished runs"', follow)
-        self.assertIn('title="Dismiss all finished run markers', follow)
-        self.assertIn("hidden", follow[follow.index('id="clear-finished"'):][:200])
-        attention = self._block("function renderAttention", "async function loadEvents")
-        self.assertIn("clear.hidden = !finishedClearVisible(finished);", attention)
-        self.assertIn("clear.onclick = clearFinishedRuns;", attention)
-
-    @unittest.skipUnless(NODE, "node is required to exercise clear-all")
-    def test_clear_all_finished_empties_markers_without_selecting(self):
-        out = self._dock_js(
-            "// --8<-- finished-clear:pure", "// --8<-- end finished-clear", "",
-            'const state = { runId: "run-keep", messageId: "msg-keep",'
-            ' finishedRuns: ["r1", "r2", "r3"] };\n'
-            'const cleared = clearFinishedMarkers(state);\n'
-            'console.log(JSON.stringify({ cleared, left: state.finishedRuns,'
-            ' runId: state.runId, messageId: state.messageId }));',
-        )
-        self.assertEqual(json.loads(out), {
-            "cleared": ["r1", "r2", "r3"], "left": [],
-            "runId": "run-keep", "messageId": "msg-keep",
-        })
-        clear = self._block("function clearFinishedRuns", "function renderAttention")
-        # Same effect as opening each finished run: only the markers go away.
-        for forbidden in ("openRun(", "openMessage(", "api(", "fetch(", "/api/"):
-            self.assertNotIn(forbidden, clear)
-        self.assertIn("renderAttention();", clear)
-        # Run history on disk is never touched.
-        for verb in ("DELETE", "POST"):
-            self.assertNotIn(verb, clear)
-
     # ---- only tabs and side-by-side layouts remain ------------------------
 
 
@@ -3324,7 +3177,7 @@ console.log(JSON.stringify(out));
         )
         report = json.loads(self._dock_js(
             "// --8<-- dock-state:pure", "// --8<-- end dock-state",
-            prelude + self._block("function setWorkspace", "function setComposeWidth"),
+            prelude + self._block("function setWorkspace", "function applyFollowWidth"),
             body))
         self.assertEqual(report["w1"], ["active", "inbox"])
         self.assertEqual(report["w3"], ["queue", "backlog", "metrics"])
@@ -3454,7 +3307,7 @@ console.log(JSON.stringify(out));
         )
         report = json.loads(self._dock_js(
             "const PANELS =", "// --8<-- end dock-order", prelude,
-            self._block("function setWorkspace", "function setComposeWidth") + body))
+            self._block("function setWorkspace", "function applyFollowWidth") + body))
         # Placement is a partition: every section (Send work included) has
         # exactly one workspace, before and after a move.
         for label, view in (("before", report["before"]),
@@ -3639,7 +3492,7 @@ console.log(JSON.stringify(out));
                    "function loadWorkspacePanels() {}\n"
                    "function markDockSelection() {}\n"
                    "const mobileShell = { on: false };\n"
-                   + self._block("function assignPanel", "function setComposeWidth") +
+                   + self._block("function assignPanel", "function applyFollowWidth") +
                    self._block("function selectDockPanel", "function workspaceSummary") +
                    "const pull = { innerHTML: 'stale', hidden: true, children: [],\n"
                    "  appendChild(child) { this.children.push(child); } };\n"
@@ -3751,6 +3604,11 @@ console.log(JSON.stringify(out));
         # an extracted slice calls fmtMBT without defining it.
         if "fmtMBT" in js and "function fmtMBT" not in js:
             js = self._block("// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n" + js
+        # formatDuration lives in the metrics slice; include it whenever an
+        # extracted slice formats a duration without defining it.
+        if "formatDuration" in js and "function formatDuration" not in js:
+            js = self._block("// --8<-- metrics:pure",
+                             "// --8<-- end metrics:pure") + "\n" + js
         # Feed the script on stdin: the extracted dock block now exceeds
         # Linux's per-argument limit (ARG_MAX), which made `node -e` raise
         # OSError "Argument list too long" instead of running the test.
@@ -3840,7 +3698,7 @@ console.log(JSON.stringify(out));
         self.assertNotIn("innerHTML", self._block("function queueTitle", "// --8<-- end queue-summary"))
 
     def test_title_uses_the_one_queue_data_path(self):
-        self.assertEqual(self.html.count('api("/api/queue")'), 1)
+        self.assertEqual(self.html.count('api("/api/queue?limit=100")'), 1)
         self.assertEqual(self.html.count("document.title ="), 2)
         panel = self._block("function renderQueue", "async function loadQueue")
         self.assertIn("const counts = queueCounts(raw);", panel)
@@ -3892,7 +3750,11 @@ console.log(JSON.stringify(out));
             "  texts: flatten(nodes[\"#queue\"], []).map((n) => n.text),\n"
             "  chips: cards.map((n) => n.querySelectorAll(\".q-count\").map((c) => c.textContent)),\n"
             "  toggles: nodes[\"#queue\"].querySelectorAll(\".q-toggle\").length,\n"
-            "  up: nodes[\"#queue\"].querySelectorAll(\".q-up\").map((n) => n.disabled)\n"
+            "  headKids: cards.map((n) => n.children[0].children.map((c) => c.className)),\n"
+            "  toggleKids: cards.map((n) => n.children[0].children[0].children.map((c) => c.className)),\n"
+            "  arrows: nodes[\"#queue\"].querySelectorAll(\".q-up\").length +\n"
+            "    nodes[\"#queue\"].querySelectorAll(\".q-down\").length +\n"
+            "    nodes[\"#queue\"].querySelectorAll(\".q-tool\").length\n"
             "}));\n"
         )
         report = json.loads(self._render_queue_js(body))
@@ -3906,8 +3768,13 @@ console.log(JSON.stringify(out));
         self.assertIn("1 running", report["texts"])
         self.assertEqual(report["chips"], [["2 queued"], ["1 running", "0 queued"]])
         self.assertEqual(report["toggles"], 2)
-        # Ordering controls follow the rendered list: first card cannot go up.
-        self.assertEqual(report["up"], [True, False])
+        # Header rows show chevron + agent name + counts only: no role label,
+        # and no up/down arrow controls.
+        self.assertEqual(report["headKids"], [["q-toggle", "q-counts"],
+                                             ["q-toggle", "q-counts"]])
+        self.assertEqual(report["toggleKids"], [["q-chev", "q-name"],
+                                                ["q-chev", "q-name"]])
+        self.assertEqual(report["arrows"], 0)
 
     @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
     def test_hidden_group_returns_on_the_next_render(self):
@@ -3940,18 +3807,29 @@ console.log(JSON.stringify(out));
         self.assertIn("state.queueRaw = data;", render)
         self.assertIn('queuePrefs.order).filter(queueAgentHasWork)', render)
 
-    def _render_queue_js(self, body: str) -> str:
-        num_def = re.search(r"const num = \(value, floor\) => \{.*?\n\};", self.html, re.S).group(0)
-        summary = self._block("// --8<-- queue-summary:pure", "// --8<-- end queue-summary")
-        order = self._block("// --8<-- queue-order:pure", "// --8<-- end queue-order")
-        age = self._block("// --8<-- queue-age:pure", "// --8<-- end queue-age")
-        render = self._block("function renderQueue", "async function loadQueue")
-        # The expand/collapse and reorder controls redraw through queueRedraw,
-        # so the harness needs the card lookup, focus fallback and toggles too.
-        card = self._block("function queueCard(name)", "function queueNames")
-        funcs = self._block("function queueNames", "let queueDragName")
+    def _render_queue_js(self, body: str, source: str | None = None) -> str:
+        text = self.html if source is None else source
+
+        def block(start_marker: str, end_marker: str) -> str:
+            start = text.index(start_marker)
+            return text[start:text.index(end_marker, start)]
+
+        num_match = re.search(r"const num = \(value, floor\) => \{.*?\n\};", text, re.S)
+        if num_match is None:
+            # Split panel modules share panel-core.js's num helper.
+            num_match = re.search(r"const num = \(value, floor\) => \{.*?\n\};", self.html, re.S)
+        num_def = num_match.group(0)
+        summary = block("// --8<-- queue-summary:pure", "// --8<-- end queue-summary")
+        order = block("// --8<-- queue-order:pure", "// --8<-- end queue-order")
+        age = block("// --8<-- queue-age:pure", "// --8<-- end queue-age")
+        order_run = block("// --8<-- queue-run-order:pure", "// --8<-- end queue-run-order")
+        render = block("function renderQueue", "async function loadQueue")
+        # Expand/collapse and drop reorder redraw through queueRedraw, so the
+        # harness needs the card lookup, focus fallback and toggles too.
+        card = block("function queueCard(name)", "function queueNames")
+        funcs = block("function queueNames", "let queueDragName")
         prelude = (
-            num_def + "\n" + summary + "\n" + order + "\n" + age + "\n" + card + "\n" + funcs + "\n"
+            num_def + "\n" + summary + "\n" + order + "\n" + age + "\n" + order_run + "\n" + card + "\n" + funcs + "\n"
             "const queuePrefs = { order: [], collapsed: {} };\n"
             "function saveQueuePrefs() {}\n"
             "let focused = null;\n"
@@ -4010,31 +3888,41 @@ console.log(JSON.stringify(out));
         return out.stdout
 
     @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
-    def test_queue_overflow_shows_true_remainder_and_collapsed_total(self):
+    def test_queue_renders_every_item_without_a_four_item_cap(self):
         body = (
-            "const items = [\n"
-            "  { id: \"m1\", subject: \"one\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" },\n"
-            "  { id: \"m2\", subject: \"two\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" },\n"
-            "  { id: \"m3\", subject: \"three\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" },\n"
-            "  { id: \"m4\", subject: \"four\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" }\n"
-            "];\n"
+            "const items = [];\n"
+            "for (let i = 1; i <= 8; i += 1) items.push({\n"
+            "  id: \"m\" + i, subject: \"task \" + i, state: \"queued\",\n"
+            "  created_at: \"2026-11-21T00:00:00Z\" });\n"
             "renderQueue({ agents: [{ name: \"busy\", queued: 8, running: 0, items }] });\n"
             "const open = flatten(nodes[\"#queue\"], []).map((n) => n.text);\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\").length;\n"
+            "const more = findClass(nodes[\"#queue\"], \"q-more\");\n"
             "queuePrefs.collapsed = { busy: true };\n"
             "renderQueue({ agents: [{ name: \"busy\", queued: 12, running: 0, items }] });\n"
+            "const residual = (() => { let hit = null; walk(nodes[\"#queue\"], (n) => { if (!hit && hasClass(n, \"q-residual\")) hit = n; }); return hit; })();\n"
             "const collapsed = flatten(nodes[\"#queue\"], []);\n"
             "const toggles = collapsed.filter((n) => n.cls === \"q-toggle\");\n"
             "renderQueue({ agents: [{ name: \"idle\", queued: 0, running: 0, items: [] }] });\n"
             "const idleCards = nodes[\"#queue\"].querySelectorAll(\".q-agent\").length;\n"
             "const idleEmpty = nodes[\"#queue\"].innerHTML;\n"
-            "console.log(JSON.stringify({ open, collapsed, toggles, idleCards, idleEmpty }));\n"
+            "console.log(JSON.stringify({ open, rows, more: !!more, residual: residual ? residual.textContent : null, collapsed, toggles, idleCards, idleEmpty }));\n"
         )
         report = json.loads(self._render_queue_js(body))
-        # Body overflow: 8 queued, 4 rendered -> "+4 more".
-        self.assertIn("+4 more", report["open"])
-        # Collapsed chip reports the true total, not the 4-item slice.
-        chip = [n for n in report["collapsed"] if "q-items" in n["cls"]]
-        self.assertEqual([n["text"] for n in chip], ["12 items"])
+        # Every returned row is rendered (8, never the old 4-row slice).
+        self.assertEqual(report["rows"], 8)
+        self.assertIn("task 8", report["open"])
+        # The old "+N more" gate is gone; a residual note appears only when
+        # the server's queued count exceeds what the API returned (here 12 vs 8).
+        self.assertFalse(report["more"])
+        self.assertIn("+4 more queued", report["residual"])
+        self.assertIn("100", report["residual"])
+        # A collapsed section shows the existing count badges only: the old
+        # "N items" chip is gone, and no agent role label rides the toggle.
+        self.assertFalse([n for n in report["collapsed"] if "q-items" in n["cls"]])
+        self.assertFalse([n for n in report["collapsed"] if "q-role" in n["cls"]])
+        self.assertIn("12 queued", [n["text"] for n in report["collapsed"]])
+        self.assertNotIn("12 items", [n["text"] for n in report["collapsed"]])
         self.assertNotIn("4 items", [n["text"] for n in report["collapsed"]])
         # The collapsed (disabled) toggle keeps aria-expanded; an idle group is
         # not rendered at all, so it contributes no card and no toggle.
@@ -4043,51 +3931,224 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["idleEmpty"], '<div class="q-empty">Queue is empty</div>')
 
     @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
-    def test_queue_more_button_expands_and_collapses_with_focus(self):
+    def test_queue_rows_render_in_run_order_and_priority_labels_are_plain(self):
         body = (
-            "const items = [];\n"
-            "for (let i = 1; i <= 8; i += 1) items.push({\n"
-            "  id: \"m\" + i, subject: \"task \" + i, state: \"queued\",\n"
-            "  created_at: \"2026-11-21T00:00:00Z\" });\n"
-            "const more = () => findClass(nodes[\"#queue\"], \"q-more\");\n"
-            "const count = (cls) => nodes[\"#queue\"].querySelectorAll(\".\" + cls).length;\n"
-            "const snap = () => {\n"
-            "  const btn = more();\n"
-            "  return { label: btn ? btn.textContent : null,\n"
-            "    expanded: btn ? btn.attrs[\"aria-expanded\"] : null,\n"
-            "    controls: btn ? btn.attrs[\"aria-controls\"] : null,\n"
-            "    items: count(\"q-item\"), focused: focused ? focused.className : null };\n"
-            "};\n"
-            "renderQueue({ agents: [{ name: \"busy\", queued: 8, running: 0, items }] });\n"
-            "const listId = nodes[\"#queue\"].querySelectorAll(\".q-list\")[0].id;\n"
-            "const collapsed = snap();\n"
-            "more().onclick();\n"
-            "const expanded = snap();\n"
-            "more().onclick();\n"
-            "const recollapsed = snap();\n"
-            "renderQueue({ agents: [{ name: \"short\", queued: 3, running: 0,\n"
-            "  items: items.slice(0, 3) }] });\n"
-            "const hiddenToggle = more() === null;\n"
-            "console.log(JSON.stringify({ collapsed, expanded, recollapsed, listId, hiddenToggle }));\n"
+            "const items = [\n"
+            "  { id: \"low1\", subject: \"low old\", state: \"queued\", priority: \"low\", created_at: \"2026-11-21T00:00:00Z\" },\n"
+            "  { id: \"norm1\", subject: \"normal old\", state: \"queued\", priority: \"normal\", created_at: \"2026-11-21T00:01:00Z\" },\n"
+            "  { id: \"urg1\", subject: \"urgent\", state: \"queued\", priority: \"urgent\", created_at: \"2026-11-21T00:03:00Z\" },\n"
+            "  { id: \"high1\", subject: \"high new\", state: \"queued\", priority: \"high\", created_at: \"2026-11-21T00:04:00Z\" },\n"
+            "  { id: \"high2\", subject: \"high old\", state: \"queued\", priority: \"high\", created_at: \"2026-11-21T00:02:00Z\" },\n"
+            "  { id: \"held1\", subject: \"held soon\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2027-01-01T05:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
+            "  { id: \"held2\", subject: \"held later\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2027-01-01T06:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
+            "  { id: \"rev1\", subject: \"review me\", state: \"user_review\", priority: \"high\", created_at: \"2026-11-20T00:00:00Z\" },\n"
+            "  { id: \"run1\", subject: \"running now\", state: \"running\", priority: \"low\", created_at: \"2026-11-21T05:00:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 7, running: 1, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "const order = rows.map((r) => r.children[0].textContent);\n"
+            "const classes = rows.map((r) => r.className);\n"
+            "const chips = rows.map((r) => (r.children[1].children.filter((c) => (c.className || \"\").indexOf(\"q-pri\") === 0) || []).map((c) => c.textContent));\n"
+            "const metaText = rows.map((r) => r.children[1].children.map((c) => c.textContent).join(\" | \"));\n"
+            "const badges = rows.map((r) => r.children[1].children.filter((c) => (c.className || \"\").indexOf(\"badge \") === 0).map((c) => ({ text: c.textContent, cls: c.className, title: c.title || \"\", label: (c.attrs || {})[\"aria-label\"] || \"\" })));\n"
+            "console.log(JSON.stringify({ order, classes, chips, metaText, badges }));\n"
         )
         report = json.loads(self._render_queue_js(body))
-        # Collapsed default: four rows, truthful "+N more", button semantics.
-        self.assertEqual(report["collapsed"]["label"], "+4 more")
-        self.assertEqual(report["collapsed"]["items"], 4)
-        self.assertEqual(report["collapsed"]["expanded"], "false")
-        self.assertEqual(report["collapsed"]["controls"], report["listId"])
-        # Click expands to the full payload and says how to get back.
-        self.assertEqual(report["expanded"]["label"], "Show less")
-        self.assertEqual(report["expanded"]["items"], 8)
-        self.assertEqual(report["expanded"]["expanded"], "true")
-        self.assertEqual(report["expanded"]["focused"], "q-more dim")
-        # Second click collapses; focus followed the re-rendered toggle.
-        self.assertEqual(report["recollapsed"]["label"], "+4 more")
-        self.assertEqual(report["recollapsed"]["items"], 4)
-        self.assertEqual(report["recollapsed"]["expanded"], "false")
-        self.assertEqual(report["recollapsed"]["focused"], "q-more dim")
-        # Nothing hidden: no control at all.
-        self.assertTrue(report["hiddenToggle"])
+        # A running row is pinned above queued work even with low priority and a
+        # newer timestamp; queued rows keep priority/then-age order below it.
+        self.assertEqual(report["order"], [
+            "running now", "urgent", "high old", "high new", "normal old", "low old",
+            "held soon", "held later", "review me"])
+        # Priority chips are plain words; normal is quiet (no chip text).
+        self.assertEqual(report["chips"], [["Low"], ["Urgent"], ["High"], ["High"], [], ["Low"], ["Urgent"], ["Urgent"], ["High"]])
+        for text in report["metaText"]:
+            self.assertNotIn("normal priority", text)
+            self.assertNotIn(" priority", text)
+        # The running row carries an explicit Running badge and tooltip.
+        self.assertEqual(report["badges"][0][0]["text"], "Running")
+        self.assertIn("running", report["badges"][0][0]["cls"])
+        self.assertIn("pinned above queued work", report["badges"][0][0]["title"])
+        self.assertIn("Running", report["badges"][0][0]["label"])
+        # Running, runnable, deferred and non-queued rows are distinct classes.
+        self.assertIn("q-running", report["classes"][0])
+        self.assertNotIn("q-non-runnable", report["classes"][0])
+        self.assertIn("q-runnable", report["classes"][1])
+        self.assertIn("q-deferred", report["classes"][6])
+        self.assertIn("q-non-runnable", report["classes"][8])
+        self.assertNotIn("q-runnable", report["classes"][8])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_numeric_api_priorities_render_urgent_chip_and_sort_first(self):
+        # GET /api/queue serializes priority as an integer (0 low .. 3 urgent),
+        # so the renderer must read numbers exactly like name strings.
+        body = (
+            "const items = [\n"
+            "  { id: \"low1\", subject: \"low old\", state: \"queued\", priority: 0, created_at: \"2026-11-21T00:00:00Z\" },\n"
+            "  { id: \"norm1\", subject: \"normal old\", state: \"queued\", priority: 1, created_at: \"2026-11-21T00:01:00Z\" },\n"
+            "  { id: \"high1\", subject: \"high mid\", state: \"queued\", priority: 2, created_at: \"2026-11-21T00:03:00Z\" },\n"
+            "  { id: \"urg1\", subject: \"urgent new\", state: \"queued\", priority: 3, created_at: \"2026-11-21T00:05:00Z\" },\n"
+            "  { id: \"run1\", subject: \"running now\", state: \"running\", priority: 1, created_at: \"2026-11-21T00:06:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 4, running: 1, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "const order = rows.map((r) => r.children[0].textContent);\n"
+            "const chips = rows.map((r) => r.children[1].children\n"
+            "  .filter((c) => (c.className || \"\").indexOf(\"q-pri\") === 0)\n"
+            "  .map((c) => ({ text: c.textContent, cls: c.className })));\n"
+            "const keys = [0, 1, 2, 3, \"0\", \"3\", \"Urgent\", \"low\", null, undefined, 9, \"bogus\"]\n"
+            "  .map((v) => queuePriorityKey(v));\n"
+            "console.log(JSON.stringify({ order, chips, keys }));\n"
+        )
+        expected_keys = [
+            "low", "normal", "high", "urgent", "low", "urgent", "urgent", "low",
+            "normal", "normal", "normal", "normal",
+        ]
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                self.assertEqual(report["order"], [
+                    "running now", "urgent new", "high mid", "normal old", "low old"])
+                self.assertEqual(report["chips"], [
+                    [], [{"text": "Urgent", "cls": "q-pri urgent"}],
+                    [{"text": "High", "cls": "q-pri high"}], [],
+                    [{"text": "Low", "cls": "q-pri low"}]])
+                self.assertEqual(report["keys"], expected_keys)
+
+    def test_queue_legend_is_left_bar_only_and_send_priority_shares_chip_tokens(self):
+        # The queue legend carries the three left-bar swatches and their plain
+        # labels only: no Priority chips, no titles, no colour words.
+        queue_head = self._block('id="queue-panel"', 'id="queue" class')
+        legend = queue_head[queue_head.index('id="queue-legend"'):]
+        legend = legend[:legend.index("</div>")]
+        for text in ("running", "ready", "deferred"):
+            self.assertIn(">" + text + "<", legend)
+        for text in ("Priority", "Urgent", "High", "Low", "no chip = Normal",
+                     "Left bar", "(blue)", "(green)", "(amber)", ">runnable<",
+                     "q-pri", "q-legend-title", "q-legend-note"):
+            self.assertNotIn(text, legend)
+        self.assertEqual(legend.count("q-bar-swatch"), 3)
+        for cls in ('class="q-bar-swatch running"',
+                    'class="q-bar-swatch runnable"',
+                    'class="q-bar-swatch deferred"'):
+            self.assertIn(cls, legend)
+        normalized = re.sub(r"\s+", " ", self.html)
+        for token in ("--pri-urgent: var(--bad)", "--pri-high: var(--warn)",
+                      "--pri-low: var(--dim)", "--pri-normal: var(--fg)",
+                      "--q-running-bar: var(--accent)",
+                      "--q-runnable-bar: var(--ok)",
+                      "--q-deferred-bar: var(--warn)"):
+            self.assertEqual(self.html.count(token), 1, token)
+        for rule in (
+            ".q-pri.urgent { color: var(--pri-urgent); border-color: var(--pri-urgent); }",
+            ".q-pri.high { color: var(--pri-high); border-color: var(--pri-high); }",
+            ".q-pri.low { color: var(--pri-low); border-style: dashed; }",
+            ".q-bar-swatch.running { background: var(--q-running-bar); }",
+            ".q-bar-swatch.runnable { background: var(--q-runnable-bar); }",
+            ".q-bar-swatch.deferred { background: var(--q-deferred-bar); }",
+            ".q-item.q-running { border-left-color: var(--q-running-bar); }",
+            ".q-item.q-runnable { border-left-color: var(--q-runnable-bar); }",
+            ".q-item.q-deferred { border-left-color: var(--q-deferred-bar); }",
+        ):
+            self.assertIn(rule, normalized)
+        # The send-work priority dropdown wears the same tones (Normal neutral).
+        form = self._block('<form id="send">', "</form>")
+        self.assertIn('id="send-priority"', form)
+        self.assertIn('class="select-ctl priority-select"', form)
+        for value, cls, label in (("normal", "prio-normal", "Normal"),
+                                  ("high", "prio-high", "High"),
+                                  ("urgent", "prio-urgent", "Urgent"),
+                                  ("low", "prio-low", "Low")):
+            option = re.search(r'<option[^>]*value="' + value + r'"[^>]*>[^<]*</option>', form)
+            self.assertIsNotNone(option, value)
+            self.assertIn('class="' + cls + '"', option.group(0))
+            self.assertIn(">" + label + "<", option.group(0))
+        for tone, token in (("normal", "--pri-normal"), ("high", "--pri-high"),
+                            ("urgent", "--pri-urgent"), ("low", "--pri-low")):
+            self.assertIn('.priority-select[data-priority="' + tone
+                          + '"] { color: var(' + token + ");", normalized)
+            self.assertIn(".priority-select option.prio-" + tone
+                          + " { color: var(" + token + "); }", normalized)
+        # The dropdown paints its current tone on load and on change.
+        self.assertIn("function paintSendPriority(sel)", self.html)
+        self.assertIn("initSendPriority();", self.html)
+        self.assertIn("initSendPriority();", (Path(__file__).resolve().parents[1]
+                      / "agentsctl" / "static" / "panel" / "panel-notes-mobile.js")
+                      .read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(NODE, "node is required to exercise send priority tones")
+    def test_send_priority_tone_paints_known_values_and_defaults_normal(self):
+        block = self._block("// --8<-- send-priority:pure",
+                            "// --8<-- end send-priority:pure")
+        body = (
+            "const sel = { value: '', dataset: {}, title: '' };\n"
+            "const out = [];\n"
+            "for (const value of ['', 'normal', 'high', 'URGENT', 'low', 'bogus']) {\n"
+            "  sel.value = value;\n"
+            "  out.push({ key: paintSendPriority(sel), p: sel.dataset.priority, title: sel.title });\n"
+            "}\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run([NODE, "-e", block + "\n" + body],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual([r["key"] for r in report],
+                         ["normal", "normal", "high", "urgent", "low", "normal"])
+        self.assertEqual([r["p"] for r in report],
+                         ["normal", "normal", "high", "urgent", "low", "normal"])
+        self.assertEqual(report[0]["title"], report[1]["title"])
+        self.assertIn("default queue order", report[1]["title"])
+        self.assertIn("runs first", report[3]["title"])
+        self.assertIn("before normal", report[2]["title"])
+        self.assertIn("after normal", report[4]["title"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise send priority tones")
+    def test_send_priority_reset_repaints_normal_only_on_successful_send(self):
+        block = self._block("// --8<-- send-priority:pure",
+                            "// --8<-- end send-priority:pure")
+        body = (
+            "const sel = { value: 'urgent', dataset: { priority: 'urgent' },\n"
+            "  title: 'Urgent priority: runs first' };\n"
+            "const nullKey = resetSendPriority(null);\n"
+            "const key = resetSendPriority(sel);\n"
+            "console.log(JSON.stringify({ nullKey, key, value: sel.value,\n"
+            "  p: sel.dataset.priority, title: sel.title }));\n"
+        )
+        proc = subprocess.run([NODE, "-e", block + "\n" + body],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["nullKey"], "normal")
+        self.assertEqual(report["key"], "normal")
+        self.assertEqual(report["value"], "normal")
+        self.assertEqual(report["p"], "normal")
+        self.assertEqual(report["title"], "Normal priority: default queue order")
+        # The successful submit path repaints right after the form reset; a
+        # failed send returns through catch without touching the chosen tone.
+        panel_dir = Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "panel"
+        views = (panel_dir / "panel-views.js").read_text(encoding="utf-8")
+        for label, source in (("legacy", self.html), ("panel-views.js", views)):
+            with self.subTest(source=label):
+                start = source.index('$("#send").addEventListener("submit"')
+                handler = source[start:source.index("// ---- Help:", start)]
+                reset_at = handler.index("ev.target.reset();")
+                repaint_at = handler.index(
+                    'resetSendPriority(ev.target.querySelector("#send-priority"));',
+                    reset_at)
+                catch_at = handler.index("} catch (err) {")
+                self.assertLess(repaint_at, catch_at)
+                self.assertNotIn("SendPriority", handler[catch_at:])
+        # The split send-project asset carries the same pure reset helper.
+        split = (panel_dir / "panel-send-project.js").read_text(encoding="utf-8")
+        self.assertIn("function resetSendPriority(sel) {", split)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_load_asks_for_the_100_item_cap(self):
+        self.assertEqual(self.html.count('api("/api/queue?limit=100")'), 1)
 
     @unittest.skipUnless(NODE, "node is required to exercise queue reordering")
     def test_queue_expanded_entries_keep_reorder_math(self):
@@ -4102,27 +4163,31 @@ console.log(JSON.stringify(out));
             "state.queueExpanded = { a: true };\n"
             "renderQueue({ agents: rows });\n"
             "const tools = nodes[\"#queue\"].querySelectorAll(\".q-up\").length +\n"
-            "  nodes[\"#queue\"].querySelectorAll(\".q-down\").length;\n"
+            "  nodes[\"#queue\"].querySelectorAll(\".q-down\").length +\n"
+            "  nodes[\"#queue\"].querySelectorAll(\".q-tool\").length;\n"
+            "const draggable = nodes[\"#queue\"].querySelectorAll(\".q-head\").map((h) => h.draggable);\n"
             "const expandedItems = nodes[\"#queue\"].querySelectorAll(\".q-item\").length;\n"
             "dropQueueAgent(\"a\", \"c\");\n"
             "const down = queuePrefs.order.slice();\n"
             "dropQueueAgent(\"c\", \"b\");\n"
             "const up = queuePrefs.order.slice();\n"
-            "console.log(JSON.stringify({ tools, expandedItems, down, up }));\n"
+            "console.log(JSON.stringify({ tools, draggable, expandedItems, down, up }));\n"
         )
         report = json.loads(self._render_queue_js(body))
         self.assertEqual(report["expandedItems"], 8)
-        # Both arrows exist for every card, expanded or not.
-        self.assertEqual(report["tools"], 6)
+        # No arrow controls remain; every card header stays drag-reorderable.
+        self.assertEqual(report["tools"], 0)
+        self.assertEqual(report["draggable"], [True, True, True])
         # Downward inserts after the target; upward inserts before it.
         self.assertEqual(report["down"], ["b", "c", "a"])
         self.assertEqual(report["up"], ["c", "b", "a"])
 
-    def test_queue_focus_falls_back_when_arrow_disabled(self):
-        fallback = self._block("const QUEUE_FOCUS_FALLBACK", "function queueRedraw")
-        self.assertIn('".q-up": [".q-up", ".q-down", ".q-toggle"]', fallback)
-        self.assertIn('".q-down": [".q-down", ".q-up", ".q-toggle"]', fallback)
+    def test_queue_focus_falls_back_to_toggle(self):
         redraw = self._block("function queueRedraw", "function queueNames")
+        self.assertNotIn(".q-up", redraw)
+        self.assertNotIn(".q-down", redraw)
+        self.assertNotIn("QUEUE_FOCUS_FALLBACK", redraw)
+        self.assertIn('[focusClass, ".q-toggle"]', redraw)
         self.assertIn("!btn.disabled", redraw)
 
     # ---- queue groups: manual order and collapse ------------------------
@@ -4188,15 +4253,20 @@ console.log(JSON.stringify(out));
         self.assertIn('toggle.setAttribute("aria-expanded"', render)
         self.assertIn('toggle.setAttribute("aria-controls", bodyId)', render)
         self.assertIn('toggle.onclick = () => toggleQueueAgent(agentName);', render)
-        self.assertIn('up.className = "q-tool q-up";', render)
-        self.assertIn('down.className = "q-tool q-down";', render)
+        self.assertIn('head.draggable = agents.length > 1;', render)
+        self.assertIn('dropQueueAgent(queueDragName, agentName);', render)
+        self.assertNotIn("q-tool", render)
+        self.assertNotIn(".q-up", render)
+        self.assertNotIn(".q-down", render)
+        self.assertNotIn("reorderQueueAgent", self.html)
+        self.assertNotIn("q-role", self.html)
+        self.assertNotIn("q-items", self.html)
         self.assertIn('card.dataset.agent = agentName;', render)
         self.assertIn('localStorage.setItem(QUEUE_ORDER_KEY', self.html)
         self.assertIn('localStorage.setItem(QUEUE_COLLAPSED_KEY', self.html)
         self.assertLess(self.html.index("loadQueuePrefs();"),
                         self.html.index("loadOverview();\nensureTimeTicker"))
-        self.assertLess(self.html.index("applyFollowPrefs();"),
-                        self.html.index("restoreSelection();"))
+        self.assertIn("restoreSelection();", self.html)
         self.assertNotIn("innerHTML", order)
 
     @unittest.skipUnless(NODE, "node is required to exercise dock ordering")
@@ -4242,9 +4312,9 @@ console.log(JSON.stringify(out));
         out = self._dock_js("// --8<-- history:pure", "// --8<-- end history:pure", "", body)
         report = json.loads(out)
         self.assertEqual(report["ordered"], ["new", "mid", "old"])
-        # History pages at 50; the inbox keeps its own 30-item budget.
+        # History pages at 50; the inbox keeps its own 150-item budget.
         self.assertEqual(report["cap"], 50)
-        self.assertEqual(report["inbox"], 30)
+        self.assertEqual(report["inbox"], 150)
         self.assertEqual(report["len"], 50)
         self.assertEqual(report["whole"], 80)
         self.assertEqual(report["top"], "m79")
@@ -4312,6 +4382,75 @@ console.log(JSON.stringify(out));
         out = self._dock_js("// --8<-- history:pure", "// --8<-- end history:pure", "", body)
         self.assertEqual(json.loads(out), ["run_1", "", "", "", ""])
 
+    @unittest.skipUnless(NODE, "node is required to exercise history run time")
+    def test_history_run_seconds_reads_additive_field_or_run_timing(self):
+        body = (
+            "const rows = [\n"
+            "  { duration_seconds: 125 },\n"
+            "  { duration_seconds: '90' },\n"
+            "  { run_started_at: '2026-12-24T20:00:00Z',\n"
+            "    run_ended_at: '2026-12-24T20:02:05Z' },\n"
+            "  { run_id: 'run_2', runs: [\n"
+            "    { id: 'run_1', started_at: '2026-12-24T20:00:00Z',\n"
+            "      ended_at: '2026-12-24T20:05:00Z' },\n"
+            "    { id: 'run_2', started_at: '2026-12-24T20:10:00Z',\n"
+            "      ended_at: '2026-12-24T20:10:45Z' } ] },\n"
+            "  { runs: [{ id: 'run_1', started_at: '2026-12-24T20:00:00Z',\n"
+            "    ended_at: '2026-12-24T20:01:30Z' }] },\n"
+            "  { run_id: 'run_x', runs: [] },\n"
+            "  { run_started_at: '2026-12-24T20:02:00Z',\n"
+            "    run_ended_at: '2026-12-24T20:00:00Z' },\n"
+            "  { duration_seconds: 'nope' },\n"
+            "  {},\n"
+            "  null\n"
+            "];\n"
+            "console.log(JSON.stringify({\n"
+            "  seconds: rows.map(historyRunSeconds),\n"
+            "  text: rows.map((m) => historyDurationText(historyRunSeconds(m))),\n"
+            "  format: [0.4, 45, 125, 3720].map(historyDurationText),\n"
+            "}));\n"
+        )
+        out = self._dock_js("// --8<-- history:pure", "// --8<-- end history:pure", "", body)
+        report = json.loads(out)
+        self.assertEqual(report["seconds"],
+                         [125, 90, 125, 45, 90, None, None, None, None, None])
+        # formatDuration style: HH/m/s, short runs in seconds.
+        self.assertEqual(report["text"],
+                         ["2m 5s", "1m 30s", "2m 5s", "45s", "1m 30s",
+                          "", "", "", "", ""])
+        self.assertEqual(report["format"], ["<1s", "45s", "2m 5s", "1h 2m"])
+
+    def test_history_rows_show_a_compact_run_time_token_when_timed(self):
+        render = self._block("function historyDurationNode", "function historyRow")
+        self.assertIn('el.className = "q-duration";', render)
+        self.assertIn("el.textContent = text;", render)
+        self.assertIn('el.title = "Total run time";', render)
+        self.assertNotIn("innerHTML", render)
+        # No timing means no node: rows without timing render unchanged.
+        self.assertIn("if (!text) return null;", render)
+        row = self._block("function historyRow", "function renderHistory")
+        self.assertIn("const duration = historyDurationNode(historyRowSeconds(m));",
+                      row)
+        self.assertIn("if (duration) meta.append(duration);", row)
+        self.assertNotRegex(row, r"innerHTML\s*=")
+        # Review rows get the same token when the payload supplies timing.
+        review = self._block("function renderReviewSection", "function historyPrefs")
+        self.assertIn("historyDurationNode(historyRowSeconds(m))", review)
+        self.assertIn("duration_seconds: m.duration_seconds,", self.html)
+        # The token is a theme-colour meta item, never a hard-coded colour.
+        rule = re.search(r"\.q-meta \.q-duration \{([^}]*)\}", self.html)
+        self.assertIsNotNone(rule)
+        self.assertNotRegex(rule.group(1), r"#[0-9a-fA-F]{3,8}\b")
+        self.assertIn("white-space: nowrap;", rule.group(1))
+        # Missing row timing comes from the message read: bounded concurrency,
+        # one read per message id, and a miss stays hidden.
+        self.assertIn("const HISTORY_TIMING_CONCURRENCY = 4;", self.html)
+        self.assertIn('api("/api/messages/" + encodeURIComponent(job.messageId))',
+                      self.html)
+        self.assertIn("if (seconds == null) return;", self.html)
+        self.assertIn("historyFetchTimings(shownRows);", self.html)
+        self.assertIn("historyFetchTimings(rows);", self.html)
+
     def test_history_controls_are_structured_and_mobile_friendly(self):
         # Human request 2026-12-07: completed work must be searchable and
         # browsable, not just the newest page. The controls sit above the rows
@@ -4337,7 +4476,7 @@ console.log(JSON.stringify(out));
         # Controls are inside that body, above the row container.
         self.assertLess(panel.index('id="history-controls"'), panel.index('id="history-rows"'))
         self.assertIn("const HISTORY_CAP = 50;", self.html)
-        self.assertIn("const INBOX_CAP = 30;", self.html)
+        self.assertIn("const INBOX_CAP = 150;", self.html)
         # Phone width: full-width search/selects, dates share a row.
         css = self._block("/* ---- History: search, filters and paging over completed work",
                           "/* ---- Projects: read-only markdown browser")
@@ -4644,11 +4783,11 @@ console.log(JSON.stringify(out));
 
     @unittest.skipUnless(NODE, "node is required to exercise inbox filters")
     def test_narrowed_status_filter_lists_all_matching_rows(self):
-        # Regression for the reported bug: the overview only carries the newest
-        # 30 messages. With Queued on, 4 of those 30 were queued while the chip
-        # (all-history GROUP BY) said 13. A narrowed filter must read its own
-        # set from /api/messages so the list and the chip agree.
-        prelude = "const INBOX_CAP = 30;\n"
+        # Regression for the reported bug: the overview slice is capped (30
+        # then, 150 now). With Queued on, only a few of that slice were queued
+        # while the chip (all-history GROUP BY) said 13. A narrowed filter must
+        # read its own set from /api/messages so the list and the chip agree.
+        prelude = "const INBOX_CAP = 150;\n"
         body = (
             "const all = { queued: true, running: true, done: true, needs_input: true,"
             " user_review: true, failed: true };\n"
@@ -4701,7 +4840,7 @@ console.log(JSON.stringify(out));
             "  allOnRows: inboxSource(overviewRows, all, fetchedQueued).length,\n"
             "  total: inboxMatchTotal(categories, onlyQueued, allCats),\n"
             "  totalNoWork: inboxMatchTotal(categories, onlyQueued, noOtherWork),\n"
-            "  capNote: inboxSliceNote({ rows: fetchedQuery, total: 41, error: false }, 30),\n"
+            "  capNote: inboxSliceNote({ rows: fetchedQuery, total: 200, error: false }, 150),\n"
             "  underCapNote: inboxSliceNote({ rows: fetchedQuery, total: 13, error: false }, 13),\n"
             "  errorNote: inboxSliceNote({ rows: fetchedQuery, total: 13, error: true }, 13),\n"
             "  errorEmptyNote: inboxSliceNote({ rows: [], total: 13, error: true }, 0),\n"
@@ -4722,13 +4861,13 @@ console.log(JSON.stringify(out));
         self.assertTrue(report["queuedNarrow"])
         self.assertFalse(report["allNarrow"])
         self.assertFalse(report["noneNarrow"])
-        self.assertEqual(report["queuedQuery"], "/api/messages?state=queued&limit=30")
+        self.assertEqual(report["queuedQuery"], "/api/messages?state=queued&limit=150")
         self.assertEqual(report["runningQuery"],
-                         "/api/messages?state=claimed%2Crunning&limit=30")
+                         "/api/messages?state=claimed%2Crunning&limit=150")
         self.assertEqual(report["failedQuery"],
-                         "/api/messages?state=failed%2Cdead%2Ccancelled&limit=30")
+                         "/api/messages?state=failed%2Cdead%2Ccancelled&limit=150")
         self.assertEqual(report["unionQuery"],
-                         "/api/messages?state=queued%2Cneeds_input&limit=30")
+                         "/api/messages?state=queued%2Cneeds_input&limit=150")
         # All-on keeps the overview source; all-off fetches nothing.
         self.assertEqual(report["allQuery"], "")
         self.assertEqual(report["offQuery"], "")
@@ -4747,7 +4886,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["total"], 13)
         self.assertEqual(report["totalNoWork"], 2)
         # The cap is announced, not silent.
-        self.assertEqual(report["capNote"], "showing 30 of 41 matching")
+        self.assertEqual(report["capNote"], "showing 150 of 200 matching")
         self.assertEqual(report["underCapNote"], "")
         self.assertEqual(report["errorNote"],
                          "could not refresh — showing the last loaded list")
@@ -4757,7 +4896,7 @@ console.log(JSON.stringify(out));
     @unittest.skipUnless(NODE, "node is required to exercise the narrowed inbox load")
     def test_narrowed_inbox_load_guards_stale_and_keeps_last_good(self):
         prelude = (
-            "const INBOX_CAP = 30;\n"
+            "const INBOX_CAP = 150;\n"
             "const state = { overview: { categories: [{ category: \"work\","
             " state: \"queued\", n: 13 }] }, statuses: null, categories: null,\n"
             "  inbox: { rows: null, total: 0, error: false, seq: 0 } };\n"
@@ -4811,9 +4950,9 @@ console.log(JSON.stringify(out));
         self.assertEqual(out.returncode, 0, out.stderr)
         report = json.loads(out.stdout)
         self.assertEqual(report["calls"][0],
-                         "/api/messages?state=queued&limit=30")
+                         "/api/messages?state=queued&limit=150")
         self.assertEqual(report["calls"][1],
-                         "/api/messages?state=claimed%2Crunning&limit=30")
+                         "/api/messages?state=claimed%2Crunning&limit=150")
         self.assertTrue(report["secondOk"])
         # The queued response landed after the filters moved on; it is dropped.
         self.assertFalse(report["firstOk"])
@@ -5637,9 +5776,9 @@ console.log(JSON.stringify(out));
         # openRun rebuilds #d-actions, so Done must be re-added there and both
         # surfaces must share one builder and one markReviewed() handler.
         run = self._block("async function openRun", '$("#send").addEventListener')
-        self.assertIn('if (m.message.state === "user_review") {', run)
+        self.assertIn('if (actions && m.message.state === "user_review") {', run)
         self.assertIn("detailReviewDoneButton(m.message.id)", run)
-        message = self._block("async function openMessage", "// --8<-- result-url:pure")
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
         self.assertIn("detailReviewDoneButton(m.id)", message)
         builder = self._block("function detailReviewDoneButton", "async function markReviewed")
         self.assertIn("markReviewed(id, btn, ev)", builder)
@@ -5757,7 +5896,7 @@ console.log(JSON.stringify(out));
     # ---- artifacts panel (ARTIFACT-WORKFLOW-PLAN.md §7) -----------------
 
     def test_artifacts_panel_matches_the_frozen_contract(self):
-        self.assertIn('"follow", "result", "agents",', self.html)
+        self.assertIn('"follow", "agents", "queue",', self.html)
         self.assertIn('"prs", "projects", "metrics", "history",', self.html)
         panel = self._block('id="artifacts-panel"', 'id="projects-panel"')
         self.assertIn('data-panel="artifacts"', panel)
@@ -7217,7 +7356,7 @@ console.log(JSON.stringify({
             'const state = { overview: null, metrics: {} };\n'
             'function api() { const e = new Error("x -> 401"); e.status = 401; return Promise.reject(e); }\n'
             'function loadQueue() {} function loadBacklog() {} function loadHistory() {}\n'
-            'function loadMetrics() {} function noteRunTransitions() {} function renderOverview() {}\n'
+            'function loadMetrics() {} function syncFollowSubject() {} function renderOverview() {}\n'
             'function loadOutboxAcks() {}\n'
         )
         body = (
@@ -7307,7 +7446,7 @@ console.log(JSON.stringify({
         # A hidden Outbox is an Add Panel chip now, never a standalone restore
         # chip: the badge rides the menu chip and the Add Panel button.
         menu = self._block("function renderPullTabs", "function renderDock")
-        self.assertIn('badge: id === "outbox" ? unseenNeeds : 0', menu)
+        self.assertIn('badge: id === "outbox" ? unseenNeeds : (id === COMPOSE ? waitingAnswers : 0)', menu)
 
     def test_outbox_highlights_panel_workspace_and_hidden_tab(self):
         for css in (".panel.needs-alert", ".ws-tab.needs",
@@ -7337,9 +7476,13 @@ console.log(JSON.stringify({
         self.assertEqual(self.html.count("Send answer"), 1)
         outbox = self.html[self.html.index("// ---- outbox panel"):]
         self.assertIn("/api/messages/", outbox)
-        render = outbox[outbox.index("function renderOutbox()"):outbox.index("function initOutbox")]
+        render = outbox[outbox.index("function renderOutbox("):outbox.index("function initOutbox")]
         self.assertIn("outboxFocusHeld()", render)
         self.assertIn("outboxExpanded", render)
+        # Opening or closing an answer forces a rebuild; a poll with the same
+        # row set keeps the open form intact instead of wiping it.
+        self.assertIn("renderOutbox({ force: true });", self.html)
+        self.assertIn("outboxExpanded && sig === outboxSig", self.html)
 
 
     def test_outbox_lists_delivery_acks_from_read_api(self):
@@ -7353,7 +7496,7 @@ console.log(JSON.stringify({
         items = outbox[outbox.index("function outboxItems"):outbox.index("function outboxSeen")]
         self.assertIn("outboxAckRows()", items)
         self.assertIn("have.has(r.id)", items)
-        render = outbox[outbox.index("function renderOutboxRow"):outbox.index("function renderOutbox()")]
+        render = outbox[outbox.index("function renderOutboxRow"):outbox.index("function renderOutbox(")]
         self.assertIn("m.delivery", render)
         self.assertIn("m.messageId", render)
         # Delivery rows without a message have no dead "Open" link.
@@ -7639,6 +7782,2068 @@ console.log(JSON.stringify({
         self.assertEqual(report["totals"], {"needs_input": 2, "mail": 2, "ack": 3})
         self.assertEqual(len(report["rows"]), 7)
         self.assertEqual(sum(report["totals"].values()), len(report["rows"]))
+
+
+    # ---- Following panel: human-friendly live run activity --------------
+
+    def _follow_dom_js(self, prelude: str, body: str) -> str:
+        pure = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        return self._dock_js("// --8<-- follow-activity:dom",
+                             "// --8<-- end follow-activity:dom",
+                             pure + "\n" + prelude, body)
+
+    def test_follow_progress_header_and_activity_markup(self):
+        panel = self._block('id="follow-dock"', 'data-panel="agents"')
+        self.assertIn('id="run-progress" class="run-progress"', panel)
+        self.assertIn('aria-label="Run progress" hidden>', panel)
+        self.assertLess(panel.index('id="run-progress"'), panel.index('id="transcript"'))
+        for element_id in ("rp-subject", "rp-agent", "rp-status", "rp-elapsed",
+                           "rp-turn", "rp-tokens", "rp-last", "rp-tools",
+                           "rp-timing", "rp-api", "rp-tooltime",
+                           "rp-turntiming", "rp-phases", "rp-action"):
+            self.assertIn('id="' + element_id + '"', panel)
+        self.assertIn('id="rp-subject" class="rp-subject" hidden', panel)
+        self.assertIn(".run-progress .rp-subject {", self.html)
+        self.assertIn(".run-progress .rp-subject[hidden] { display: none; }", self.html)
+        for element_id in ("rp-turn", "rp-tokens", "rp-last", "rp-api", "rp-tooltime",
+                           "rp-turntiming"):
+            self.assertIn('id="' + element_id + '" class="' + element_id + '" hidden',
+                          panel)
+        self.assertIn('id="rp-timing" class="rp-line rp-timing" hidden', panel)
+        self.assertIn('id="rp-phases" class="rp-phases" hidden', panel)
+        self.assertIn('id="rp-status" class="rp-status" role="status" aria-live="polite"',
+                      panel)
+        self.assertIn('id="rp-action" class="rp-action" role="status" aria-live="polite"',
+                      panel)
+        self.assertIn('id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"',
+                      panel)
+        # Successful tool rows are neutral cards with a green status accent, not
+        # a wall of green text; reasoning gets its own labelled style.
+        self.assertIn(".ev.tool.ok { border-left: 3px solid var(--ok); }", self.html)
+        self.assertNotIn(".ev.ok { color: var(--ok); }", self.html)
+        self.assertIn(".ev.thinking .k { color: var(--review); }", self.html)
+        self.assertIn(".ev-details[hidden] { display: none; }", self.html)
+        self.assertIn(".ev-preview[hidden] { display: none; }", self.html)
+        self.assertIn(".ev-duration[hidden] { display: none; }", self.html)
+        self.assertIn("#run-progress[hidden] { display: none; }", self.html)
+        self.assertIn(".run-progress .rp-turn[hidden], .run-progress .rp-tokens[hidden],",
+                      self.html)
+        self.assertIn(".run-progress .rp-last[hidden] { display: none; }", self.html)
+        self.assertIn(".run-progress .rp-tokens { color: var(--fg); }", self.html)
+        self.assertIn(".run-progress .rp-phases[hidden],", self.html)
+        self.assertIn(".run-progress .rp-turntiming[hidden] { display: none; }",
+                      self.html)
+        self.assertIn(".ev.timing { display: flex;", self.html)
+        # New activity styles use theme tokens (light/dark safe) and reset
+        # detail indentation at phone width.
+        activity_css = self._block("/* Following panel run progress:",
+                                   "  .composer { display: flex;")
+        for token in ("var(--fg)", "var(--dim)", "var(--ok)", "var(--bad)",
+                      "var(--accent)", "var(--review)", "var(--panel-2)",
+                      "var(--line)", "var(--bg)"):
+            self.assertIn(token, activity_css)
+        self.assertNotRegex(activity_css, r"#[0-9a-fA-F]{3,6}")
+        self.assertIn("@media (max-width: 600px)", activity_css)
+        self.assertIn(".ev-preview, .ev-details { margin-left: 0; }", activity_css)
+        node = self._block("function eventNode", "function appendEvents")
+        self.assertIn('return followThinkingNode(ev);', node)
+        self.assertIn('return followToolStartNode(ev);', node)
+        self.assertIn('return followToolCompleteNode(ev);', node)
+        self.assertNotIn("innerHTML", node)
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        self.assertNotIn("innerHTML", dom)
+        self.assertNotIn("escHtml", dom)
+        self.assertIn("followElement(", dom)
+        self.assertIn("noteFollowEvent(ev);", self.html)
+        self.assertIn("beginFollowRun(", self.html)
+        self.assertIn("clearFollowActivity();", self.html)
+
+    def test_follow_progress_subject_is_wired_from_run_and_overview(self):
+        # The followed run's task subject shows on the run-progress header for
+        # the live run opened from loadEvents/openRun and refreshed by polls.
+        load = self._block("async function loadEvents", "function stopStream")
+        self.assertIn("if (!runInfo.subject) runInfo.subject = followActiveSubject(state.overview, runId);", load)
+        run = self._block("async function openRun", '$("#send").addEventListener')
+        self.assertIn("if (followActivity.runId === String(run.id)) setFollowSubject(m.message.subject);", run)
+        overview = self._block("async function loadOverview", "function eventNode")
+        self.assertIn("syncFollowSubject(state.overview);", overview)
+        self.assertNotIn("noteRunTransitions", self.html)
+        core = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        self.assertIn("function followSubjectText(value) {", core)
+        self.assertIn("function followActiveSubject(overview, runId) {", core)
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        self.assertIn("function setFollowSubject(subject) {", dom)
+        self.assertIn("function syncFollowSubject(overview) {", dom)
+        self.assertIn('followSetField($("#rp-subject"), model.subject);', dom)
+
+    @unittest.skipUnless(NODE, "node is required to exercise follow subject display")
+    def test_follow_progress_paints_only_the_followed_run_subject(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tag = tag; this.className = ""; this.textContent = ""; this.hidden = false;
+    this.attrs = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "", overview: null };
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-subject": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"),
+  "#rp-last": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-subject", "#rp-turn", "#rp-tokens", "#rp-last"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+function setInterval() { return 1; }
+function clearInterval() {}
+'''
+        body = r'''
+const subjectSnap = () => ({
+  text: progressEls["#rp-subject"].textContent,
+  hidden: progressEls["#rp-subject"].hidden,
+  aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+});
+const pure = {
+  collapsed: followSubjectText("  Fix   the\tpanel subject  "),
+  empty: followSubjectText(null),
+  long: followSubjectText("x".repeat(240)),
+  match: followActiveSubject({ active: [
+    { run_id: "run_other", subject: "Other task" },
+    { run_id: "run_s1", subject: "  Panel  subject task " },
+  ] }, "run_s1"),
+  foreign: followActiveSubject({ active: [
+    { run_id: "run_other", subject: "Other task" }] }, "run_s1"),
+  missing: followActiveSubject(null, "run_s1"),
+  model: progressHeaderModel({ subject: "Ship the subject",
+    agent: "frontend", status: "running", startedMs: 0, nowMs: 0 }),
+};
+const modelText = progressHeaderText(pure.model);
+beginFollowRun({
+  id: "run_s1", agent: "frontend", status: "running",
+  subject: "  Ship   the panel subject  ",
+  started_at: "2026-01-01T00:00:00Z",
+});
+const initial = subjectSnap();
+syncFollowSubject({ active: [
+  { run_id: "run_other", subject: "Foreign task" },
+] });
+const foreign = subjectSnap();
+syncFollowSubject({ active: [
+  { run_id: "run_s1", subject: "Refreshed overview subject" },
+] });
+const synced = subjectSnap();
+applyFollowTelemetry({
+  run_id: "run_s1", status: "running", subject: "SSE frame subject",
+});
+const framed = subjectSnap();
+applyFollowTelemetry({
+  run_id: "run_other", status: "running", subject: "Bad frame subject",
+});
+const foreignFrame = subjectSnap();
+setFollowSubject("Direct subject");
+const direct = subjectSnap();
+clearFollowActivity();
+const cleared = subjectSnap();
+console.log(JSON.stringify({ pure, modelText, initial, foreign, synced,
+  framed, foreignFrame, direct, cleared }));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        pure = report["pure"]
+        self.assertEqual(pure["collapsed"], "Fix the panel subject")
+        self.assertEqual(pure["empty"], "")
+        self.assertEqual(len(pure["long"]), 200)
+        self.assertIn("…", pure["long"])
+        self.assertEqual(pure["match"], "Panel subject task")
+        self.assertEqual(pure["foreign"], "")
+        self.assertEqual(pure["missing"], "")
+        self.assertEqual(pure["model"]["subject"], "Ship the subject")
+        self.assertTrue(report["modelText"].startswith("Ship the subject · agent frontend"))
+        # beginFollowRun seeds the subject; foreign overview/SSE rows never
+        # overwrite the followed run's subject.
+        initial = report["initial"]
+        self.assertEqual(initial["text"], "Ship the panel subject")
+        self.assertFalse(initial["hidden"])
+        self.assertTrue(initial["aria"].startswith("Run progress: Ship the panel subject · "))
+        self.assertEqual(report["foreign"], initial)
+        self.assertEqual(report["synced"]["text"], "Refreshed overview subject")
+        self.assertEqual(report["framed"]["text"], "SSE frame subject")
+        self.assertEqual(report["foreignFrame"], report["framed"])
+        self.assertEqual(report["direct"]["text"], "Direct subject")
+        cleared = report["cleared"]
+        self.assertEqual(cleared["text"], "")
+        self.assertTrue(cleared["hidden"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise tool activity helpers")
+    def test_follow_tool_action_labels_and_progress_model(self):
+        body = r'''
+const toolCases = {
+  view: describeToolCall("view", { path: "/repo/src/main.js" }).action,
+  read_file: describeToolCall("read_file", { file_path: "README.md" }).action,
+  bash: describeToolCall("bash", { command: "ls -la system" }).action,
+  tests_pytest: describeToolCall("bash", { command: "pytest -q system/tests" }).action,
+  tests_unittest: describeToolCall("shell", {
+    command: "python3 -m unittest discover -s system/tests" }).action,
+  tests_npm: describeToolCall("shell", { command: "npm test -- --runInBand" }).action,
+  grep: describeToolCall("grep", { pattern: "needle", path: "src" }).action,
+  glob: describeToolCall("glob", { pattern: "**/*.py" }).action,
+  edit: describeToolCall("edit", { path: "system/a.py" }).action,
+  patch: describeToolCall("apply_patch", {
+    changes: [{ path: "changed.txt" }] }).action,
+  patch_text: describeToolCall("apply_patch", {
+    patch: "*** Update File: from-diff.txt\n@@ -1 +1 @@\n-a\n+b" }).action,
+  create: describeToolCall("create", { path: "new.py" }).action,
+  search_web: describeToolCall("web_search", { query: "panel docs" }).action,
+  fetch: describeToolCall("web_fetch", { url: "https://example.test/x" }).action,
+  skill: describeToolCall("skill", { name: "frontend-delivery" }).action,
+  list_bash: describeToolCall("list_bash", {}).action,
+  read_agent: describeToolCall("read_agent", { agent_id: "ops" }).action,
+  write_agent: describeToolCall("write_agent", {
+    agent_id: "ops", subject: "Fix the feed" }).action,
+  task: describeToolCall("task", {
+    agent_type: "explore", description: "Find usages" }).action,
+  wait: describeToolCall("wait", { agent_id: "reviewer" }).action,
+  unknown: describeToolCall("mystery_tool", { path: "/x/y" }).action,
+  unknown_no_args: describeToolCall("mystery_tool", {}).action,
+  missing_name: describeToolCall("", {}).action,
+  no_args: describeToolCall("bash", {}).action,
+};
+const longCommand = "pytest -q " + "a".repeat(180) + " --tail-marker";
+const longDescribe = describeToolCall("bash", { command: longCommand });
+const longTarget = describeToolCall("view", {
+  path: "/" + "deep/".repeat(40) + "final-file.js" });
+const ellipsis = {
+  value: middleEllipsis("prefix-" + "x".repeat(200) + "-suffix", 40),
+  short: middleEllipsis("short value", 40),
+  length: middleEllipsis("prefix-" + "x".repeat(200) + "-suffix", 40).length,
+};
+const collapse = {
+  many: collapseToolOutput("line one\nline two\nline three\nline four\n"),
+  blank: collapseToolOutput("\n\n   \n"),
+  deco: collapseToolOutput("-----\nreal summary\nother line\n"),
+};
+const model = progressHeaderModel({
+  runId: "run_1234567890abcdef", agent: "frontend", status: "running",
+  startedMs: Date.parse("2026-01-01T00:00:00Z"), endedMs: 0,
+  nowMs: Date.parse("2026-01-01T00:01:35Z"),
+  completed: 3, running: 1, failed: 0,
+  lastAction: "Running command: pytest -q",
+});
+const done = progressHeaderModel({
+  runId: "run_123", agent: "ops", status: "completed",
+  startedMs: Date.parse("2026-01-01T00:00:00Z"),
+  endedMs: Date.parse("2026-01-01T00:02:05Z"),
+  nowMs: Date.parse("2026-01-01T09:00:00Z"),
+  completed: 4, running: 0, failed: 1,
+  lastAction: "Run completed (exit 0)",
+});
+const tokenModel = progressHeaderModel({
+  runId: "run_123", agent: "frontend", status: "running",
+  startedMs: Date.parse("2026-01-01T00:00:00Z"), endedMs: 0,
+  nowMs: Date.parse("2026-01-01T00:03:00Z"),
+  completed: 2, running: 0, failed: 0,
+  lastAction: "Wrote response",
+  turn: 3, tokensTotal: 12345, lastCallTokens: 678,
+});
+const zeroModel = progressHeaderModel({
+  runId: "run_1", agent: "frontend", status: "running",
+  startedMs: 0, nowMs: 0, completed: 0, running: 0, failed: 0,
+  turn: 0, tokensTotal: 0, lastCallTokens: 0,
+});
+console.log(JSON.stringify({
+  toolCases, longDescribe, longTarget, ellipsis, collapse,
+  elapsed: [0, 59, 60, 3600, 3725].map(formatElapsedSeconds),
+  model, done, tokenModel, zeroModel,
+  modelText: progressHeaderText(model),
+  doneText: progressHeaderText(done),
+  tokenText: progressHeaderText(tokenModel),
+  zeroText: progressHeaderText(zeroModel),
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        cases = report["toolCases"]
+        self.assertEqual(cases["view"], "Reading file /repo/src/main.js")
+        self.assertEqual(cases["read_file"], "Reading file README.md")
+        self.assertEqual(cases["bash"], "Running command: ls -la system")
+        self.assertTrue(cases["tests_pytest"].startswith("Running tests: pytest -q"))
+        self.assertTrue(cases["tests_unittest"].startswith(
+            "Running tests: python3 -m unittest"))
+        self.assertTrue(cases["tests_npm"].startswith("Running tests: npm test"))
+        self.assertEqual(cases["grep"], "Searching for needle")
+        self.assertEqual(cases["glob"], "Searching files matching **/*.py")
+        self.assertEqual(cases["edit"], "Editing system/a.py")
+        self.assertEqual(cases["patch"], "Editing changed.txt")
+        self.assertEqual(cases["patch_text"], "Editing from-diff.txt")
+        self.assertEqual(cases["create"], "Creating new.py")
+        self.assertEqual(cases["search_web"], "Searching the web for panel docs")
+        self.assertEqual(cases["fetch"], "Fetching https://example.test/x")
+        self.assertEqual(cases["skill"], "Loading skill frontend-delivery")
+        self.assertEqual(cases["list_bash"], "Listing bash sessions")
+        self.assertEqual(cases["read_agent"], "Reading agent ops")
+        self.assertEqual(cases["write_agent"],
+                         "Sending message to agent ops: Fix the feed")
+        self.assertEqual(cases["task"], "Delegating to explore: Find usages")
+        self.assertEqual(cases["wait"], "Waiting for reviewer")
+        self.assertEqual(cases["unknown"], "Using mystery_tool: /x/y")
+        self.assertEqual(cases["unknown_no_args"], "Using mystery_tool")
+        self.assertEqual(cases["missing_name"], "Tool call")
+        self.assertNotEqual(cases["missing_name"], "Using tool")
+        self.assertEqual(cases["no_args"], "Running command")
+        # Long summaries keep both ends instead of a blind cut.
+        self.assertIn("…", report["longDescribe"]["summary"])
+        self.assertLessEqual(len(report["longDescribe"]["summary"]), 120)
+        self.assertTrue(report["longDescribe"]["summary"].endswith("--tail-marker"))
+        self.assertIn("…", report["longTarget"]["summary"])
+        self.assertTrue(report["longTarget"]["summary"].endswith("final-file.js"))
+        self.assertIn("…", report["ellipsis"]["value"])
+        self.assertTrue(report["ellipsis"]["value"].startswith("prefix-"))
+        self.assertTrue(report["ellipsis"]["value"].endswith("-suffix"))
+        self.assertEqual(report["ellipsis"]["length"], 40)
+        self.assertEqual(report["ellipsis"]["short"], "short value")
+        # Output collapses to the first meaningful line and a +N lines count.
+        many = report["collapse"]["many"]
+        self.assertEqual(many["preview"], "line one")
+        self.assertEqual(many["extra"], 3)
+        self.assertEqual(report["collapse"]["blank"]["preview"], "")
+        self.assertEqual(report["collapse"]["blank"]["extra"], 0)
+        self.assertEqual(report["collapse"]["deco"]["preview"], "real summary")
+        self.assertEqual(report["collapse"]["deco"]["extra"], 2)
+        self.assertEqual(report["elapsed"], ["0s", "59s", "1m 00s", "1h 00m", "1h 02m"])
+        model = report["model"]
+        self.assertEqual(model["agent"], "agent frontend")
+        self.assertEqual(model["status"], "running")
+        self.assertEqual(model["statusClass"], "running")
+        self.assertEqual(model["elapsed"], "1m 35s")
+        self.assertEqual(model["tools"], "3 tool calls · 1 running")
+        self.assertEqual(model["action"], "now: Running command: pytest -q")
+        self.assertTrue(model["active"])
+        self.assertIn("agent frontend · running · 1m 35s · 3 tool calls · 1 running",
+                      report["modelText"])
+        done = report["done"]
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["elapsed"], "2m 05s")
+        self.assertEqual(done["tools"], "4 tool calls · 1 failed")
+        self.assertEqual(done["action"], "last: Run completed (exit 0)")
+        self.assertFalse(done["active"])
+        self.assertIn("last: Run completed (exit 0)", report["doneText"])
+        # New telemetry fields are omitted, not zero-filled, without inputs.
+        for key in ("turn", "tokens", "lastCall"):
+            self.assertEqual(model[key], "")
+            self.assertEqual(done[key], "")
+        for key in ("turnNumber", "tokensTotal", "lastCallTokens"):
+            self.assertIsNone(model[key])
+            self.assertIsNone(done[key])
+        self.assertNotIn("turn ", report["modelText"])
+        self.assertNotIn("tokens ", report["modelText"])
+        self.assertNotIn("last call", report["modelText"])
+        token_model = report["tokenModel"]
+        self.assertEqual(token_model["turn"], "turn 3")
+        self.assertEqual(token_model["turnNumber"], 3)
+        self.assertEqual(token_model["tokens"], "tokens 12345 total")
+        self.assertEqual(token_model["tokensTotal"], 12345)
+        self.assertEqual(token_model["lastCall"], "last call 678")
+        self.assertEqual(token_model["lastCallTokens"], 678)
+        self.assertIn("turn 3 · tokens 12345 total · last call 678",
+                      report["tokenText"])
+        # Explicit numeric zeros are real values, not the absence of one.
+        zero = report["zeroModel"]
+        self.assertEqual(zero["turn"], "turn 0")
+        self.assertEqual(zero["tokens"], "tokens 0 total")
+        self.assertEqual(zero["lastCall"], "last call 0")
+        self.assertIn("turn 0 · tokens 0 total · last call 0", report["zeroText"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise telemetry folding")
+    def test_follow_telemetry_folds_turns_calls_and_usage(self):
+        body = r'''
+const initial = followTelemetryInit();
+const bareModel = progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+  turn: followTurnNumber(initial), tokensTotal: initial.totalTokens,
+  lastCallTokens: initial.lastCallTokens,
+});
+let state = followTelemetryEvent(initial, {
+  type: "assistant.turn_start", data: { turnId: "0" },
+});
+const afterStart = {
+  state,
+  turn: followTurnNumber(state),
+  model: progressHeaderModel({
+    agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+    turn: followTurnNumber(state), tokensTotal: state.totalTokens,
+    lastCallTokens: state.lastCallTokens,
+  }),
+};
+state = followTelemetryEvent(state, {
+  type: "assistant.message", data: { turnId: "0", outputTokens: 120 },
+});
+const afterCall = {
+  state, turn: followTurnNumber(state),
+  model: progressHeaderModel({
+    agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+    turn: followTurnNumber(state), tokensTotal: state.totalTokens,
+    lastCallTokens: state.lastCallTokens,
+  }),
+};
+state = followTelemetryEvent(state, {
+  type: "tool.execution_complete",
+  data: { turnId: "0", toolTelemetry: { metrics: { context_current_tokens: 500 } } },
+});
+const afterTool = {
+  state, turn: followTurnNumber(state),
+  model: progressHeaderModel({
+    agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+    turn: followTurnNumber(state), tokensTotal: state.totalTokens,
+    lastCallTokens: state.lastCallTokens,
+  }),
+};
+state = followTelemetryEvent(state, {
+  type: "assistant.message", data: { turnId: "1", outputTokens: 80 },
+});
+const afterSecondCall = {
+  state, turn: followTurnNumber(state),
+  model: progressHeaderModel({
+    agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+    turn: followTurnNumber(state), tokensTotal: state.totalTokens,
+    lastCallTokens: state.lastCallTokens,
+  }),
+};
+const fallbackOne = followTurnNumber(followTelemetryEvent(followTelemetryInit(), {
+  type: "assistant.turn_start", data: {},
+}));
+const fallbackTwo = followTurnNumber(
+  followTelemetryEvent(followTelemetryEvent(followTelemetryInit(), {
+    type: "assistant.turn_start", data: {},
+  }), { type: "assistant.turn_start", data: {} }));
+const withUsage = followTelemetryUsage(state, {
+  lastCallInputTokens: 700, lastCallOutputTokens: 80,
+  totalNanoAiu: 42, totalPremiumRequests: 3,
+  modelMetrics: {
+    m1: { requests: { count: 4 }, usage: { inputTokens: 1000, outputTokens: 200 } },
+    m2: { requests: { count: 2 }, usage: { inputTokens: 50, outputTokens: 5 } },
+  },
+});
+const checkpoint = followTelemetryEvent(state, {
+  type: "session.usage_checkpoint", data: { totalNanoAiu: 9, totalPremiumRequests: 2 },
+});
+console.log(JSON.stringify({
+  initial, bareModel, bareText: progressHeaderText(bareModel),
+  afterStart, afterCall, afterTool, afterSecondCall,
+  fallbackOne, fallbackTwo, withUsage, checkpoint,
+  afterStartText: progressHeaderText(afterStart.model),
+  afterCallText: progressHeaderText(afterCall.model),
+  afterToolText: progressHeaderText(afterTool.model),
+  afterSecondText: progressHeaderText(afterSecondCall.model),
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        initial = report["initial"]
+        self.assertIsNone(initial["totalTokens"])
+        self.assertIsNone(initial["lastCallTokens"])
+        self.assertEqual(report["bareModel"]["turn"], "")
+        self.assertEqual(report["bareModel"]["tokens"], "")
+        self.assertEqual(report["bareModel"]["lastCall"], "")
+        self.assertNotIn("turn", report["bareText"])
+        self.assertNotIn("tokens", report["bareText"])
+        # A turn_start with a numeric turnId is authoritative (0 -> turn 1).
+        start = report["afterStart"]
+        self.assertEqual(start["state"]["turnStarts"], 1)
+        self.assertEqual(start["state"]["turnId"], "0")
+        self.assertEqual(start["turn"], 1)
+        self.assertEqual(start["model"]["turn"], "turn 1")
+        self.assertIsNone(start["state"]["totalTokens"])
+        self.assertIn("turn 1", report["afterStartText"])
+        self.assertNotIn("tokens ", report["afterStartText"])
+        # Each assistant.message carries that call's outputTokens; without a
+        # prompt-context signal the last call still changes and the total grows.
+        call = report["afterCall"]
+        self.assertEqual(call["state"]["lastCallOutputTokens"], 120)
+        self.assertIsNone(call["state"]["lastCallInputTokens"])
+        self.assertEqual(call["state"]["lastCallTokens"], 120)
+        self.assertEqual(call["state"]["totalTokens"], 120)
+        self.assertEqual(call["state"]["requests"], 1)
+        self.assertEqual(call["model"]["turn"], "turn 1")
+        self.assertEqual(call["model"]["tokens"], "tokens 120 total")
+        self.assertEqual(call["model"]["lastCall"], "last call 120")
+        self.assertIn("tokens 120 total", report["afterCallText"])
+        self.assertIn("last call 120", report["afterCallText"])
+        # toolTelemetry prompt context feeds the next call's input estimate.
+        tool = report["afterTool"]
+        self.assertEqual(tool["state"]["contextTokens"], 500)
+        self.assertEqual(tool["state"]["totalTokens"], 120)
+        self.assertEqual(tool["state"]["lastCallTokens"], 120)
+        self.assertIn("tokens 120 total", report["afterToolText"])
+        # A later turnId is authoritative even without a second turn_start and
+        # the last call changes while the total accumulates.
+        second = report["afterSecondCall"]
+        self.assertEqual(second["state"]["turnStarts"], 1)
+        self.assertEqual(second["state"]["turnId"], "1")
+        self.assertEqual(second["turn"], 2)
+        self.assertEqual(second["state"]["lastCallTokens"], 580)
+        self.assertEqual(second["state"]["totalTokens"], 700)
+        self.assertEqual(second["state"]["requests"], 2)
+        self.assertEqual(second["model"]["turn"], "turn 2")
+        self.assertEqual(second["model"]["tokens"], "tokens 700 total")
+        self.assertEqual(second["model"]["lastCall"], "last call 580")
+        self.assertIn("turn 2 · tokens 700 total · last call 580",
+                      report["afterSecondText"])
+        # Without any turnId, count assistant.turn_start boundaries.
+        self.assertEqual(report["fallbackOne"], 1)
+        self.assertEqual(report["fallbackTwo"], 2)
+        # usage.json fields override with exact cumulative/last-call counts.
+        usage = report["withUsage"]
+        self.assertEqual(usage["lastCallTokens"], 780)
+        self.assertEqual(usage["totalTokens"], 1255)
+        self.assertEqual(usage["requests"], 6)
+        self.assertEqual(usage["nanoAiu"], 42)
+        self.assertEqual(usage["premiumRequests"], 3)
+        # session.usage_checkpoint records credits without touching tokens.
+        checkpoint = report["checkpoint"]
+        self.assertEqual(checkpoint["nanoAiu"], 9)
+        self.assertEqual(checkpoint["premiumRequests"], 2)
+        self.assertEqual(checkpoint["totalTokens"], 700)
+        self.assertEqual(checkpoint["lastCallTokens"], 580)
+
+    @unittest.skipUnless(NODE, "node is required to exercise tool row rendering")
+    def test_follow_tool_rows_escape_expand_and_collapse_output(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.title = "";
+    this.type = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  click() {
+    (this.listeners.click || []).forEach((fn) => fn({ target: this }));
+  }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_1" };
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-action": new El("div"),
+};
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+function nodeTags(root) {
+  const out = [root.tag];
+  (root.children || []).forEach((child) => out.push.apply(out, nodeTags(child)));
+  return out;
+}
+function nodeTexts(root) {
+  const out = [];
+  if (root.textContent) out.push(String(root.textContent));
+  (root.children || []).forEach((child) => out.push.apply(out, nodeTexts(child)));
+  return out;
+}
+'''
+        body = r'''
+const hostile = '<img src=x onerror="boom()"> & <script>alert(1)</script>';
+const longCommand = "pytest -q " + "a".repeat(180) + " --tail-marker";
+const row = followToolStartNode({
+  type: "tool.execution_start", seq: 1, ts: "2026-01-01T00:00:00Z",
+  data: { toolCallId: "c1", toolName: "bash", arguments: { command: longCommand } },
+});
+const head = row.children[0];
+const preview = row.children[1];
+const details = row.children[2];
+const before = {
+  cls: row.className,
+  expanded: head.attrs["aria-expanded"],
+  detailsHidden: details.hidden,
+  toggle: head.children[2].textContent,
+  action: head.children[1].textContent,
+  args: details.children[1].textContent,
+};
+head.click();
+const opened = {
+  detailsHidden: details.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: head.children[2].textContent,
+};
+head.click();
+const closed = {
+  detailsHidden: details.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: head.children[2].textContent,
+};
+const completedReturn = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 2,
+  data: { toolCallId: "c1", success: true,
+          result: { content: hostile + "\nsecond\nthird\nfourth" } },
+});
+const after = {
+  returned: completedReturn,
+  cls: row.className,
+  status: head.children[0].textContent,
+  previewHidden: preview.hidden,
+  preview: preview.children[0].textContent,
+  more: preview.children[1].textContent,
+  moreHidden: preview.children[1].hidden,
+  result: details.children[3].textContent,
+  tags: nodeTags(row),
+  texts: nodeTexts(row),
+  args: details.children[1].textContent,
+};
+const failRow = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 3,
+  data: { toolCallId: "c9", toolName: "edit", success: false,
+          error: { code: "failure", message: "Path already exists" } },
+});
+const failed = {
+  cls: failRow.className,
+  status: failRow.children[0].children[0].textContent,
+  action: failRow.children[0].children[1].textContent,
+  preview: failRow.children[1].children[0].textContent,
+  moreHidden: failRow.children[1].children[1].hidden,
+  result: failRow.children[2].children[3].textContent,
+  tags: nodeTags(failRow),
+};
+const thinking = followThinkingNode({
+  type: "assistant.reasoning", data: { content: hostile + "\nwhy" },
+});
+const thinkHead = thinking.children[0];
+const thinkBody = thinking.children[1];
+const think = {
+  cls: thinking.className,
+  hidden: thinkBody.hidden,
+  expanded: thinkHead.attrs["aria-expanded"],
+  label: thinkHead.children[0].textContent,
+  preview: thinkHead.children[1].textContent,
+  toggle: thinkHead.children[2].textContent,
+  body: thinkBody.textContent,
+  tags: nodeTags(thinking),
+};
+console.log(JSON.stringify({ before, opened, closed, after, failed, think }));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        before = report["before"]
+        self.assertEqual(before["cls"], "ev tool running")
+        self.assertEqual(before["expanded"], "false")
+        self.assertTrue(before["detailsHidden"])
+        self.assertEqual(before["toggle"], "details")
+        self.assertTrue(before["action"].startswith("Running tests: pytest -q"))
+        self.assertIn("…", before["action"])
+        self.assertTrue(before["action"].endswith("--tail-marker"))
+        # Expand/collapse is explicit and never loses the full command.
+        long_command = "pytest -q " + "a" * 180 + " --tail-marker"
+        self.assertIn(long_command, before["args"])
+        self.assertEqual(json.loads(before["args"])["command"], long_command)
+        self.assertFalse(report["opened"]["detailsHidden"])
+        self.assertEqual(report["opened"]["expanded"], "true")
+        self.assertEqual(report["opened"]["toggle"], "hide")
+        self.assertTrue(report["closed"]["detailsHidden"])
+        self.assertEqual(report["closed"]["expanded"], "false")
+        self.assertEqual(report["closed"]["toggle"], "details")
+        # Completion updates the same row; no extra node is appended.
+        after = report["after"]
+        self.assertIsNone(after["returned"])
+        self.assertEqual(after["cls"], "ev tool ok")
+        self.assertEqual(after["status"], "✓")
+        self.assertFalse(after["previewHidden"])
+        self.assertIn("<img src=x", after["preview"])
+        self.assertIn("<script>", after["preview"])
+        self.assertEqual(after["more"], "+3 lines")
+        self.assertFalse(after["moreHidden"])
+        hostile = '<img src=x onerror="boom()"> & <script>alert(1)</script>'
+        self.assertEqual(after["result"], hostile + "\nsecond\nthird\nfourth")
+        self.assertEqual(set(after["tags"]), {"div", "button", "span", "pre"})
+        self.assertNotIn("img", after["tags"])
+        self.assertNotIn("script", after["tags"])
+        self.assertTrue(any("<img src=x" in text and "<script>" in text
+                            for text in after["texts"]))
+        failed = report["failed"]
+        self.assertEqual(failed["cls"], "ev tool bad")
+        self.assertEqual(failed["status"], "✗")
+        self.assertEqual(failed["action"], "Editing file")
+        self.assertIn("Path already exists", failed["preview"])
+        self.assertTrue(failed["moreHidden"])
+        self.assertIn("Path already exists", failed["result"])
+        self.assertEqual(set(failed["tags"]), {"div", "button", "span", "pre"})
+        think = report["think"]
+        self.assertEqual(think["cls"], "ev thinking")
+        self.assertTrue(think["hidden"])
+        self.assertEqual(think["expanded"], "false")
+        self.assertEqual(think["label"], "thinking")
+        self.assertEqual(think["preview"], hostile + " why")
+        self.assertEqual(think["toggle"], "details")
+        self.assertEqual(think["body"], hostile + "\nwhy")
+        self.assertEqual(set(think["tags"]), {"div", "span", "button"})
+
+    @unittest.skipUnless(NODE, "node is required to exercise tool row rendering")
+    def test_follow_tool_completion_without_start_and_empty_arguments(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.title = "";
+    this.type = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+}
+const document = { createElement: (tag) => new El(tag) };
+'''
+        body = r'''
+const orphan = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 1,
+  data: { toolCallId: "orphan-1", success: true, result: { content: "done" } },
+});
+const listBashComplete = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 2,
+  data: { toolCallId: "lb-1", toolName: "list_bash", success: true,
+          result: { content: "" } },
+});
+const listStart = followToolStartNode({
+  type: "tool.execution_start", seq: 3,
+  data: { toolCallId: "lb-2", toolName: "list_bash", arguments: {} },
+});
+const matched = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 4,
+  data: { toolCallId: "lb-2", success: true, result: { content: "" } },
+});
+const duplicate = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 5,
+  data: { toolCallId: "lb-2", success: true, result: { content: "again" } },
+});
+const unknown = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 6,
+  data: { toolCallId: "u-1", toolName: "mystery_tool", success: true,
+          arguments: { path: "/x/y" }, result: { content: "" } },
+});
+const row = (el) => ({
+  action: el.children[0].children[1].textContent,
+  args: el.children[2].children[1].textContent,
+  status: el.children[0].children[0].textContent,
+});
+console.log(JSON.stringify({
+  orphan: row(orphan),
+  listBashComplete: row(listBashComplete),
+  listStart: row(listStart),
+  matchedReturned: matched,
+  duplicateReturned: duplicate,
+  unknown: row(unknown),
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        # A completion with no start row, no toolName and no arguments (the
+        # live payload shape) must not fall back to generic "Using tool".
+        orphan = report["orphan"]
+        self.assertEqual(orphan["action"], "Tool call")
+        self.assertNotEqual(orphan["action"], "Using tool")
+        self.assertEqual(orphan["args"], "(no arguments)")
+        # list_bash carries {} arguments; expand shows explicit empty state.
+        lb = report["listBashComplete"]
+        self.assertEqual(lb["action"], "Listing bash sessions")
+        self.assertEqual(lb["args"], "(no arguments)")
+        start = report["listStart"]
+        self.assertEqual(start["action"], "Listing bash sessions")
+        self.assertEqual(start["args"], "(no arguments)")
+        self.assertNotIn("{}", start["args"])
+        # Matching completion without toolName updates the start row in place;
+        # a duplicate completion does not append a fresh generic row.
+        self.assertIsNone(report["matchedReturned"])
+        self.assertIsNone(report["duplicateReturned"])
+        self.assertEqual(start["status"], "✓")
+        self.assertEqual(start["action"], "Listing bash sessions")
+        # Unknown tools still name the raw tool.
+        unknown = report["unknown"]
+        self.assertEqual(unknown["action"], "Using mystery_tool: /x/y")
+        self.assertIn("/x/y", unknown["args"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise thinking disclosure")
+    def test_follow_thinking_blocks_are_collapsible_and_stream_in_place(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.title = "";
+    this.type = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  click() {
+    (this.listeners.click || []).forEach((fn) => fn({ target: this }));
+  }
+}
+const document = { createElement: (tag) => new El(tag) };
+function nodeTags(root) {
+  const out = [root.tag];
+  (root.children || []).forEach((child) => out.push.apply(out, nodeTags(child)));
+  return out;
+}
+'''
+        body = r'''
+const hostile = '<img src=x onerror="boom()"> & <script>alert(1)</script>';
+const first = followThinkingNode({
+  type: "assistant.thought_delta", seq: 1,
+  data: { content: hostile + "\nfirst thought" },
+});
+const head = first.children[0];
+const nodeBody = first.children[1];
+const collapsed = {
+  cls: first.className,
+  headTag: head.tag,
+  expanded: head.attrs["aria-expanded"],
+  bodyRole: nodeBody.attrs.role,
+  hidden: nodeBody.hidden,
+  label: head.children[0].textContent,
+  preview: head.children[1].textContent,
+  toggle: head.children[2].textContent,
+  body: nodeBody.textContent,
+  tags: nodeTags(first),
+};
+head.click();
+const expanded = {
+  hidden: nodeBody.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: head.children[2].textContent,
+};
+const second = followThinkingNode({
+  type: "assistant.thought_delta", seq: 2, data: { content: "\nsecond delta" },
+});
+const streamedOpen = {
+  same: second === first,
+  hidden: nodeBody.hidden,
+  expanded: head.attrs["aria-expanded"],
+  preview: head.children[1].textContent,
+  body: nodeBody.textContent,
+};
+head.click();
+const third = followThinkingNode({
+  type: "assistant.thought_delta", seq: 3, data: { content: "\nthird delta" },
+});
+const streamedClosed = {
+  same: third === first,
+  hidden: nodeBody.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: head.children[2].textContent,
+  preview: head.children[1].textContent,
+  body: nodeBody.textContent,
+};
+const nonStream = followThinkingNode({
+  type: "assistant.reasoning", seq: 4, data: { content: "final\nreasoning" },
+});
+const finalBlock = {
+  separate: nonStream !== first,
+  hidden: nonStream.children[1].hidden,
+  preview: nonStream.children[0].children[1].textContent,
+  body: nonStream.children[1].textContent,
+};
+console.log(JSON.stringify({ collapsed, expanded, streamedOpen, streamedClosed, finalBlock }));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        hostile = '<img src=x onerror="boom()"> & <script>alert(1)</script>'
+        collapsed = report["collapsed"]
+        self.assertEqual(collapsed["cls"], "ev thinking")
+        self.assertEqual(collapsed["headTag"], "button")
+        self.assertEqual(collapsed["expanded"], "false")
+        self.assertEqual(collapsed["bodyRole"], "region")
+        self.assertTrue(collapsed["hidden"])
+        self.assertEqual(collapsed["label"], "thinking")
+        self.assertEqual(collapsed["preview"], hostile + " first thought")
+        self.assertEqual(collapsed["toggle"], "details")
+        self.assertEqual(collapsed["body"], hostile + "\nfirst thought")
+        self.assertEqual(set(collapsed["tags"]), {"div", "span", "button"})
+        self.assertNotIn("img", collapsed["tags"])
+        self.assertNotIn("script", collapsed["tags"])
+        expanded = report["expanded"]
+        self.assertFalse(expanded["hidden"])
+        self.assertEqual(expanded["expanded"], "true")
+        self.assertEqual(expanded["toggle"], "hide")
+        streamed_open = report["streamedOpen"]
+        self.assertTrue(streamed_open["same"])
+        self.assertFalse(streamed_open["hidden"])
+        self.assertEqual(streamed_open["expanded"], "true")
+        self.assertEqual(streamed_open["body"], hostile + "\nfirst thoughtsecond delta")
+        self.assertEqual(streamed_open["preview"], hostile + " first thoughtsecond delta")
+        streamed_closed = report["streamedClosed"]
+        self.assertTrue(streamed_closed["same"])
+        self.assertTrue(streamed_closed["hidden"])
+        self.assertEqual(streamed_closed["expanded"], "false")
+        self.assertEqual(streamed_closed["toggle"], "details")
+        self.assertEqual(streamed_closed["body"], hostile + "\nfirst thoughtsecond deltathird delta")
+        self.assertEqual(streamed_closed["preview"], hostile + " first thoughtsecond deltathird delta")
+        final = report["finalBlock"]
+        self.assertTrue(final["separate"])
+        self.assertTrue(final["hidden"])
+        self.assertEqual(final["preview"], "final reasoning")
+        self.assertEqual(final["body"], "final\nreasoning")
+
+    @unittest.skipUnless(NODE, "node is required to exercise live progress header")
+    def test_follow_progress_header_updates_live_from_events(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  click() { (this.listeners.click || []).forEach((fn) => fn(this)); }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_1" };
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"),
+  "#rp-last": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+'''
+        body = r'''
+const base = Date.parse("2026-01-01T00:00:00Z");
+Date.now = () => base + 95000;
+const snap = () => ({
+  hidden: progressEls["#run-progress"].hidden,
+  aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+  agent: progressEls["#rp-agent"].textContent,
+  status: progressEls["#rp-status"].textContent,
+  statusCls: progressEls["#rp-status"].className,
+  elapsed: progressEls["#rp-elapsed"].textContent,
+  turn: progressEls["#rp-turn"].textContent,
+  turnHidden: progressEls["#rp-turn"].hidden,
+  tokens: progressEls["#rp-tokens"].textContent,
+  tokensHidden: progressEls["#rp-tokens"].hidden,
+  last: progressEls["#rp-last"].textContent,
+  lastHidden: progressEls["#rp-last"].hidden,
+  tools: progressEls["#rp-tools"].textContent,
+  action: progressEls["#rp-action"].textContent,
+  timers: Object.keys(__timers).length,
+});
+beginFollowRun({
+  id: "run_abcdef123456", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z",
+});
+const initial = snap();
+noteFollowEvent({
+  type: "assistant.turn_start", ts: "2026-01-01T00:00:00Z",
+  data: { turnId: "0" },
+});
+const turnStart = snap();
+noteFollowEvent({
+  type: "user.message", ts: "2026-01-01T00:00:01Z",
+  data: { content: "do the thing" },
+});
+noteFollowEvent({
+  type: "assistant.message", ts: "2026-01-01T00:00:01Z",
+  data: { turnId: "0", content: "working", outputTokens: 120 },
+});
+const callOne = snap();
+noteFollowEvent({
+  type: "tool.execution_start", ts: "2026-01-01T00:00:02Z",
+  data: { toolCallId: "c1", toolName: "bash",
+          arguments: { command: "pytest -q system/tests" } },
+});
+const running = snap();
+noteFollowEvent({
+  type: "tool.execution_complete", ts: "2026-01-01T00:00:10Z",
+  data: { toolCallId: "c1", success: true, result: { content: "ok" },
+          toolTelemetry: { metrics: { context_current_tokens: 500 } } },
+});
+const toolDone = snap();
+noteFollowEvent({
+  type: "tool.execution_start", ts: "2026-01-01T00:00:11Z",
+  data: { toolCallId: "c2", toolName: "view", arguments: { path: "a.py" } },
+});
+noteFollowEvent({
+  type: "tool.execution_complete", ts: "2026-01-01T00:00:12Z",
+  data: { toolCallId: "c2", success: false,
+          error: { code: "failure", message: "missing file" } },
+});
+const toolFailed = snap();
+noteFollowEvent({
+  type: "assistant.message", ts: "2026-01-01T00:00:13Z",
+  data: { turnId: "1", content: "done", outputTokens: 80 },
+});
+const callTwo = snap();
+noteFollowEvent({
+  type: "result", ts: "2026-01-01T00:02:00Z", data: { exitCode: 0 },
+});
+const finished = snap();
+clearFollowActivity();
+const cleared = snap();
+console.log(JSON.stringify({
+  initial, turnStart, callOne, running, toolDone, toolFailed, callTwo, finished, cleared,
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        initial = report["initial"]
+        self.assertFalse(initial["hidden"])
+        self.assertEqual(initial["agent"], "agent frontend")
+        self.assertEqual(initial["status"], "running")
+        self.assertIn("running", initial["statusCls"])
+        self.assertEqual(initial["elapsed"], "1m 35s")
+        self.assertEqual(initial["tools"], "0 tool calls")
+        self.assertEqual(initial["action"], "waiting for activity…")
+        self.assertIn("Run progress: agent frontend · running · 1m 35s · 0 tool calls",
+                      initial["aria"])
+        self.assertEqual(initial["timers"], 1)
+        # No fabricated zeros: telemetry stays empty and hidden until events.
+        for key in ("turn", "tokens", "last"):
+            self.assertEqual(initial[key], "")
+        for key in ("turnHidden", "tokensHidden", "lastHidden"):
+            self.assertTrue(initial[key])
+        turn_start = report["turnStart"]
+        self.assertEqual(turn_start["turn"], "turn 1")
+        self.assertFalse(turn_start["turnHidden"])
+        self.assertTrue(turn_start["tokensHidden"])
+        self.assertTrue(turn_start["lastHidden"])
+        self.assertIn("turn 1", turn_start["aria"])
+        call_one = report["callOne"]
+        self.assertEqual(call_one["turn"], "turn 1")
+        self.assertEqual(call_one["tokens"], "tokens 120 total")
+        self.assertEqual(call_one["last"], "last call 120")
+        self.assertFalse(call_one["tokensHidden"])
+        self.assertFalse(call_one["lastHidden"])
+        self.assertIn("turn 1 · tokens 120 total · last call 120", call_one["aria"])
+        running = report["running"]
+        self.assertEqual(running["tools"], "0 tool calls · 1 running")
+        self.assertEqual(running["action"], "now: Running tests: pytest -q system/tests")
+        self.assertEqual(running["tokens"], "tokens 120 total")
+        self.assertEqual(running["last"], "last call 120")
+        tool_done = report["toolDone"]
+        self.assertEqual(tool_done["tools"], "1 tool call")
+        self.assertEqual(tool_done["action"],
+                         "last: Completed: Running tests: pytest -q system/tests")
+        self.assertEqual(tool_done["tokens"], "tokens 120 total")
+        self.assertEqual(tool_done["last"], "last call 120")
+        tool_failed = report["toolFailed"]
+        self.assertEqual(tool_failed["tools"], "2 tool calls · 1 failed")
+        self.assertEqual(tool_failed["action"], "last: Failed: Reading file a.py")
+        call_two = report["callTwo"]
+        self.assertEqual(call_two["turn"], "turn 2")
+        self.assertEqual(call_two["tokens"], "tokens 700 total")
+        self.assertEqual(call_two["last"], "last call 580")
+        self.assertIn("turn 2 · tokens 700 total · last call 580", call_two["aria"])
+        finished = report["finished"]
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["statusCls"], "rp-status completed")
+        self.assertEqual(finished["elapsed"], "2m 00s")
+        self.assertEqual(finished["action"], "last: Run completed (exit 0)")
+        self.assertEqual(finished["timers"], 0)
+        self.assertEqual(finished["tokens"], "tokens 700 total")
+        self.assertEqual(finished["last"], "last call 580")
+        cleared = report["cleared"]
+        self.assertTrue(cleared["hidden"])
+        self.assertEqual(cleared["timers"], 0)
+        for key in ("turn", "tokens", "last"):
+            self.assertEqual(cleared[key], "")
+        for key in ("turnHidden", "tokensHidden", "lastHidden"):
+            self.assertTrue(cleared[key])
+
+    @unittest.skipUnless(NODE, "node is required to exercise server telemetry folding")
+    def test_follow_telemetry_prefers_server_snapshot_over_client_folding(self):
+        # PR #1642 contract: run payloads and SSE usage frames carry turns,
+        # turn_id and usage{running_total,last_call,last_call_input,
+        # last_call_output,requests,...}. The server snapshot wins over the
+        # event-folded estimate; zeros never fabricate or erase a real count.
+        body = r'''
+const initial = followTelemetryInit();
+const folded = followTelemetryEvent(followTelemetryEvent(initial, {
+  type: "assistant.turn_start", data: { turnId: "2" },
+}), { type: "assistant.message", data: { turnId: "2", outputTokens: 100 } });
+const empty = followTelemetryRun(folded, {
+  turns: 0, turn_id: null,
+  usage: { running_total: 0, last_call: 0, last_call_input: 0,
+           last_call_output: 0, requests: 0 },
+});
+const snapshot = followTelemetryRun(folded, {
+  turns: 27, turn_id: "26",
+  usage: { running_total: 4321940, last_call: 120278,
+           last_call_input: 119870, last_call_output: 408, requests: 37,
+           lastCallInputTokens: 119870, lastCallOutputTokens: 408,
+           totalUserRequests: 3, totalNanoAiu: 42, totalPremiumRequests: 3,
+           modelMetrics: { m1: { requests: { count: 4 },
+             usage: { inputTokens: 1000, outputTokens: 200 } } } },
+});
+const noLast = followTelemetryUsage(folded, {
+  running_total: 2000, last_call: 0, last_call_input: 0,
+  last_call_output: 0, requests: 5,
+});
+const camel = followTelemetryUsage(initial, {
+  lastCallInputTokens: 700, lastCallOutputTokens: 80,
+  modelMetrics: { m1: { requests: { count: 4 },
+    usage: { inputTokens: 1000, outputTokens: 200 } } },
+});
+const idOnly = followTelemetryRun(initial, {
+  turns: 0, turn_id: "4", usage: null,
+});
+const model = (t) => progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+  turn: followTurnNumber(t), tokensTotal: t.totalTokens,
+  lastCallTokens: t.lastCallTokens,
+});
+console.log(JSON.stringify({
+  foldedTurn: followTurnNumber(folded), empty, emptyModel: model(empty),
+  snapshot, snapshotTurn: followTurnNumber(snapshot),
+  snapshotModel: model(snapshot), noLast, camel,
+  idOnlyTurn: followTurnNumber(idOnly), bareTurn: followTurnNumber(initial),
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        self.assertEqual(report["foldedTurn"], 3)
+        self.assertEqual(report["bareTurn"], None)
+        # A zeroed server snapshot leaves the live event estimate in place.
+        empty = report["empty"]
+        self.assertEqual(empty["totalTokens"], 100)
+        self.assertEqual(empty["lastCallTokens"], 100)
+        self.assertEqual(report["emptyModel"]["turn"], "turn 3")
+        self.assertEqual(report["emptyModel"]["tokens"], "tokens 100 total")
+        self.assertEqual(report["emptyModel"]["lastCall"], "last call 100")
+        # snake_case running_total/last_call/requests are canonical and beat
+        # camelCase/modelMetrics totals carried alongside them.
+        snapshot = report["snapshot"]
+        self.assertEqual(snapshot["totalTokens"], 4321940)
+        self.assertEqual(snapshot["lastCallTokens"], 120278)
+        self.assertEqual(snapshot["lastCallInputTokens"], 119870)
+        self.assertEqual(snapshot["lastCallOutputTokens"], 408)
+        self.assertEqual(snapshot["requests"], 37)
+        self.assertEqual(snapshot["nanoAiu"], 42)
+        self.assertEqual(snapshot["premiumRequests"], 3)
+        self.assertEqual(snapshot["turns"], 27)
+        self.assertEqual(snapshot["turnId"], "26")
+        self.assertEqual(report["snapshotTurn"], 27)
+        self.assertEqual(report["snapshotModel"]["turn"], "turn 27")
+        self.assertEqual(report["snapshotModel"]["tokens"],
+                         "tokens 4321940 total")
+        self.assertEqual(report["snapshotModel"]["lastCall"],
+                         "last call 120278")
+        # Totals without a last-call snapshot keep the prior last-call count.
+        no_last = report["noLast"]
+        self.assertEqual(no_last["totalTokens"], 2000)
+        self.assertEqual(no_last["lastCallTokens"], 100)
+        self.assertEqual(no_last["requests"], 5)
+        # Older camelCase usage.json payloads still fold modelMetrics counts.
+        camel = report["camel"]
+        self.assertEqual(camel["totalTokens"], 1200)
+        self.assertEqual(camel["lastCallTokens"], 780)
+        self.assertEqual(camel["requests"], 4)
+        # Without a turns count a numeric turn_id is still authoritative.
+        self.assertEqual(report["idOnlyTurn"], 5)
+
+    @unittest.skipUnless(NODE, "node is required to exercise live server telemetry")
+    def test_follow_header_applies_server_usage_frame_without_reload(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_live" };
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"),
+  "#rp-last": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+'''
+        body = r'''
+const base = Date.parse("2026-01-01T00:00:00Z");
+Date.now = () => base + 5000;
+const snap = () => ({
+  turn: progressEls["#rp-turn"].textContent,
+  turnHidden: progressEls["#rp-turn"].hidden,
+  tokens: progressEls["#rp-tokens"].textContent,
+  tokensHidden: progressEls["#rp-tokens"].hidden,
+  last: progressEls["#rp-last"].textContent,
+  lastHidden: progressEls["#rp-last"].hidden,
+  aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+  timers: Object.keys(__timers).length,
+});
+beginFollowRun({
+  id: "run_live", agent: "ops", status: "running",
+  started_at: "2026-01-01T00:00:00Z",
+});
+const initial = snap();
+applyFollowTelemetry({
+  run_id: "run_live", status: "running", turns: 4, turn_id: "3",
+  usage: { running_total: 10500, last_call: 1280, last_call_input: 1200,
+           last_call_output: 80, requests: 4 },
+});
+const opened = snap();
+applyFollowTelemetry({
+  run_id: "run_other", status: "running", turns: 9, turn_id: "8",
+  usage: { running_total: 99999, last_call: 9999 },
+});
+const foreign = snap();
+applyFollowTelemetry({
+  run_id: "run_live", status: "running", turns: 5, turn_id: "4",
+  usage: { running_total: 21120, last_call: 2620, last_call_input: 2500,
+           last_call_output: 120, requests: 5 },
+});
+const live = snap();
+applyFollowTelemetry(null);
+const junk = snap();
+applyFollowTelemetry({
+  run_id: "run_live", status: "completed", turns: 6, turn_id: "5",
+  usage: { running_total: 30000, last_call: 4000, last_call_input: 3900,
+           last_call_output: 100, requests: 7 },
+});
+const done = snap();
+console.log(JSON.stringify({ initial, opened, foreign, live, junk, done }));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        initial = report["initial"]
+        for key in ("turn", "tokens", "last"):
+            self.assertEqual(initial[key], "")
+        for key in ("turnHidden", "tokensHidden", "lastHidden"):
+            self.assertTrue(initial[key])
+        self.assertEqual(initial["timers"], 1)
+        # The first usage frame paints turn, running total and last call.
+        opened = report["opened"]
+        self.assertEqual(opened["turn"], "turn 4")
+        self.assertFalse(opened["turnHidden"])
+        self.assertEqual(opened["tokens"], "tokens 10500 total")
+        self.assertFalse(opened["tokensHidden"])
+        self.assertEqual(opened["last"], "last call 1280")
+        self.assertFalse(opened["lastHidden"])
+        self.assertIn("turn 4 · tokens 10500 total · last call 1280", opened["aria"])
+        # A frame for a different run cannot overwrite the followed run.
+        self.assertEqual(report["foreign"], opened)
+        # A later frame changes the last call while the total accumulates.
+        live = report["live"]
+        self.assertEqual(live["turn"], "turn 5")
+        self.assertEqual(live["tokens"], "tokens 21120 total")
+        self.assertEqual(live["last"], "last call 2620")
+        self.assertIn("turn 5 · tokens 21120 total · last call 2620", live["aria"])
+        self.assertEqual(report["junk"], live)
+        # A terminal status on the frame finishes the header and stops the clock.
+        done = report["done"]
+        self.assertEqual(done["turn"], "turn 6")
+        self.assertEqual(done["tokens"], "tokens 30000 total")
+        self.assertEqual(done["last"], "last call 4000")
+        self.assertEqual(done["timers"], 0)
+
+    @unittest.skipUnless(NODE, "node is required to exercise stream telemetry wiring")
+    def test_follow_panel_wires_server_usage_route_and_sse_usage_frame(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "", lastSeq: 0 };
+const TOKEN = "";
+const runTiming = {
+  enabled: true, duration_ms: 123456.7, model_wait_ms: 61000.2,
+  tool_ms: 42000.4,
+  phases: {
+    prompt_assembly: { duration_ms: 1200 },
+    model_wait: { duration_ms: 61000.2, calls: 5, failures: 0 },
+    tool_execution: { duration_ms: 42000.4, calls: 9 },
+    verify: { duration_ms: 3000, commands: 1, failed: 0 },
+    settle: { duration_ms: 250 },
+  },
+  turns: [
+    { turn_id: "3", duration_ms: null, model_wait_ms: 2500.5, model_calls: 1,
+      tool_ms: 750, tool_calls: 1 },
+  ],
+};
+const topTiming = {
+  enabled: true, duration_ms: 5000, model_wait_ms: 3000, tool_ms: 2000,
+  phases: { model_wait: { duration_ms: 3000 },
+            tool_execution: { duration_ms: 2000 } },
+  turns: [{ turn_id: "1", duration_ms: 5000, model_wait_ms: 3000,
+            tool_ms: 2000, tool_calls: 1 }],
+};
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"),
+  "#rp-last": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-timing": new El("div"),
+  "#rp-api": new El("span"),
+  "#rp-tooltime": new El("span"),
+  "#rp-turntiming": new El("span"),
+  "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const transcriptEl = new El("div");
+transcriptEl.classList = { removed: [], remove(c) { this.removed.push(c); } };
+const $ = (sel) => (sel === "#transcript" ? transcriptEl : progressEls[sel] || null);
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+function loadOverview() {}
+const calls = [];
+const plainUsage = { running_total: 5000, last_call: 900, last_call_input: 850,
+                     last_call_output: 50, requests: 2 };
+const runs = {
+  run_live: { id: "run_live", status: "running", turns: 4, turn_id: "3",
+    timing: runTiming,
+    usage: { running_total: 10500, last_call: 1280, last_call_input: 1200,
+             last_call_output: 80, requests: 4 } },
+  run_plain: { id: "run_plain", status: "completed", turns: 2, turn_id: "1" },
+  run_none: { id: "run_none", status: "running", turns: 1, turn_id: "0" },
+};
+async function api(path) {
+  calls.push(path);
+  let m = path.match(/^\/api\/runs\/([^/]+)\/events\?after=0$/);
+  if (m) return { run: runs[m[1]], events: [],
+                  timing: m[1] === "run_plain" ? topTiming : undefined };
+  m = path.match(/^\/api\/runs\/([^/]+)\/usage$/);
+  if (m && m[1] === "run_plain") return plainUsage;
+  if (m && m[1] === "run_none") throw new Error("404 not found");
+  throw new Error("unexpected " + path);
+}
+let appendEvents = (events) => { events.forEach(noteFollowEvent); };
+const streams = [];
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = {};
+    this.closed = false;
+    streams.push(this);
+  }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  emit(type, data) {
+    if (type === "message") {
+      if (this.onmessage) this.onmessage({ data });
+      return;
+    }
+    (this.listeners[type] || []).forEach((fn) => fn({ data }));
+  }
+  close() { this.closed = true; }
+}
+const EventSource = FakeEventSource;
+''' + self._block("async function loadEvents", "async function openMessage") + "\n"
+        body = r'''
+(async () => {
+  const snap = () => ({
+    turn: progressEls["#rp-turn"].textContent,
+    turnHidden: progressEls["#rp-turn"].hidden,
+    tokens: progressEls["#rp-tokens"].textContent,
+    tokensHidden: progressEls["#rp-tokens"].hidden,
+    last: progressEls["#rp-last"].textContent,
+    lastHidden: progressEls["#rp-last"].hidden,
+    api: progressEls["#rp-api"].textContent,
+    apiHidden: progressEls["#rp-api"].hidden,
+    tooltime: progressEls["#rp-tooltime"].textContent,
+    turntiming: progressEls["#rp-turntiming"].textContent,
+    phases: progressEls["#rp-phases"].textContent,
+    phasesHidden: progressEls["#rp-phases"].hidden,
+    timingHidden: progressEls["#rp-timing"].hidden,
+    status: progressEls["#rp-status"].textContent,
+    aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+    runId: followActivity.runId,
+  });
+  state.runId = "run_live";
+  await loadEvents("run_live");
+  const loaded = snap();
+  const loadCalls = calls.slice();
+  startStream("run_live");
+  const es = streams[streams.length - 1];
+  const streamUrl = es.url;
+  es.emit("usage", JSON.stringify({
+    run_id: "run_live", status: "running", turns: 5, turn_id: "4",
+    usage: { running_total: 21120, last_call: 2620, last_call_input: 2500,
+             last_call_output: 120, requests: 5 },
+    timing: {
+      enabled: true, duration_ms: 130000, model_wait_ms: 62000, tool_ms: 43000,
+      phases: { prompt_assembly: { duration_ms: 1500 },
+                model_wait: { duration_ms: 62000 },
+                tool_execution: { duration_ms: 43000 },
+                verify: { duration_ms: 0 },
+                settle: { duration_ms: 500 } },
+      turns: [{ turn_id: "4", model_wait_ms: 3100, tool_ms: 850,
+                tool_calls: 2 }],
+    },
+  }));
+  const live = snap();
+  es.emit("usage", JSON.stringify({
+    run_id: "run_other", status: "running", turns: 99, turn_id: "98",
+    usage: { running_total: 99999, last_call: 9999 },
+    timing: { enabled: true, model_wait_ms: 99999, tool_ms: 99999 },
+  }));
+  const foreign = snap();
+  let batchSeen = null;
+  appendEvents = (batch) => { batchSeen = batch; };
+  es.emit("message", JSON.stringify([{ seq: 7, type: "assistant.message" }]));
+  const batchOut = batchSeen;
+  const plainStart = calls.length;
+  state.runId = "run_plain";
+  await loadEvents("run_plain");
+  const fallback = snap();
+  const fallbackCalls = calls.slice(plainStart);
+  state.runId = "run_none";
+  await loadEvents("run_none");
+  const missing = snap();
+  console.log(JSON.stringify({ loaded, loadCalls, streamUrl, live, foreign,
+    batchSeen: batchOut, fallback, fallbackCalls, missing }));
+})();
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        loaded = report["loaded"]
+        self.assertEqual(loaded["runId"], "run_live")
+        self.assertEqual(loaded["turn"], "turn 4")
+        self.assertEqual(loaded["tokens"], "tokens 10500 total")
+        self.assertEqual(loaded["last"], "last call 1280")
+        self.assertEqual(loaded["status"], "running")
+        self.assertEqual(loaded["api"], "api wait 1m 01s")
+        self.assertEqual(loaded["tooltime"], "tool time 42s")
+        self.assertEqual(loaded["turntiming"], "this turn: api wait 2.5s · tools 750ms")
+        self.assertIn("phases: prompt 1.2s · model 1m 01s · tools 42s · verify 3s · settle 250ms",
+                      loaded["phases"])
+        self.assertIn("turn 4 · tokens 10500 total · last call 1280", loaded["aria"])
+        # The run payload already had usage, so no second /usage request.
+        self.assertEqual(report["loadCalls"], ["/api/runs/run_live/events?after=0"])
+        self.assertEqual(report["streamUrl"], "/api/runs/run_live/stream?after=0")
+        # The named SSE usage frame updates the header live without reload.
+        live = report["live"]
+        self.assertEqual(live["turn"], "turn 5")
+        self.assertEqual(live["tokens"], "tokens 21120 total")
+        self.assertEqual(live["last"], "last call 2620")
+        self.assertEqual(live["api"], "api wait 1m 02s")
+        self.assertEqual(live["tooltime"], "tool time 43s")
+        self.assertEqual(live["turntiming"], "this turn: api wait 3.1s · tools 850ms")
+        self.assertIn("verify 0ms · settle 500ms", live["phases"])
+        self.assertEqual(report["foreign"], live)
+        # The default onmessage event batch is unchanged.
+        self.assertEqual(report["batchSeen"], [{"seq": 7, "type": "assistant.message"}])
+        # Payload without usage falls back to GET /api/runs/<id>/usage.
+        fallback = report["fallback"]
+        self.assertEqual(report["fallbackCalls"],
+                         ["/api/runs/run_plain/events?after=0",
+                          "/api/runs/run_plain/usage"])
+        self.assertEqual(fallback["runId"], "run_plain")
+        self.assertEqual(fallback["turn"], "turn 2")
+        self.assertEqual(fallback["tokens"], "tokens 5000 total")
+        self.assertEqual(fallback["last"], "last call 900")
+        self.assertEqual(fallback["status"], "completed")
+        # Top-level timing on the events response seeds the header too.
+        self.assertEqual(fallback["api"], "api wait 3s")
+        self.assertEqual(fallback["tooltime"], "tool time 2s")
+        self.assertEqual(fallback["turntiming"], "this turn: api wait 3s · tools 2s")
+        self.assertIn("model 3s · tools 2s", fallback["phases"])
+        # A missing /usage route still paints the turn from the run payload.
+        missing = report["missing"]
+        self.assertEqual(missing["runId"], "run_none")
+        self.assertEqual(missing["turn"], "turn 1")
+        self.assertTrue(missing["tokensHidden"])
+        self.assertTrue(missing["lastHidden"])
+        # Without timing anywhere the timing rows stay hidden.
+        self.assertTrue(missing["timingHidden"])
+        self.assertEqual(missing["api"], "")
+
+    @unittest.skipUnless(NODE, "node is required to exercise timing telemetry folding")
+    def test_follow_timing_folds_phases_turns_and_api_wait(self):
+        body = r'''
+const raw = {
+  enabled: true, duration_ms: 123456.7,
+  model_wait_ms: 61000.2, tool_ms: 42000.4,
+  phases: {
+    prompt_assembly: { duration_ms: 1200 },
+    model_wait: { duration_ms: 61000.2, calls: 5, failures: 0 },
+    tool_execution: { duration_ms: 42000.4, calls: 9 },
+    verify: { duration_ms: 3000, commands: 1, failed: 0 },
+    settle: { duration_ms: 0 },
+  },
+  turn_count: 2,
+  turns: [
+    { turn_id: "0", duration_ms: 50000, model_wait_ms: 30000, model_calls: 2,
+      tool_ms: 15000, tool_calls: 3 },
+    { turn_id: "1", duration_ms: null, model_wait_ms: 2500.5, model_calls: 1,
+      tool_ms: 750, tool_calls: 1 },
+  ],
+  tools: { bash: { count: 4, total_ms: 12000, p50_ms: 2000, p90_ms: 6000,
+                   max_ms: 7000 } },
+};
+const initial = followTimingInit();
+const timing = followTimingSnapshot(initial, raw);
+const telemetry = followTelemetryRun(followTelemetryInit(), {
+  turns: 2, turn_id: "1",
+});
+const turnTiming = followTurnTiming(timing, telemetry);
+const model = progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+  durationMs: timing.durationMs, apiWaitMs: timing.modelWaitMs,
+  toolMs: timing.toolMs, phases: timing.phases, turnTiming,
+  turn: followTurnNumber(telemetry), tokensTotal: 1000, lastCallTokens: 200,
+});
+const bare = progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+});
+const noop = followTimingSnapshot(timing, null);
+const empty = followTimingSnapshot(timing, {});
+const disabled = followTimingSnapshot(timing, {
+  enabled: false, duration_ms: 100,
+});
+const partial = followTimingSnapshot(timing, {
+  tool_ms: 5000,
+  turns: [{ turn_id: "2", model_wait_ms: 10, tool_ms: 5, tool_calls: 1 }],
+});
+const phaseOnly = followTimingSnapshot(followTimingInit(), {
+  enabled: true,
+  phases: { model_wait: { duration_ms: 1250 },
+            tool_execution: { duration_ms: 2400 } },
+});
+const byCount = followTurnTiming(timing, { turnId: "", turns: 2 });
+const noTurn = followTurnTiming(timing, { turnId: "9", turns: 0 });
+const formats = [0, 450, 999.6, 1500, 12000, 65000, -1, "bad", null, "250"]
+  .map(followFormatMs);
+console.log(JSON.stringify({
+  initial, timing, turnTiming, model,
+  modelText: progressHeaderText(model),
+  bare, bareText: progressHeaderText(bare),
+  noop, empty, disabled, partial, phaseOnly, byCount, noTurn, formats,
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        initial = report["initial"]
+        self.assertFalse(initial["enabled"])
+        self.assertIsNone(initial["durationMs"])
+        self.assertEqual(initial["turns"], [])
+        timing = report["timing"]
+        self.assertTrue(timing["enabled"])
+        self.assertEqual(timing["durationMs"], 123456.7)
+        self.assertEqual(timing["modelWaitMs"], 61000.2)
+        self.assertEqual(timing["toolMs"], 42000.4)
+        self.assertEqual(timing["phases"], {
+            "promptAssemblyMs": 1200, "modelWaitMs": 61000.2,
+            "toolExecutionMs": 42000.4, "verifyMs": 3000, "settleMs": 0,
+        })
+        self.assertEqual(len(timing["turns"]), 2)
+        self.assertEqual(timing["turns"][1]["turnId"], "1")
+        self.assertEqual(timing["turns"][1]["modelWaitMs"], 2500.5)
+        self.assertEqual(timing["turns"][1]["toolMs"], 750)
+        self.assertEqual(timing["turns"][1]["toolCalls"], 1)
+        # The current turn rollup renders api wait and tool time per turn.
+        turn_timing = report["turnTiming"]
+        self.assertEqual(turn_timing["turnId"], "1")
+        model = report["model"]
+        self.assertEqual(model["elapsed"], "2m 03s")
+        self.assertEqual(model["apiWait"], "api wait 1m 01s")
+        self.assertEqual(model["toolTime"], "tool time 42s")
+        self.assertEqual(model["turnTiming"],
+                         "this turn: api wait 2.5s · tools 750ms")
+        self.assertEqual(
+            model["phases"],
+            "phases: prompt 1.2s · model 1m 01s · tools 42s · verify 3s · settle 0ms")
+        text = report["modelText"]
+        self.assertIn("2m 03s", text)
+        self.assertIn("turn 2 · tokens 1000 total · last call 200", text)
+        self.assertIn("api wait 1m 01s", text)
+        self.assertIn("tool time 42s", text)
+        self.assertIn("this turn: api wait 2.5s · tools 750ms", text)
+        self.assertIn("phases: prompt 1.2s", text)
+        # Without timing inputs the header omits every timing field.
+        bare = report["bare"]
+        for key in ("apiWait", "toolTime", "turnTiming", "phases"):
+            self.assertEqual(bare[key], "")
+        for banned in ("api wait", "tool time", "this turn", "phases:"):
+            self.assertNotIn(banned, report["bareText"])
+        # Missing or empty snapshots are a no-op; disabled clears the timing.
+        self.assertEqual(report["noop"], timing)
+        self.assertEqual(report["empty"], timing)
+        disabled = report["disabled"]
+        self.assertFalse(disabled["enabled"])
+        self.assertEqual(disabled["turns"], [])
+        self.assertIsNone(disabled["phases"]["settleMs"])
+        # A partial update touches only the fields it carries.
+        partial = report["partial"]
+        self.assertEqual(partial["durationMs"], 123456.7)
+        self.assertEqual(partial["modelWaitMs"], 61000.2)
+        self.assertEqual(partial["toolMs"], 5000)
+        self.assertEqual([t["turnId"] for t in partial["turns"]], ["2"])
+        # Phase blocks remain a fallback when top-level totals are omitted.
+        phase_only = report["phaseOnly"]
+        self.assertEqual(phase_only["modelWaitMs"], 1250)
+        self.assertEqual(phase_only["toolMs"], 2400)
+        self.assertTrue(phase_only["enabled"])
+        # The server turn count resolves the current rollup without a turn_id.
+        self.assertEqual(report["byCount"]["turnId"], "1")
+        self.assertIsNone(report["noTurn"])
+        self.assertEqual(report["formats"], [
+            "0ms", "450ms", "1s", "1.5s", "12s", "1m 05s", "", "", "", "250ms",
+        ])
+
+    @unittest.skipUnless(NODE, "node is required to exercise live timing header")
+    def test_follow_header_renders_server_timing_and_hides_it_when_absent(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_t" };
+const progressEls = {
+  "#run-progress": new El("div"),
+  "#rp-agent": new El("span"),
+  "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"),
+  "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"),
+  "#rp-last": new El("span"),
+  "#rp-tools": new El("span"),
+  "#rp-timing": new El("div"),
+  "#rp-api": new El("span"),
+  "#rp-tooltime": new El("span"),
+  "#rp-turntiming": new El("span"),
+  "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+'''
+        body = r'''
+const base = Date.parse("2026-01-01T00:00:00Z");
+Date.now = () => base + 5000;
+const rawTiming = {
+  enabled: true, duration_ms: 123456.7, model_wait_ms: 61000.2,
+  tool_ms: 42000.4,
+  phases: {
+    prompt_assembly: { duration_ms: 1200 },
+    model_wait: { duration_ms: 61000.2, calls: 5, failures: 0 },
+    tool_execution: { duration_ms: 42000.4, calls: 9 },
+    verify: { duration_ms: 3000, commands: 1, failed: 0 },
+    settle: { duration_ms: 250 },
+  },
+  turns: [
+    { turn_id: "0", duration_ms: 50000, model_wait_ms: 30000, model_calls: 2,
+      tool_ms: 15000, tool_calls: 3 },
+    { turn_id: "1", duration_ms: null, model_wait_ms: 2500.5, model_calls: 1,
+      tool_ms: 750, tool_calls: 1 },
+  ],
+};
+const snap = () => ({
+  elapsed: progressEls["#rp-elapsed"].textContent,
+  turn: progressEls["#rp-turn"].textContent,
+  tokens: progressEls["#rp-tokens"].textContent,
+  tooltime: progressEls["#rp-tooltime"].textContent,
+  tooltimeHidden: progressEls["#rp-tooltime"].hidden,
+  api: progressEls["#rp-api"].textContent,
+  apiHidden: progressEls["#rp-api"].hidden,
+  turntiming: progressEls["#rp-turntiming"].textContent,
+  turntimingHidden: progressEls["#rp-turntiming"].hidden,
+  phases: progressEls["#rp-phases"].textContent,
+  phasesHidden: progressEls["#rp-phases"].hidden,
+  timingHidden: progressEls["#rp-timing"].hidden,
+  aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+  timers: Object.keys(__timers).length,
+});
+beginFollowRun({
+  id: "run_t", agent: "ops", status: "running",
+  started_at: "2026-01-01T00:00:00Z", timing: rawTiming,
+});
+const seeded = snap();
+applyFollowTelemetry({
+  run_id: "run_t", status: "running", turns: 2, turn_id: "1",
+  usage: { running_total: 1000, last_call: 200, last_call_input: 150,
+           last_call_output: 50, requests: 2 },
+  timing: rawTiming,
+});
+const live = snap();
+applyFollowTelemetry({
+  run_id: "run_other", status: "running", turns: 9, turn_id: "8",
+  timing: { enabled: true, model_wait_ms: 99999, tool_ms: 99999,
+            phases: { settle: { duration_ms: 99999 } } },
+});
+const foreign = snap();
+applyFollowTelemetry({ run_id: "run_t", status: "running", turns: 3 });
+const noTimingFrame = snap();
+applyFollowTelemetry({
+  run_id: "run_t", status: "completed", turns: 3,
+  timing: { enabled: false, duration_ms: 99999 },
+});
+const disabled = snap();
+clearFollowActivity();
+const cleared = snap();
+console.log(JSON.stringify({
+  seeded, live, foreign, noTimingFrame, disabled, cleared,
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        seeded = report["seeded"]
+        self.assertEqual(seeded["elapsed"], "2m 03s")
+        self.assertEqual(seeded["api"], "api wait 1m 01s")
+        self.assertFalse(seeded["apiHidden"])
+        self.assertEqual(seeded["tooltime"], "tool time 42s")
+        self.assertFalse(seeded["tooltimeHidden"])
+        self.assertEqual(
+            seeded["phases"],
+            "phases: prompt 1.2s · model 1m 01s · tools 42s · verify 3s · settle 250ms")
+        self.assertFalse(seeded["phasesHidden"])
+        self.assertFalse(seeded["timingHidden"])
+        self.assertTrue(seeded["turntimingHidden"])
+        live = report["live"]
+        self.assertEqual(live["turn"], "turn 2")
+        self.assertEqual(live["tokens"], "tokens 1000 total")
+        self.assertEqual(live["turntiming"], "this turn: api wait 2.5s · tools 750ms")
+        self.assertFalse(live["turntimingHidden"])
+        for bit in ("2m 03s", "api wait 1m 01s", "tool time 42s",
+                    "this turn: api wait 2.5s · tools 750ms",
+                    "phases: prompt 1.2s"):
+            self.assertIn(bit, live["aria"])
+        # A usage frame for another run cannot overwrite timing either.
+        self.assertEqual(report["foreign"], live)
+        # A frame without timing leaves the previous timing visible.
+        no_timing = report["noTimingFrame"]
+        self.assertEqual(no_timing["api"], "api wait 1m 01s")
+        self.assertEqual(no_timing["turn"], "turn 3")
+        # AGENTS_RUN_TIMING=off returns timing.enabled false: fields no-op.
+        disabled = report["disabled"]
+        for key in ("api", "tooltime", "turntiming", "phases"):
+            self.assertEqual(disabled[key], "")
+        for key in ("apiHidden", "tooltimeHidden", "turntimingHidden",
+                    "phasesHidden", "timingHidden"):
+            self.assertTrue(disabled[key])
+        self.assertEqual(disabled["turn"], "turn 3")
+        self.assertEqual(disabled["tokens"], "tokens 1000 total")
+        self.assertEqual(disabled["timers"], 0)
+        cleared = report["cleared"]
+        self.assertEqual(cleared["api"], "")
+        self.assertTrue(cleared["timingHidden"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise tool row durations")
+    def test_follow_tool_rows_render_server_duration_per_step(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_1" };
+const $ = () => null;
+'''
+        body = r'''
+const row = followToolStartNode({
+  type: "tool.execution_start", seq: 1, ts: "2026-01-01T00:00:00Z",
+  data: { toolCallId: "c1", toolName: "bash",
+          arguments: { command: "pytest -q system/tests" } },
+});
+const head = row.children[0];
+const durationEl = head.children[3];
+const before = { hidden: durationEl.hidden, text: durationEl.textContent };
+const completedReturn = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 2, duration_ms: 1234.5,
+  data: { toolCallId: "c1", success: true, result: { content: "ok" } },
+});
+const after = {
+  returned: completedReturn,
+  hidden: durationEl.hidden,
+  text: durationEl.textContent,
+  aria: head.attrs["aria-label"] || "",
+  tags: head.children.map((c) => c.tag),
+};
+const fresh = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 3, duration_ms: 450,
+  data: { toolCallId: "c9", toolName: "view", success: true,
+          result: { content: "ok" } },
+});
+const freshHead = fresh.children[0];
+const freshDur = freshHead.children[3];
+const plain = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 4,
+  data: { toolCallId: "c10", toolName: "view", success: false,
+          error: { message: "missing" } },
+});
+const plainHead = plain.children[0];
+const plainDur = plainHead.children[3];
+const negative = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 5, duration_ms: -5,
+  data: { toolCallId: "c11", toolName: "view", success: true,
+          result: { content: "ok" } },
+});
+const badHead = negative.children[0];
+console.log(JSON.stringify({
+  before, after,
+  fresh: { hidden: freshDur.hidden, text: freshDur.textContent },
+  plain: { hidden: plainDur.hidden, text: plainDur.textContent,
+           aria: plainHead.attrs["aria-label"] || "" },
+  negative: { hidden: badHead.children[3].hidden,
+              text: badHead.children[3].textContent },
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        self.assertTrue(report["before"]["hidden"])
+        self.assertEqual(report["before"]["text"], "")
+        after = report["after"]
+        self.assertIsNone(after["returned"])
+        self.assertFalse(after["hidden"])
+        self.assertEqual(after["text"], "1.2s")
+        self.assertEqual(after["aria"], "Succeeded: Running tests: pytest -q system/tests in 1.2s")
+        self.assertEqual(after["tags"], ["span", "span", "span", "span"])
+        self.assertFalse(report["fresh"]["hidden"])
+        self.assertEqual(report["fresh"]["text"], "450ms")
+        # Missing or invalid server durations no-op: no invented step time.
+        self.assertTrue(report["plain"]["hidden"])
+        self.assertEqual(report["plain"]["text"], "")
+        self.assertEqual(report["plain"]["aria"], "Failed: Reading file")
+        self.assertTrue(report["negative"]["hidden"])
+        self.assertEqual(report["negative"]["text"], "")
+
+    @unittest.skipUnless(NODE, "node is required to exercise timing event rows")
+    def test_follow_timing_event_rows_render_api_wait_and_turn_rollup(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_1" };
+const $ = () => null;
+'''
+        body = r'''
+followActivity.timing = followTimingSnapshot(followTimingInit(), {
+  enabled: true,
+  turns: [{ turn_id: "1", model_wait_ms: 2500, tool_ms: 750, tool_calls: 2 }],
+});
+const apiRow = followTimingEventNode({
+  type: "model.call_finished", duration_ms: 4321.2, data: { turnId: "1" },
+});
+const apiFail = followTimingEventNode({
+  type: "model.call_failure", duration_ms: 900, data: {},
+});
+const turnRow = followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 60000, data: { turnId: "1" },
+});
+const turnNoRollup = followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 2500, data: { turnId: "7" },
+});
+const noDuration = followTimingEventNode({
+  type: "model.call_finished", data: { turnId: "1" },
+});
+const unknown = followTimingEventNode({
+  type: "tool.execution_start", duration_ms: 10, data: {},
+});
+const shape = (node) => (node ? {
+  cls: node.className,
+  label: node.children[0].textContent,
+  text: node.children[1].textContent,
+} : null);
+console.log(JSON.stringify({
+  api: shape(apiRow), apiFail: shape(apiFail), turn: shape(turnRow),
+  turnNoRollup: shape(turnNoRollup), noDuration, unknown,
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        self.assertEqual(report["api"], {
+            "cls": "ev timing", "label": "api wait", "text": "4.3s"})
+        self.assertEqual(report["apiFail"], {
+            "cls": "ev timing", "label": "api wait", "text": "900ms"})
+        self.assertEqual(report["turn"], {
+            "cls": "ev timing", "label": "turn 2",
+            "text": "1m 00s · api wait 2.5s · tools 750ms"})
+        self.assertEqual(report["turnNoRollup"], {
+            "cls": "ev timing", "label": "turn 8", "text": "2.5s"})
+        self.assertIsNone(report["noDuration"])
+        self.assertIsNone(report["unknown"])
+        node = self._block("function eventNode", "function appendEvents")
+        self.assertIn('return followTimingEventNode(ev);', node)
 
 
 class TestLogFollowerPanel(unittest.TestCase):
@@ -8286,228 +10491,25 @@ const out = {};
         self.assertIn('logState.cursor = null;', self.html)
 
 
-class RateBadgeTests(unittest.TestCase):
-    """The send-work rate-window badge: peak, off-peak and unknown."""
+class SendWorkRateBadgeRemovedTests(unittest.TestCase):
+    """The send-work rate-window badge is gone: no peak/off-peak text or CSS."""
 
     def setUp(self) -> None:
         self.html = INDEX.read_text(encoding="utf-8")
 
-    def _block(self, start: str, end: str) -> str:
-        index = self.html.index(start)
-        return self.html[index:self.html.index(end, index)]
-
-    def _node(self, js: str) -> str:
-        out = subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        return out.stdout
-
-    def test_send_work_panel_shows_a_rate_window_badge(self):
-        """Peak/off-peak is stated in the composer without a click."""
+    def test_send_work_has_no_rate_window_badge(self):
         panel = self.html[self.html.index('id="compose-panel"'):]
         panel = panel[:panel.index("</section>")]
-        self.assertIn('id="peak-badge"', panel)
-        self.assertIn('class="badge rate unknown"', panel)
-        self.assertIn('id="peak-note"', panel)
-        # Always visible: it sits above the form, not inside a disclosure.
-        self.assertLess(panel.index('id="peak-badge"'), panel.index('<form id="send">'))
-        self.assertIn(".compose-rate { gap: 6px; flex-wrap: wrap;", self.html)
-        self.assertIn(".badge.rate.peak { color: var(--warn)", self.html)
-        self.assertIn(".badge.rate.off-peak { color: var(--ok)", self.html)
-        self.assertIn(".badge.rate.unknown { color: var(--dim)", self.html)
-        # Fail-soft wiring: a rejected fetch renders unknown, never blocks send.
-        loader = self._block("async function loadPeakRate", "// --8<-- end peak-rate:pure")
-        self.assertIn("raw = await api(\"/api/metrics?days=1\");", loader)
-        self.assertIn("raw = null;", loader)
-        self.assertIn("renderPeakRate(peakRateModel(raw));", loader)
-        self.assertIn("loadPeakRate();", self.html)
-
-    @unittest.skipUnless(NODE, "node is required to exercise the rate badge")
-    def test_rate_badge_renders_peak_offpeak_and_unknown(self):
-        prelude = (
-            'const nodes = {};\n'
-            'const $ = (sel) => (nodes[sel] = nodes[sel]\n'
-            '  || { className: "", textContent: "", title: "" });\n'
-        )
-        body = (
-            'const cases = [\n'
-            '  { name: "peak", at: "2026-11-25T12:00:00Z", payload: { cost: {\n'
-            '      basis: "peak", peak_hours_utc: "01:00-04:00 UTC",\n'
-            '      current_peak: { state: "peak", next_change_utc: "2026-11-25T14:00:00Z" } } } },\n'
-            # Exact shape shipped by metrics.cost_summary(): state/tz/next_change_utc.
-            '  { name: "offpeak", at: "2026-11-25T12:00:00Z", payload: { cost: {\n'
-            '      current_peak: { state: "off_peak", tz: "UTC",\n'
-            '        next_change_utc: "2026-11-25T13:30:00Z" } } } },\n'
-            '  { name: "offpeakLegacy", at: "2026-11-25T12:00:00Z", payload: { cost: {\n'
-            '      current_peak: { is_peak: false, next_change_utc: "2026-11-25T13:30:00Z" } } } },\n'
-            '  { name: "derivedPeak", at: undefined, payload: { now: "2026-11-25T02:30:00Z",\n'
-            '      peak_window: { tz: "UTC", days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" }] } } },\n'
-            '  { name: "derivedOff", at: undefined, payload: { now: "2026-11-25T05:00:00Z",\n'
-            '      peak_window: { tz: "UTC", days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" }] } } },\n'
-            '  { name: "serverPayload", at: "2026-11-25T02:30:00Z", payload: { cost: {\n'
-            '      basis: "peak", current_peak: { state: "peak", tz: "UTC",\n'
-            '        next_change_utc: "2026-11-25T04:00:00Z" } },\n'
-            '      peak_window: { tz: "UTC", days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" }] } } },\n'
-            '  { name: "structuredCost", at: "2026-11-25T02:30:00Z", payload: { cost: {\n'
-            '      basis: "peak", peak_hours_utc: "POLICY TEXT",\n'
-            '      current_peak: { state: "peak", next_change_utc: "2026-11-25T04:00:00Z" },\n'
-            '      peak_window: { tz: "UTC", days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" },\n'
-            '          { start: "06:00", end: "10:00" }] } } } },\n'
-            # spend.peak_window.relevant: false: the window is stated with no
-            # premium copy and no boundary to announce.
-            '  { name: "flat", at: "2026-11-25T02:30:00Z", payload: { cost: {\n'
-            '      basis: "off_peak", peak_hours_utc: "POLICY TEXT",\n'
-            '      current_peak: { state: "off_peak", relevant: false,\n'
-            '        next_change_utc: null, tz: "MBT" },\n'
-            '      peak_window: { tz: "UTC", relevant: false,\n'
-            '        days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" }] } } } },\n'
-            '  { name: "malformedExplicit", at: undefined, payload: {\n'
-            '      now: "2026-11-25T02:30:00Z", peak_window: { tz: "UTC",\n'
-            '        days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '        windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '      cost: { current_peak: { next_change_utc: "2026-11-25T04:00:00Z" } } } },\n'
-            '  { name: "unknown", at: "2026-11-25T12:00:00Z", payload: {} },\n'
-            '  { name: "failed", at: "2026-11-25T12:00:00Z", payload: null }\n'
-            '];\n'
-            'const out = {};\n'
-            'for (const item of cases) {\n'
-            '  renderPeakRate(peakRateModel(item.payload, item.at));\n'
-            '  out[item.name] = { cls: $("#peak-badge").className,\n'
-            '    text: $("#peak-badge").textContent, note: $("#peak-note").textContent,\n'
-            '    title: $("#peak-badge").title };\n'
-            '}\n'
-            'console.log(JSON.stringify(out));\n'
-        )
-        report = json.loads(self._node(prelude + self._block(
-            "// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n" + self._block(
-            "// --8<-- peak-rate:pure", "// --8<-- end peak-rate:pure") + "\n" + body))
-        self.assertEqual(report["peak"]["cls"], "badge rate peak")
-        self.assertEqual(report["peak"]["text"], "Peak rates")
-        self.assertEqual(report["peak"]["note"], "until 09:00 MBT")
-        self.assertIn("01:00-04:00 UTC", report["peak"]["title"])
-        self.assertEqual(report["offpeak"]["cls"], "badge rate off-peak")
-        self.assertEqual(report["offpeak"]["text"], "Off-peak rates")
-        self.assertEqual(report["offpeak"]["note"], "peak from 08:30 MBT")
-        self.assertEqual(report["offpeakLegacy"]["cls"], "badge rate off-peak")
-        self.assertEqual(report["offpeakLegacy"]["note"], "peak from 08:30 MBT")
-        self.assertEqual(report["derivedPeak"]["cls"], "badge rate peak")
-        self.assertEqual(report["derivedPeak"]["note"], "double off-peak cost")
-        self.assertEqual(report["derivedOff"]["cls"], "badge rate off-peak")
-        self.assertEqual(report["derivedOff"]["note"], "half peak cost")
-        # Valid config is authoritative: neither a normal payload nor a
-        # malformed current_peak block may render "Rate window unknown".
-        self.assertEqual(report["serverPayload"]["cls"], "badge rate peak")
-        self.assertEqual(report["serverPayload"]["text"], "Peak rates")
-        self.assertIn("Sun-Thu 20:00-23:00 MBT", report["serverPayload"]["title"])
-        # Structured cost.peak_window wins over the legacy policy string.
-        self.assertEqual(report["structuredCost"]["title"],
-                         "Peak rates · Sun-Thu 20:00-23:00, Mon-Fri 01:00-05:00 MBT"
-                         " · window cost basis peak")
-        self.assertNotIn("POLICY TEXT", report["structuredCost"]["title"])
-        self.assertIn("Sun-Thu 20:00-23:00 MBT", report["derivedPeak"]["title"])
-        # Switch off: window stated, no premium copy, no boundary.
-        self.assertEqual(report["flat"]["cls"], "badge rate off-peak")
-        self.assertEqual(report["flat"]["text"], "Off-peak rates")
-        self.assertEqual(report["flat"]["note"], "")
-        self.assertIn("Sun-Thu 20:00-23:00 MBT", report["flat"]["title"])
-        self.assertIn("window cost basis off_peak", report["flat"]["title"])
-        self.assertEqual(report["malformedExplicit"]["cls"], "badge rate peak")
-        for name in ("unknown", "failed"):
-            self.assertEqual(report[name]["cls"], "badge rate unknown")
-            self.assertEqual(report[name]["text"], "Rate window unknown")
-            self.assertEqual(report[name]["note"], "")
-
-    @unittest.skipUnless(NODE, "node is required to exercise the rate badge")
-    def test_boundary_on_a_later_mbt_day_is_day_qualified(self):
-        """A boundary that is not today in MBT carries its date.
-
-        Friday 21:46 MBT is off-peak; the next peak is Sunday 20:00 MBT. The
-        badged note used to say "peak from 20:00 MBT", which reads as tonight.
-        Same-day boundaries stay clock-only so the copy remains compact.
-        """
-        prelude = (
-            'const nodes = {};\n'
-            'const $ = (sel) => (nodes[sel] = nodes[sel] ||\n'
-            '  { className: "", textContent: "", title: "" });\n'
-        )
-        body = (
-            'const at = "2026-11-28T02:46:00Z";\n'
-            'const payload = { now: at, cost: {\n'
-            '  current_peak: { state: "off_peak",\n'
-            '    next_change_utc: "2026-11-30T01:00:00Z" },\n'
-            '  low_power: { mode: "manual", percentage: 50, engaged: true,\n'
-            '    percentages: [100, 50, 25], cap: 3, normal_cap: 6 } } };\n'
-            'renderPeakRate(peakRateModel(payload, at));\n'
-            'const sameDay = peakRateModel({ cost: { current_peak: {\n'
-            '  state: "off_peak", next_change_utc: "2026-11-28T03:30:00Z" } } }, at);\n'
-            'const low = lowPowerModel(payload, at);\n'
-            'console.log(JSON.stringify({\n'
-            '  cls: $("#peak-badge").className, text: $("#peak-badge").textContent,\n'
-            '  note: $("#peak-note").textContent, lowNote: lowPowerNote(low),\n'
-            '  sameDayNote: sameDay.detail }));\n'
-        )
-        report = json.loads(self._node(
-            prelude
-            + self._block("// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n"
-            + self._block("// --8<-- peak-rate:pure",
-                          "// --8<-- end peak-rate:pure") + "\n"
-            + self._block("const LOW_POWER_PERCENTAGES", "function renderLowPower") + "\n"
-            + body))
-        self.assertEqual(report["cls"], "badge rate off-peak")
-        self.assertEqual(report["text"], "Off-peak rates")
-        self.assertEqual(report["note"], "peak from 11-29 20:00 MBT")
-        self.assertEqual(report["lowNote"], "50% · engaged · cap 3 of 6")
-        self.assertEqual(report["sameDayNote"], "peak from 22:30 MBT")
-
-    @unittest.skipUnless(NODE, "node is required to exercise the rate badge")
-    def test_peak_ranges_carry_per_range_weekday_labels(self):
-        """Each range shifts its own weekday list by the start's MBT day offset."""
-        body = (
-            'const cases = {\n'
-            '  org: { tz: "UTC", days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '    windows: [{ start: "01:00", end: "04:00" },\n'
-            '      { start: "06:00", end: "10:00" }] },\n'
-            '  wrap: { tz: "UTC", days: ["fri", "sat", "sun", "mon"],\n'
-            '    windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '  sparse: { tz: "UTC", days: ["mon", "wed", "fri"],\n'
-            '    windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '  all: { tz: "UTC",\n'
-            '    days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],\n'
-            '    windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '  nodays: { tz: "UTC", days: [],\n'
-            '    windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '  local: { tz: "America/New_York",\n'
-            '    days: ["mon", "tue", "wed", "thu", "fri"],\n'
-            '    windows: [{ start: "01:00", end: "04:00" }] },\n'
-            '};\n'
-            'const out = {};\n'
-            'for (const name of Object.keys(cases)) {\n'
-            '  out[name] = peakWindowRanges(cases[name]);\n'
-            '}\n'
-            'console.log(JSON.stringify(out));\n'
-        )
-        report = json.loads(self._node(self._block(
-            "// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n" + self._block(
-            "// --8<-- peak-rate:pure", "// --8<-- end peak-rate:pure") + "\n" + body))
-        # The org window: 01:00 UTC is 20:00 the previous day in MBT, so the
-        # first range loses a day and the second keeps Mon-Fri. One shared
-        # trailing label used to mislabel the first range.
-        self.assertEqual(report["org"],
-                         "Sun-Thu 20:00-23:00, Mon-Fri 01:00-05:00 MBT")
-        # A week-wrapping contiguous run collapses once, at the seam.
-        self.assertEqual(report["wrap"], "Thu-Sun 20:00-23:00 MBT")
-        # Non-contiguous days stay enumerated after the shift.
-        self.assertEqual(report["sparse"], "Tue/Thu/Sun 20:00-23:00 MBT")
-        # All seven days print like mbt.mbt_day_label(), not "every day".
-        self.assertEqual(report["all"], "Mon-Sun 20:00-23:00 MBT")
-        # No weekday list means no day suffix at all.
-        self.assertEqual(report["nodays"], "20:00-23:00 MBT")
-        # A non-UTC config zone is already the org's fixed -5: no day shift.
-        self.assertEqual(report["local"], "Mon-Fri 01:00-04:00 MBT")
+        self.assertNotIn('id="peak-badge"', panel)
+        self.assertNotIn('id="peak-note"', panel)
+        self.assertNotIn("Rate window", panel)
+        self.assertNotIn("Peak rates", panel)
+        self.assertNotIn("Off-peak rates", panel)
+        self.assertNotIn("peakRateModel", self.html)
+        self.assertNotIn("renderPeakRate", self.html)
+        self.assertNotIn("loadPeakRate", self.html)
+        self.assertNotIn(".badge.rate.", self.html)
+        self.assertNotIn("#peak-note", self.html)
 
 
 class LowPowerAndQueueDeferTests(unittest.TestCase):
@@ -8525,27 +10527,29 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout
 
-    def test_low_power_control_is_markup_and_hidden_by_default(self):
+    def test_low_power_control_is_agents_slider_hidden_by_default(self):
         """An older server paints no control: the group starts [hidden]."""
         panel = self.html[self.html.index('id="compose-panel"'):]
         panel = panel[:panel.index("</section>")]
         self.assertIn('id="low-power"', panel)
         self.assertIn('class="low-power" id="low-power" role="group"', panel)
-        self.assertIn('aria-label="Limit manual cap" hidden', panel)
-        self.assertIn('id="low-power-seg"', panel)
-        for pct in ("100", "50", "25"):
-            self.assertIn('data-lp-percentage="' + pct + '"', panel)
-            self.assertIn('>' + pct + '%</button>', panel)
-        # Auto/On/Off mode buttons are gone: the backend rejects those writes.
-        self.assertNotIn("data-lp-mode", panel)
-        self.assertNotIn(">Auto</button>", panel)
-        self.assertNotIn(">On</button>", panel)
-        self.assertNotIn(">Off</button>", panel)
-        self.assertIn('id="low-power-state"', panel)
+        self.assertIn('aria-label="Active Agents" hidden', panel)
+        self.assertIn('for="low-power-slider">Active Agents</label>', panel)
+        self.assertIn('id="low-power-slider"', panel)
+        self.assertIn('type="range"', panel)
+        self.assertIn('min="0"', panel)
+        self.assertIn('step="1"', panel)
         self.assertIn('id="low-power-note"', panel)
-        # The state chip and the whole group are hidden, not merely dimmed.
+        # No percentage controls or text remain in the control.
+        low = panel[panel.index('id="low-power"'):panel.index('<form id="send">')]
+        self.assertNotIn("%", low)
+        self.assertNotIn("data-lp-percentage", panel)
+        self.assertNotIn(">Limit</span>", panel)
+        # The leftover Panel width row is gone from Send work.
+        self.assertNotIn("Panel width", panel)
+        self.assertNotIn("compose-size", panel)
+        self.assertNotIn("compose-width", panel)
         self.assertIn(".low-power[hidden] { display: none; }", self.html)
-        self.assertIn(".badge.low-power-engaged[hidden] { display: none; }", self.html)
         self.assertLess(panel.index('id="low-power"'), panel.index('<form id="send">'))
 
     def test_defer_control_is_css_and_queue_wired(self):
@@ -8565,79 +10569,73 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
 
     def test_payload_fields_reuse_existing_cost_names(self):
         """The control reads low_power from the same metrics/overview payload."""
-        model = self._block("function peakRateModel", "// --8<-- end peak-rate:pure")
-        self.assertIn("cost.current_peak", model)
-        self.assertIn("renderLowPower(lowPowerModel(raw));", model)
+        loader = self._block("async function loadLowPower", "function metricsViewModel")
+        self.assertIn('api("/api/metrics?days=1")', loader)
+        self.assertIn("renderLowPower(lowPowerModel(raw));", loader)
         self.assertIn("cost.low_power", self.html)
         self.assertNotIn("low_power_est_usd", self.html)
         # Existing rate fields keep their names; no parallel cost aliases.
         for name in ("est_usd_peak", "est_usd_off_peak", "peak_runs", "off_peak_runs"):
             self.assertIn(name, self.html)
 
-    def test_low_power_posts_percentage_and_wires_manual_buttons(self):
-        """Writes carry {"percentage": n}; the active button follows the server."""
-        self.assertIn("async function setLowPowerMode(percentage)", self.html)
-        self.assertIn('await post(model.endpoint, { percentage: pct });', self.html)
-        self.assertNotIn("mode: mode", self.html)
-        wire = self._block("function wireLowPower", "function metricsViewModel")
-        self.assertIn('querySelectorAll("[data-lp-percentage]")', wire)
-        self.assertIn('setLowPowerMode(btn.getAttribute("data-lp-percentage"))', wire)
-        render = self._block("function renderLowPower", "async function setLowPowerMode")
-        self.assertIn("btn.setAttribute(\"aria-pressed\", active ? \"true\" : \"false\")", render)
-        self.assertIn('" · cap " + cap', render)
-        self.assertIn("btn.disabled = model.enabled === false;", render)
-        self.assertIn("chip.hidden = !model.engaged;", render)
+    def test_low_power_posts_agents_and_wires_slider(self):
+        """Writes carry {"agents": n}; the slider follows the server state."""
+        self.assertIn("async function setLowPowerAgents(agents)", self.html)
+        self.assertIn("await post(model.endpoint, { agents: clamped });", self.html)
+        self.assertNotIn("{ percentage:", self.html)
+        wire = self._block("function wireLowPower", "async function loadLowPower")
+        self.assertIn('addEventListener("input"', wire)
+        self.assertIn('addEventListener("change"', wire)
+        self.assertIn("setLowPowerAgents(slider.value);", wire)
+        render = self._block("function renderLowPower", "async function setLowPowerAgents")
+        self.assertIn('slider.min = "0";', render)
+        self.assertIn("slider.max = String(model.maxAgents);", render)
+        self.assertIn('slider.step = "1";', render)
+        self.assertIn("slider.value = String(model.agents);", render)
 
     @unittest.skipUnless(NODE, "node is required to exercise the feature gates")
     def test_low_power_model_present_and_absent(self):
         body = (
-            'const at = "2026-11-26T12:00:00Z";\n'
-            'const absent = lowPowerModel({}, at);\n'
-            'const absentCost = lowPowerModel({ cost: {} }, at);\n'
+            'const absent = lowPowerModel({});\n'
+            'const absentCost = lowPowerModel({ cost: {} }, null);\n'
+            'const enabledAbsent = lowPowerModel({ low_power: { agents: 2, max_agents: 4 } });\n'
+            'const disabled = lowPowerModel({ low_power: { enabled: false, agents: 2,\n'
+            '  max_agents: 4, normal_cap: 4, cap: 2 } });\n'
             'const engaged = lowPowerModel({ cost: { low_power: {\n'
-            '  enabled: true, mode: "manual", percentage: 50,\n'
-            '  percentages: [100, 50, 25], engaged: true, cap: 3, normal_cap: 6,\n'
-            '  next_arm_utc: null, endpoint: "/api/low-power" } } }, at);\n'
-            'const full = lowPowerModel({ low_power: { enabled: true, mode: "manual",\n'
-            '  percentage: 100, percentages: [100, 50, 25], engaged: false,\n'
-            '  cap: 6, normal_cap: 6, next_arm_utc: null } }, at);\n'
-            'const quarter = lowPowerModel({ low_power: { percentage: "25%",\n'
-            '  percentages: [100, 50, 25], cap: 1, normal_cap: 6 } }, at);\n'
-            'const disabled = lowPowerModel({ low_power: { mode: "manual",\n'
-            '  percentage: 50, enabled: false, cap: 3, normal_cap: 6 } }, at);\n'
+            '  enabled: true, mode: "manual", agents: 2, max_agents: 4,\n'
+            '  cap: 2, engaged: true, next_arm_utc: null, endpoint: "/api/low-power" } } });\n'
+            'const full = lowPowerModel({ low_power: { enabled: true, agents: 4,\n'
+            '  max_agents: 4, cap: 4, engaged: false } });\n'
+            'const off = lowPowerModel({ low_power: { enabled: true, agents: 0,\n'
+            '  max_agents: 4, cap: 0, engaged: true } });\n'
+            'const legacy = lowPowerModel({ low_power: { enabled: true, percentage: 50,\n'
+            '  cap: 2, normal_cap: 4 } });\n'
             'console.log(JSON.stringify({\n'
-            '  absent, absentCost, engaged, full, quarter, disabled,\n'
+            '  absent, absentCost, enabledAbsent, disabled, engaged, full, off, legacy,\n'
             '  engagedNote: lowPowerNote(engaged), fullNote: lowPowerNote(full),\n'
-            '  quarterNote: lowPowerNote(quarter),\n'
-            '  disabledNote: lowPowerNote(disabled),\n'
-            '  caps: [100, 50, 25].map((p) => lowPowerCapFor(6, p)),\n'
-            '  floorCap: lowPowerCapFor(3, 25) }));\n'
+            '  offNote: lowPowerNote(off), legacyNote: lowPowerNote(legacy) }));\n'
         )
         report = json.loads(self._node(self._block(
-            "// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n" + self._block(
-            "const LOW_POWER_PERCENTAGES", "function renderLowPower") + "\n" + body))
+            "const LOW_POWER_ENDPOINT", "async function setLowPowerAgents") + "\n" + body))
         self.assertFalse(report["absent"]["supported"])
         self.assertFalse(report["absentCost"]["supported"])
+        # enabled false or absent hides the group.
+        self.assertFalse(report["enabledAbsent"]["supported"])
+        self.assertFalse(report["disabled"]["supported"])
         self.assertTrue(report["engaged"]["supported"])
-        self.assertEqual(report["engaged"]["mode"], "manual")
-        self.assertEqual(report["engaged"]["percentage"], 50)
-        self.assertEqual(report["engaged"]["percentages"], [100, 50, 25])
+        self.assertEqual(report["engaged"]["agents"], 2)
+        self.assertEqual(report["engaged"]["maxAgents"], 4)
+        self.assertEqual(report["engaged"]["endpoint"], "/api/low-power")
         self.assertTrue(report["engaged"]["engaged"])
-        self.assertEqual(report["engaged"]["cap"], 3)
-        self.assertEqual(report["engaged"]["normalCap"], 6)
-        self.assertEqual(report["engagedNote"], "50% · engaged · cap 3 of 6")
+        self.assertEqual(report["engagedNote"], "2 of 4 agents active")
         self.assertFalse(report["full"]["engaged"])
-        self.assertEqual(report["full"]["percentage"], 100)
-        self.assertEqual(report["fullNote"], "100% · not engaged · cap 6 of 6")
-        self.assertEqual(report["quarter"]["percentage"], 25)
-        self.assertTrue(report["quarter"]["engaged"])
-        self.assertEqual(report["quarterNote"], "25% · engaged · cap 1 of 6")
-        self.assertEqual(report["caps"], [6, 3, 1])
-        self.assertEqual(report["floorCap"], 1)
-        # enabled:false is the operator switch: advertised but read-only.
-        self.assertTrue(report["disabled"]["supported"])
-        self.assertFalse(report["disabled"]["enabled"])
-        self.assertEqual(report["disabledNote"], "disabled by configuration")
+        self.assertEqual(report["fullNote"], "4 of 4 agents active")
+        self.assertEqual(report["off"]["agents"], 0)
+        self.assertEqual(report["offNote"], "0 of 4 agents active · off")
+        # Older servers: agents falls back to cap, max_agents to normal_cap.
+        self.assertEqual(report["legacy"]["agents"], 2)
+        self.assertEqual(report["legacy"]["maxAgents"], 4)
+        self.assertEqual(report["legacyNote"], "2 of 4 agents active")
 
     @unittest.skipUnless(NODE, "node is required to exercise the feature gates")
     def test_queue_defer_model_present_and_absent(self):
@@ -9677,6 +11675,5 @@ console.log(JSON.stringify(out));
         self.assertIn(".m-seg-head { display: flex; flex-wrap: wrap;", self.html)
         self.assertIn(".m-seg-fill { display: block; height: 100%;", self.html)
 
-    # ---- SI-160: a failed run renders its failure class and tool class ----
 if __name__ == "__main__":
     unittest.main()

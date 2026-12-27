@@ -89,25 +89,71 @@ def _org_repo(org, project) -> bool:
     return is_org_repo(org, project)
 
 
-def signals(org, project) -> list[str]:
-    """Return text signals for one project's repository or checkout path."""
-    found: list[str] = []
+_STRONG_AFTER = r"(?=$|[\s,;:()\[\]{}<>\"'`!?*|#/])"
+_STRONG_BEFORE = r"(?<![A-Za-z0-9_.-])"
+
+
+def _strong_match(signal: str, lowered: str) -> bool:
+    pattern = _STRONG_BEFORE + re.escape(signal) + _STRONG_AFTER
+    return re.search(pattern, lowered) is not None
+
+
+def _bare_match(name: str, text: str, lowered: str) -> bool:
+    # A bare name followed by "project" is a passing mention ("the raspberry
+    # project"), not evidence that the message belongs to that project.
+    pattern = (
+        r"(?<![A-Za-z0-9_-])"
+        + re.escape(name)
+        + r"(?![A-Za-z0-9_-])(?!(?i:\s+project\b))"
+    )
+    if name != name.lower():
+        return re.search(pattern, text) is not None
+    return re.search(pattern, lowered) is not None
+
+
+def _signal_names(org, project) -> tuple[list[str], list[str]]:
+    """Return ``(strong, weak)`` text signals for one project.
+
+    Strong signals are explicit repository or checkout-path references. Weak
+    signals are bare project names; the org repo's bare name is omitted because
+    "agents" appears in ordinary prose.
+    """
+    strong: list[str] = []
+    weak: list[str] = []
     repo = str(getattr(project, "repo", None) or "").strip()
     if repo:
-        found.append(repo.lower())
+        strong.append(repo.lower())
         name = repo.rsplit("/", 1)[-1]
         # Case-sensitive bare names such as UpstreamApp avoid matching prose like
-        # "the test suite"; full owner/repo matching stays case-insensitive.
-        if len(name) >= 4 and name != "agents":
-            found.append(name)
+        # "the test suite"; the org repo's name is too common as a bare word.
+        if len(name) >= 4 and not _org_repo(org, project):
+            weak.append(name)
     path = str(getattr(project, "path", None) or "").strip().rstrip("/")
     if path:
-        found.append(path.lower())
-    return found
+        strong.append(path.lower())
+    resolved = _resolved_project_path(org, project)
+    if resolved is not None:
+        strong.append(str(resolved).lower())
+    slug = str(getattr(project, "slug", None) or "").strip().lower()
+    if slug:
+        strong.append(f"projects/{slug}")
+    return list(dict.fromkeys(strong)), list(dict.fromkeys(weak))
+
+
+def signals(org, project) -> list[str]:
+    """Return text signals for one project's repository or checkout path."""
+    strong, weak = _signal_names(org, project)
+    return strong + weak
 
 
 def infer_project(org, subject: object = "", body: object = "", refs: object = None) -> str | None:
-    """Return the one project whose repo/path the message names, else None."""
+    """Return the one project whose repo/path the message names, else None.
+
+    Explicit repository or checkout-path signals beat bare-name mentions, so a
+    passing reference to another project cannot steal a message that names its
+    real repository. The org repo is inferable from repo/path signals only;
+    an explicit ``project`` tag is resolved before this is consulted.
+    """
     projects = (getattr(org, "projects", None) or {}) if org is not None else {}
     if not projects:
         return None
@@ -115,24 +161,16 @@ def infer_project(org, subject: object = "", body: object = "", refs: object = N
     if not text.strip():
         return None
     lowered = text.lower()
-    matches: list[str] = []
+    strong: list[str] = []
+    weak: list[str] = []
     for slug, project in projects.items():
-        if _org_repo(org, project):
-            continue
-        for signal in signals(org, project):
-            if "/" in signal:
-                hit = signal.lower() in lowered
-            elif signal != signal.lower():
-                hit = re.search(
-                    r"(?<![A-Za-z0-9_-])" + re.escape(signal) + r"(?![A-Za-z0-9_-])",
-                    text,
-                ) is not None
-            else:
-                hit = re.search(
-                    r"(?<![A-Za-z0-9_-])" + re.escape(signal) + r"(?![A-Za-z0-9_-])",
-                    lowered,
-                ) is not None
-            if hit:
-                matches.append(slug)
-                break
-    return matches[0] if len(matches) == 1 else None
+        strong_signals, weak_signals = _signal_names(org, project)
+        if any(_strong_match(signal, lowered) for signal in strong_signals):
+            strong.append(slug)
+        elif any(_bare_match(name, text, lowered) for name in weak_signals):
+            weak.append(slug)
+    if len(strong) == 1:
+        return strong[0]
+    if len(strong) > 1:
+        return None
+    return weak[0] if len(weak) == 1 else None

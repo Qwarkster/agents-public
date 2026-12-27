@@ -16,13 +16,14 @@ from datetime import datetime
 from pathlib import Path
 
 from . import backlog as backlog_store
+from . import dead_settle
 from . import branches as branch_store
 from . import db, diskhygiene, diskmon
 
 MAX_REPORT_BYTES = 4096
 JOB_NAME = "maintenance"
 STATE_NAMES = ("queued", "claimed", "running", "needs_input", "failed", "dead", "cancelled")
-SECTIONS = ("backlog", "staleness", "standup", "disk", "disk_space", "disk_growth", "branches")
+SECTIONS = ("backlog", "staleness", "standup", "dead_rows", "disk", "disk_space", "disk_growth", "branches")
 LIST_CAP = 8
 
 
@@ -241,6 +242,19 @@ def _standup(conn) -> dict:
     }
 
 
+def _dead_rows(settings) -> dict:
+    """Unclear dead/failed rows from the last 30m dead-settle report."""
+    report = dead_settle.read_report(settings)
+    unclear = report.get("unclear", [])
+    return {
+        "ok": not unclear,
+        "unclear_count": report.get("unclear_count", len(unclear)),
+        "unclear": unclear[:LIST_CAP],
+        "generated_at": report.get("generated_at"),
+        "report": str(dead_settle.report_path(settings)),
+    }
+
+
 def compose(
     conn,
     settings,
@@ -262,6 +276,7 @@ def compose(
         "backlog": _backlog(settings),
         "staleness": _staleness(settings, projects),
         "standup": _standup(conn),
+        "dead_rows": _dead_rows(settings),
         "disk": disk if disk is not None else diskhygiene.scan(),
         "disk_space": disk_monitor["space"],
         "disk_growth": diskmon.bounded_growth(disk_monitor["growth"], LIST_CAP),
@@ -304,6 +319,7 @@ def _encode(payload: dict) -> str:
         part = trimmed.get(section, {})
         for key in (
             "findings",
+            "unclear",
             "stale",
             "attention",
             "files",
@@ -357,6 +373,7 @@ def run(conn, org, settings, now: datetime | None = None) -> dict:
         "backlog_findings": payload["backlog"].get("finding_count", 0),
         "stale_branches": payload["staleness"].get("count", 0),
         "dead": payload["standup"]["counts"].get("dead", 0),
+        "dead_unclear": payload["dead_rows"].get("unclear_count", 0),
         "disk_hotspots": payload["disk"].get("count", 0),
         "disk_reclaimed_bytes": payload["disk"].get("prune", {}).get("reclaimed_bytes", 0),
         "disk_space_status": space.get("status"),

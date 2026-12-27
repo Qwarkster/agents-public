@@ -394,32 +394,19 @@ PROBE_MOBILE_EMPTY_LOGS = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
   try {
-    var main = document.querySelector("main");
-    var mw = main.clientWidth || 1;
-    var tab = document.querySelector('#mobile-tabs [data-mobile-tab="logs"]');
-    out.mobile = document.body.classList.contains("mobile-shell");
-    out.tabFound = !!tab;
-    if (tab) tab.click();
+    var app = document.getElementById("mapp");
     var logs = panelNode("logs");
-    var empty = document.querySelector("#logs-empty");
-    var picker = document.querySelector("#logs-source");
-    var option = picker && picker.children[0];
-    var note = document.querySelector("#logs-source-note");
-    var rect = logs ? logs.getBoundingClientRect() : null;
-    out.shown = shown(logs);
-    out.emptyHidden = empty ? !!empty.hidden : null;
-    out.emptyText = empty ? (empty.textContent || "") : "";
-    out.viewText = (document.querySelector("#logs-view") || {}).textContent || "";
-    out.optionText = option ? option.textContent : "";
-    out.noteText = note ? note.textContent : "";
-    out.fetches = (window.__logFetches || []).slice();
-    out.width = rect ? Math.round(rect.width) : null;
-    out.mainWidth = Math.round(mw);
+    var tabs = Array.prototype.slice.call(document.querySelectorAll("#mapp .ms-tab"));
+    out.mobile = document.body.classList.contains("mobile-drive");
+    out.appShown = !!app && !app.hidden && shown(app);
+    out.tabs = tabs.map(function (b) { return b.getAttribute("data-ms-tab"); });
+    out.logsHidden = !shown(logs);
     out.overflow = document.documentElement.scrollWidth -
                    document.documentElement.clientWidth;
+    out.appOverflow = app ? app.scrollWidth - app.clientWidth : 0;
   } catch (e) { out.errors.push(String(e && e.stack || e)); }
   report(out);
-}, 1200);
+}, 1400);
 """
 
 PROBE_EVERY_CHIP = HELPERS + r"""
@@ -460,53 +447,31 @@ PROBE_MOBILE = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
   try {
-    var main = document.querySelector("main");
-    var mw = main.clientWidth || 1;
-    function selectedTab() {
-      var sel = document.querySelector('#mobile-tabs [aria-selected="true"]');
-      return sel ? sel.dataset.mobileTab : "";
+    function hidden(sel) {
+      var el = document.querySelector(sel);
+      return !el || !shown(el);
     }
-    // The slide under the scroller's resting position, matched by geometry
-    // like the shell does: one page must fill the viewport.
-    function inView() {
-      return Array.prototype.slice.call(
-        document.querySelectorAll(".mobile-page")).filter(function (el) {
-          if (!shown(el) || el.classList.contains("box")) return false;
-          var r = el.getBoundingClientRect();
-          return r.left > -mw / 2 && r.left < mw / 2;
-        }).map(function (el) { return el.dataset.panel || el.dataset.dock; });
-    }
-    out.mobile = document.body.classList.contains("mobile-shell");
-    out.tabs = Array.prototype.slice.call(
-      document.querySelectorAll('#mobile-tabs [data-mobile-tab]'))
-      .map(function (el) { return el.dataset.mobileTab; });
-    out.boxTabs = out.tabs.filter(function (id) {
-      return id.indexOf("box") === 0;
-    });
-    // Logs is boxed and hidden on the desktop by default; the strip still
-    // lists it once, as a page of its own.
-    var tab = document.querySelector('#mobile-tabs [data-mobile-tab="logs"]');
-    out.tabFound = !!tab;
-    out.before = { selected: selectedTab(), inView: inView() };
-    if (tab) tab.click();
-    var logs = panelNode("logs");
-    var rect = logs ? logs.getBoundingClientRect() : null;
-    out.after = {
-      shown: shown(logs),
-      selected: selectedTab(),
-      inView: inView(),
-      key: localStorage.getItem("agents.mobile.panel.v1"),
-      left: rect ? Math.round(rect.left) : null,
-      width: rect ? Math.round(rect.width) : null,
-      viewText: (document.querySelector("#logs-view") || {}).textContent || "",
-      boxChrome: Array.prototype.slice.call(
-        document.querySelectorAll("#left > .panel.box")).filter(shown).length,
-      overflow: document.documentElement.scrollWidth -
-                document.documentElement.clientWidth,
-    };
+    var app = document.getElementById("mapp");
+    var tabs = Array.prototype.slice.call(document.querySelectorAll("#mapp .ms-tab"));
+    out.mobile = document.body.classList.contains("mobile-drive");
+    out.appShown = !!app && !app.hidden && shown(app);
+    out.tabs = tabs.map(function (b) { return b.getAttribute("data-ms-tab"); });
+    out.selected = tabs.filter(function (b) {
+      return b.getAttribute("aria-current") === "page";
+    }).map(function (b) { return b.getAttribute("data-ms-tab"); });
+    out.screens = Array.prototype.slice.call(
+      document.querySelectorAll("#mapp .ms-screen")).filter(shown)
+      .map(function (el) { return el.id; });
+    out.headerHidden = hidden("header");
+    out.mainHidden = hidden("main");
+    out.oldTabsHidden = hidden("#mobile-tabs");
+    out.logsHidden = hidden("#logs-panel");
+    out.overflow = document.documentElement.scrollWidth -
+                   document.documentElement.clientWidth;
+    out.appOverflow = app ? app.scrollWidth - app.clientWidth : 0;
   } catch (e) { out.errors.push(String(e && e.stack || e)); }
   report(out);
-}, 1200);
+}, 1400);
 """
 
 
@@ -559,11 +524,11 @@ setTimeout(function () {
 # A stored order that lists two w1-homed panels twice. The paint is keyed by
 # panel id, so w1 looks right; the other workspaces used to emit one pull chip
 # per repeat (2026-11-28 human report: duplicated chips on workspaces 2,3,4).
-DUP_ORDER = ["follow", "result", "agents", "queue", "backlog", "active",
+DUP_ORDER = ["follow", "agents", "queue", "backlog", "active",
              "inbox", "outbox", "artifacts", "prs", "projects", "metrics",
              "history", "logs", "active", "inbox"]
 DUP_BOXES = {
-    "box1": ("w1", ["follow", "result", "active", "inbox", "outbox", "logs"]),
+    "box1": ("w1", ["follow", "active", "inbox", "outbox", "logs"]),
     "box2": ("w2", ["artifacts", "prs", "projects"]),
     "box3": ("w3", ["queue", "backlog", "metrics"]),
     "box4": ("w4", ["agents", "history"]),
@@ -898,34 +863,29 @@ class RenderedSelectionTests(unittest.TestCase):
             self.assertEqual(report["selected"], "", size)
             self.assertEqual(report["bar"], "", size)
 
-    def test_mobile_strip_lists_logs_as_its_own_page(self):
+    def test_mobile_drive_shell_lists_four_destinations(self):
         report = run_page(PROBE_MOBILE, "600,900")
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
-        # Boxes are invisible on the gate: no box page, no box id in the strip.
-        self.assertEqual(report["boxTabs"], [], report["tabs"])
-        self.assertIn("logs", report["tabs"])
-        self.assertIn("compose", report["tabs"])
-        self.assertTrue(report["tabFound"])
-        before = report["before"]
-        self.assertEqual(before["inView"], [before["selected"]])
-        self.assertNotIn("logs", before["inView"])
-        after = report["after"]
-        self.assertTrue(after["shown"])
-        # The tab selects its own panel: exactly one page fills the viewport,
-        # flush at its left edge, and the id is stored, not a slot.
-        self.assertEqual(after["inView"], ["logs"])
-        self.assertEqual(after["selected"], "logs")
-        self.assertEqual(after["key"], "logs")
-        self.assertEqual(after["left"], 0)
-        self.assertIn("hello from the log", after["viewText"])
-        self.assertEqual(after["boxChrome"], 0)
-        self.assertEqual(after["overflow"], 0)
+        self.assertTrue(report["appShown"])
+        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["selected"], ["home"])
+        self.assertEqual(report["screens"], ["ms-home"])
+        self.assertTrue(report["headerHidden"],
+                        "desktop header painted over the mobile shell")
+        self.assertTrue(report["mainHidden"],
+                        "desktop panel grid painted over the mobile shell")
+        self.assertTrue(report["oldTabsHidden"],
+                        "old swipe strip painted under the drive shell")
+        self.assertTrue(report["logsHidden"],
+                        "Logs is intentionally off the Option A mobile shell")
+        self.assertEqual(report["overflow"], 0)
+        self.assertLessEqual(report["appOverflow"], 1)
 
 
-PANEL_IDS = ["follow", "result", "agents", "queue", "backlog", "active",
+PANEL_IDS = ["follow", "agents", "queue", "backlog", "active",
              "inbox", "outbox", "artifacts", "prs", "projects", "metrics",
-             "history", "logs", "notes", "providers", "project-services"]
+             "history", "logs", "notes", "providers", "tools", "project-services"]
 
 # A chip paints for every panel that lives on another workspace and is boxed,
 # so these two payloads are the real selector sets: the everyday layout (eight
@@ -1075,6 +1035,14 @@ setTimeout(function () {
     out.clock = rect(clock);
     out.help = rect(help);
     out.dock = rect(dock);
+    var appEl = document.querySelector("#mapp");
+    out.headerShown = shown(header);
+    out.appShown = !!(appEl && shown(appEl));
+    out.driveTabs = Array.prototype.slice.call(
+      document.querySelectorAll("#mapp .ms-tab"))
+      .map(function (el) { return el.getAttribute("data-ms-tab"); });
+    out.appOverflow = appEl ? Math.max(0, appEl.scrollWidth - appEl.clientWidth) : 0;
+    out.overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
     out.viewport = window.innerWidth;
   } catch (e) { out.errors.push(String(e && e.stack || e)); }
   report(out);
@@ -1479,7 +1447,9 @@ class RenderedHeaderRowTests(unittest.TestCase):
         self.assertEqual("deploying " + target[:7], widget["text"])
         self.assertLessEqual(widget["rect"]["right"], report["clock"]["left"])
 
-    def test_deploy_widget_does_not_overlap_mobile_header_controls(self):
+    def test_mobile_drive_shell_replaces_the_header_controls(self):
+        # Option A hides the desktop header (and its deploy widget) on the
+        # mobile gate in favour of the drive shell's own top bar.
         sha = "a" * 40
         state = {
             "ts": "2026-12-02T03:00:00Z", "state": "deployed",
@@ -1493,14 +1463,13 @@ class RenderedHeaderRowTests(unittest.TestCase):
                               stub=self._deploy_stub(state))
             self.assertEqual(report["errors"], [], size)
             self.assertEqual(report["header"]["overflow"], 0, size)
-            widget = report["widget"]
-            self.assertTrue(widget["shown"], size)
-            self.assertEqual("release " + sha[:7], widget["text"], size)
-            self.assertGreaterEqual(widget["rect"]["left"], -0.5, size)
-            self.assertLessEqual(widget["rect"]["right"],
-                                 report["viewport"] + 0.5, size)
-            for target, hit in report["overlap"].items():
-                self.assertFalse(hit, target + " overlapped at " + size)
+            self.assertFalse(report["headerShown"],
+                             "old header painted over the drive shell at " + size)
+            self.assertTrue(report["appShown"], size)
+            self.assertEqual(report["driveTabs"],
+                             ["home", "queue", "waiting", "send"], size)
+            self.assertEqual(report["overflow"], 0, size)
+            self.assertLessEqual(report["appOverflow"], 1, size)
 
 
 PROBE_MOBILE_DOCK = HELPERS + r"""
@@ -1516,6 +1485,12 @@ setTimeout(function () {
     out.addBox = vis("#dock-add-box");
     out.workspaces = vis("#dock-workspaces");
     out.mobileTabs = vis("#mobile-tabs");
+    out.app = vis("#mapp");
+    out.driveTabs = Array.prototype.slice.call(
+      document.querySelectorAll("#mapp .ms-tab"))
+      .map(function (el) { return el.getAttribute("data-ms-tab"); });
+    var appEl = document.querySelector("#mapp");
+    out.appOverflow = appEl ? Math.max(0, appEl.scrollWidth - appEl.clientWidth) : 0;
     out.overflow = Math.max(0, document.documentElement.scrollWidth -
                                window.innerWidth);
   } catch (e) { out.errors.push(String(e && e.stack || e)); }
@@ -1545,7 +1520,7 @@ class RenderedAddPanelMenuTests(unittest.TestCase):
         # panels that are not on screen here - never one that already is
         # (human 2026-11-29: "add panel menu should not show already visible
         # panels"). No panel stands outside the menu as a restore chip.
-        painted_here = ["follow", "result", "active", "inbox", "outbox", "notes"]
+        painted_here = ["follow", "active", "inbox", "outbox", "notes"]
         expected = [p for p in PANEL_IDS if p not in painted_here]
         self.assertEqual(closed["ids"], expected)
         self.assertNotIn("follow", closed["ids"])
@@ -1678,16 +1653,20 @@ class RenderedAddPanelMenuTests(unittest.TestCase):
             self.assertLessEqual(report["right"], report["viewport"],
                                  "menu clips off the right edge at " + size)
 
-    def test_mobile_gate_keeps_the_swipe_strip_as_the_selector(self):
+    def test_mobile_gate_shows_the_drive_shell_as_the_selector(self):
         report = run_page(PROBE_MOBILE_DOCK, "600,900")
         self.assertEqual(report["errors"], [])
         self.assertFalse(report["button"], "Add Panel button painted on mobile")
         self.assertFalse(report["menu"], "Add Panel menu painted on mobile")
         self.assertFalse(report["addBox"], "+ Box painted on mobile")
         self.assertFalse(report["workspaces"], "workspace tabs painted on mobile")
-        self.assertTrue(report["mobileTabs"],
-                        "the mobile tab strip is not the selector")
+        self.assertFalse(report["mobileTabs"],
+                         "the old swipe strip painted under the drive shell")
+        self.assertTrue(report["app"], "the drive-first shell is not painted")
+        self.assertEqual(report["driveTabs"],
+                         ["home", "queue", "waiting", "send"])
         self.assertEqual(report["overflow"], 0)
+        self.assertLessEqual(report["appOverflow"], 1)
 
 
 @unittest.skipUnless(NODE, "node is required to boot the logs renderer")
@@ -1813,19 +1792,18 @@ class RenderedLogsEmptySourcesTests(unittest.TestCase):
         self.assertTrue(after["inBox"])
         self.assertIn("hello from the log", after["viewText"])
 
-    def test_mobile_logs_page_shows_the_empty_copy(self):
-        # The ~600px gate turns Logs into its own page, so the same empty
-        # state must render there without widening the scroller.
+    def test_mobile_drive_shell_hides_logs_without_overflow(self):
+        # Option A replaces the per-panel swipe pages with four destinations,
+        # so Logs (and its empty-state copy) stays on the desktop dock.
         report = run_page(PROBE_MOBILE_EMPTY_LOGS, "600,900",
                           stub=FETCH_STUB_EMPTY_SOURCES)
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
-        self.assertTrue(report["tabFound"])
-        self.assertTrue(report["shown"])
-        self.assertFalse(report["emptyHidden"])
-        self.assertIn("No log sources", report["emptyText"])
+        self.assertTrue(report["appShown"])
+        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertTrue(report["logsHidden"])
         self.assertEqual(report["overflow"], 0)
-        self.assertEqual(report["width"], report["mainWidth"])
+        self.assertLessEqual(report["appOverflow"], 1)
 
     def test_boxed_logs_paints_on_load_even_when_the_flag_never_saw_it(self):
         # A payload may hold a container membership without the logsSeen flag
@@ -1898,20 +1876,19 @@ class RenderedLogsForeignSourceTests(unittest.TestCase):
         self.assertEqual(report["after"]["optionValue"], "upstream-app-prod")
         self.assertExplainsItself(report["after"])
 
-    def test_mobile_foreign_site_page_explains_itself(self):
-        report = run_page(PROBE_MOBILE_EMPTY_LOGS, "600,900",
+    def test_mobile_drive_shell_fits_a_narrow_phone(self):
+        # A foreign-site log source stays off the mobile shell too; the desktop
+        # test above proves the explanation copy. Here the drive shell must
+        # still fit 360px without a horizontal scrollbar or JS error.
+        report = run_page(PROBE_MOBILE_EMPTY_LOGS, "360,844",
                           stub=FETCH_STUB_PLACEHOLDER_SOURCE)
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
-        self.assertTrue(report["tabFound"])
-        self.assertTrue(report["shown"])
-        self.assertIn("only available at site office", report["noteText"])
-        self.assertEqual(report["viewText"],
-                         "Log output is only available at site office.")
-        self.assertEqual([f for f in report["fetches"] if "upstream-app-prod" in f],
-                         [])
+        self.assertTrue(report["appShown"])
+        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertTrue(report["logsHidden"])
         self.assertEqual(report["overflow"], 0)
-        self.assertEqual(report["width"], report["mainWidth"])
+        self.assertLessEqual(report["appOverflow"], 1)
 
 
 if __name__ == "__main__":

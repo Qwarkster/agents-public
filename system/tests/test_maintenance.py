@@ -35,7 +35,10 @@ class MaintenanceTickTest(unittest.TestCase):
         self.conn = db.connect(self.settings.db_path)
         db.init_db(self.conn)
         self.mailbox = inbox.Mailbox(self.settings.mail_dir)
-        self.now = db.utcnow()
+        # Pin to a midday UTC hour: the report assertions add two hours and
+        # must stay on the same UTC date (a late-evening run crossed midnight
+        # and wrote two dated reports).
+        self.now = db.utcnow().replace(hour=10, minute=0, second=0, microsecond=0)
 
     def tearDown(self) -> None:
         self.conn.close()

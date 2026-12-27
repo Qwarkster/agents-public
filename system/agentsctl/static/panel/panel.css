@@ -1,0 +1,2536 @@
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel-2: #1c232c; --line: #2a333d;
+    --fg: #d7dee7; --dim: #8b98a5; --accent: #4c9aff; --ok: #3fb950;
+    --warn: #d29922; --bad: #f85149; --review: #a371f7;
+    /* One token source for queue priority chips, the queue legend, row bars
+       and the send-work priority dropdown, so the key cannot drift. */
+    --pri-urgent: var(--bad); --pri-high: var(--warn); --pri-low: var(--dim);
+    --pri-normal: var(--fg);
+    --q-running-bar: var(--accent); --q-runnable-bar: var(--ok);
+    --q-deferred-bar: var(--warn);
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    /* Measured by measureChrome(); 51px is the one-line header default. It
+       is subtracted from 100dvh so no viewport-relative row can overrun the
+       page bottom. */
+    --header-h: 51px;
+  }
+  * { box-sizing: border-box; }
+  /* 100dvh (with a 100vh fallback for old engines) keeps the shell exactly one
+     visual viewport tall, header included, so main never clips its last row. */
+  body { margin: 0; background: var(--bg); color: var(--fg); display: flex; flex-direction: column;
+         height: 100vh; height: 100dvh; overflow: hidden;
+         font: 14px/1.5 system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); position: sticky; top: 0;
+           background: rgba(14,17,22,.95); backdrop-filter: blur(6px); z-index: 5; }
+  .brand { font-weight: 600; letter-spacing: .2px; }
+  .dim { color: var(--dim); }
+  /* Digital clock: monospace tabular digits, so ticking seconds never reflow
+     the header. It rides #clock-strip, whose margin-left:auto pins the pair to
+     the right edge (and to the right of its own wrapped row on phones).
+     The box hugs HH:MM:SS: no oversized slot, no wrapped digits. */
+  /* Right cluster: queue totals and the clock travel together, so a narrow
+     header wraps the pair instead of letting one overlap the other. */
+  #clock-strip { display: flex; flex: 1 1 14rem; min-width: 0; margin-left: auto;
+                 align-items: center; gap: 8px; }
+  #clock { flex: 0 0 auto; padding: 1px 7px; text-align: right;
+           font-family: var(--mono); font-size: 13px; line-height: 1.25;
+           font-variant-numeric: tabular-nums; letter-spacing: .12em;
+           color: var(--accent); background: #0b0f14; border: 1px solid var(--line);
+           border-radius: 6px; text-shadow: 0 0 8px rgba(76, 154, 255, .35);
+           white-space: nowrap; }
+  /* Queue totals live in the open strip between the dock controls and the
+     clock, not in the queue panel head. Same instrument treatment as the
+     clock; it claims only the free space, centers itself there and truncates
+     rather than colliding when that space gets tight. */
+  #queue-total { flex: 1 1 auto; min-width: 0; text-align: center;
+                 font-family: var(--mono); font-size: 13px; line-height: 1.4;
+                 font-variant-numeric: tabular-nums; letter-spacing: .12em;
+                 color: var(--accent); text-shadow: 0 0 8px rgba(76, 154, 255, .35);
+                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #queue-total:empty { display: none; }
+  /* Deployed release chip: compact, immediately left of the clock and never
+     wraps. The clock's instrument treatment is shared, and an active deploy
+     gets the warning tone; hidden while no live release is known. */
+  #deploy-release { flex: 0 1 auto; min-width: 0; max-width: 14rem;
+                    padding: 1px 7px; font-family: var(--mono); font-size: 12px;
+                    line-height: 1.25; font-variant-numeric: tabular-nums;
+                    letter-spacing: .06em; color: var(--dim);
+                    background: #0b0f14; border: 1px solid var(--line);
+                    border-radius: 6px; white-space: nowrap; overflow: hidden;
+                    text-overflow: ellipsis; }
+  #deploy-release[hidden] { display: none; }
+  #deploy-release.deploying { color: var(--warn); border-color: #5a4422;
+                              background: rgba(210, 153, 34, .12); }
+  .pill { padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px;
+          font-size: 12px; color: var(--dim); }
+  .pill.ok { color: var(--ok); border-color: #23442c; }
+  .pill.bad { color: var(--bad); border-color: #5a2422; }
+  /* Queued restart: warning-toned and compact. It only paints when the state
+     poll says one is queued, but it lives in the header at all times; the
+     hidden attribute takes it out of flow so the header cannot shift. */
+  #restart-indicator { color: var(--warn); border-color: #5a4422;
+                       background: rgba(210, 153, 34, .12); font-weight: 600;
+                       max-width: min(100%, 18rem); overflow: hidden;
+                       white-space: nowrap; text-overflow: ellipsis; }
+  #restart-indicator[hidden] { display: none; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 4px 9px; font-size: 12px; background: transparent; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.on { background: var(--panel-2); color: var(--accent); }
+  /* Following is an ordinary dock panel: same flex column body and the same
+     full height as every other section. */
+  #follow-dock { display: flex; flex-direction: column; gap: 6px;
+                 min-width: 0; min-height: 0; overflow: hidden; }
+  /* The ID display rule above outranks the class-only .hidden-panel rules, so
+     the X close control used to toggle state while Following stayed painted
+     (#884). Restate the hide at matching specificity; the mobile shell's
+     !important member rule still reveals it on a swipe page. */
+  #follow-dock.hidden-panel { display: none; }
+  #follow-dock .follow-body { display: flex;
+      flex-direction: column; gap: 6px; min-height: 0; flex: 1 1 auto; }
+  #follow-dock #d-side { flex: 1 1 auto; min-width: 0;
+      min-height: 0; }
+  /* Panel dock: one auto-flow grid of up to six equal columns and two rows.
+     Every panel is full height and spans both rows; only its width is
+     customizable. There is no per-panel height state, so no stored layout can
+     load a panel at half height. The column count comes from the viewport,
+     never from a per-panel width: no panel pins its own pixel width. */
+  /* One flex row of full-height panels. A band is two dock rows plus the gap,
+     so a wrapped second band starts exactly one band lower and every panel is
+     the same height. A fixed-width panel keeps its share of the SAME band and
+     the flex panels beside it take the remainder; the old grid
+     `grid-column: 1 / -1` made the fixed panel claim a whole band, so its flex
+     siblings wrapped below the fold and looked pushed out of view. Height is
+     always --dock-band, never a function of the panel's width. */
+  main { flex: 1 1 auto; min-height: 0; display: flex; flex-wrap: wrap;
+         gap: var(--dock-gap, 12px); padding: 12px;
+         --dock-row: max(140px, calc((100dvh - var(--header-h, 51px) - 36px) / 2));
+         --dock-band: calc(2 * var(--dock-row) + 12px);
+         align-items: stretch; align-content: flex-start;
+         overflow-y: auto; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+           padding: 10px 12px; margin-bottom: 0; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px;
+              color: var(--dim); margin: 0 0 8px; font-weight: 600; }
+  /* #left dissolves so its panels are grid items of main, next to Send work. */
+  #left { display: contents; }
+  body.mode-columns main > .panel, body.mode-columns .mode-columns > .panel,
+  body.mode-columns .composer {
+    flex: 1 1 200px; height: var(--dock-band, auto);
+    min-width: 0; min-height: 0; overflow-y: auto; }
+  body.mode-columns .panel.hidden-panel { display: none; }
+  /* Fixed width = a % of the row band, never the whole row. The panel stays in
+     its flex line, so its siblings keep flexing in the remainder instead of
+     wrapping below it. The band height is restated so the width toggle can
+     never change the height, and the clamp keeps a narrow band from collapsing
+     the panel to nothing (or outgrowing the band).
+
+     flex-shrink MUST stay 1 and the width MUST pay for its share of the flex
+     gap: `main` is a wrapping flex row with a 12px column gap, and line
+     breaking uses the pre-shrink width, so two panels pinned at 50% (100% +
+     one gap) would break onto a second row and grow the dock. Subtracting
+     half a gap resolves each pinned panel to (row - gap) / 2, which is exactly
+     what two flex panels compute: fixed 50% + fixed 50% and flex + flex land
+     on identical geometry. Only Send work and Following can be pinned, so at
+     most two panels carry this correction.
+  */
+  body.mode-columns .panel.ws-fixed,
+  body.mode-columns .composer.ws-fixed {
+    flex: 0 1 auto; align-self: stretch;
+    width: clamp(220px, calc(var(--compose-w, 30%) - var(--dock-gap, 12px) / 2),
+                100%);
+    max-width: 100%; max-height: 100%; min-width: 0;
+    height: var(--dock-band, auto); overflow-y: auto; }
+  /* Layout container ("Box"): a dock section that stacks other panels in a
+     column. It is an ordinary flex sibling of the full-height panels, so it
+     keeps the same band height and the same flex/30/40/50 width control. The
+     box paints no frame of its own - only its head separates it from the
+     panels it stacks - so a member is never inset by an extra gutter. Boxes
+     are not singleton: any workspace may hold any number of them beside plain
+     full-height panels. */
+  /* syncBoxes() appends containers to #left, so the parent is #left (a
+     .mode-columns section) and never main: a container rule scoped to main
+     matches nothing. The ID also outranks the band rule at :102, which is
+     what lets the box drop .panel's padding and own its flex column. */
+  body.mode-columns #left > .panel.box {
+    height: var(--dock-band, auto); display: flex; flex-direction: column;
+    padding: 0; overflow: hidden; background: transparent;
+    border-width: 0; border-style: none; }
+  /* A pinned container is a pinned dock item like any other. It takes the
+     same #755 contract as .panel.ws-fixed above - flex 0 1 auto plus its own
+     share of the 12px flex gap - and restates it here at this rule's ID
+     specificity, so the container rule can never hand the box back to the
+     band's `flex: 1 1 200px`: that would let a pinned container claim the
+     whole row and push every sibling onto the next one. */
+  body.mode-columns #left > .panel.box.ws-fixed {
+    flex: 0 1 auto; align-self: stretch;
+    width: clamp(220px, calc(var(--compose-w, 30%) - var(--dock-gap, 12px) / 2),
+                100%);
+    max-width: 100%; min-width: 0; }
+  /* The ID in the band rule above outranks the generic hide rules, so a box
+     owned by another workspace would stay painted as an empty band.
+     Restate the hide at the same specificity. */
+  body.mode-columns #left > .panel.box.hidden-panel { display: none; }
+  .panel.box > .panel-head { flex: 0 0 auto; margin: 0; padding: 10px 12px 6px;
+    display: flex; align-items: center; gap: 6px; }
+  /* The desktop sticky-head rule (body.mode-columns #left > .panel >
+     .panel-head) outranks the box head above and would strip its side padding
+     and paint a solid band inside the transparent container. Restate the box
+     head at container specificity. */
+  body.mode-columns #left > .panel.box > .panel-head {
+    padding: 10px 12px 6px; background: transparent; }
+  .panel.box > .panel-head h2 { margin: 0; flex: 1 1 auto; min-width: 0; }
+  .panel.box .box-width { flex: none; }
+  .panel.box .box-width button { font-size: 10px; line-height: 14px; padding: 0 4px; }
+  /* Child reorder arrows: each boxed panel's head carries its own pair, so a
+     move is always relative to the siblings it is stacked with. Hidden at rest
+     everywhere except directly inside a container body. */
+  .ph-box-move { font-size: 11px; line-height: 16px; padding: 0 4px;
+    background: transparent; color: var(--dim); cursor: pointer;
+    display: none; }
+  .panel.box > .box-body .ph-box-move { display: inline-block; }
+  .ph-box-move:disabled { opacity: .35; cursor: default; }
+  .ph-box-move:focus-visible { outline: 2px solid var(--accent);
+    outline-offset: 1px; }
+  /* Box title: a label that becomes an inline input on click (or Enter while
+     focused). It stays a plain label at rest so the head row keeps the panel
+     rhythm; the edit field inherits the heading type so the rename does not
+     reflow the row. A blank title is a legitimate state, so the label keeps
+     its padding and a line box of height: an empty span would otherwise be
+     zero-height. 1.2em is the normal line box, so a named title does not
+     reflow the head row. */
+  .panel.box .box-title { flex: 1 1 auto; min-width: 0; cursor: text;
+    min-height: 1.2em; border-radius: 4px; padding: 1px 3px; margin: -1px -3px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panel.box .box-title:hover { background: var(--panel-2); }
+  .panel.box .box-title:focus-visible { outline: 2px solid var(--accent);
+    outline-offset: 1px; }
+  .panel.box .box-title-edit { flex: 1 1 auto; min-width: 0; font: inherit;
+    text-transform: uppercase; letter-spacing: .8px; color: var(--fg);
+    background: var(--bg); border: 1px solid var(--accent);
+    border-radius: 4px; padding: 0 3px; }
+  /* Explicit insertion zone between dock siblings (and past the last one)
+     while a drag is live. The `order` ties with the section that follows it,
+     so document order decides the slot in the stacked page and in the flex
+     columns layout alike; it is only rendered during a drag, so it can never
+     disturb the resting grid or the box width rules. */
+  /* The stack target: a column flow whose children flex-fill the remaining
+     height. gap is the same --dock-gap the panel row uses, so a stacked pair
+     and a side-by-side pair share one spacing scale. The body is never a
+     scroll container: each member owns its own scrollport (a panel's
+     .panel-body, or the composer itself), so the box stays a clipped band. */
+  .panel.box > .box-body { flex: 1 1 auto; min-height: 0; display: flex;
+    flex-direction: column; gap: var(--dock-gap, 12px); padding: 0; }
+  /* The container owns the width control for everything it stacks. A nested
+     panel's own Flex/30/40/50 switch cannot affect its width (the child
+     rules below always fill the column), so membership is the selector and
+     no per-panel state or JS is needed: the switch is painted here and comes
+     back by itself when the panel leaves the box. The container's own control
+     sits in its .panel-head, outside .box-body, so it is never matched. */
+  .panel.box > .box-body [data-panel-width] { display: none; }
+  /* Every stacked panel is its own scroll context. flex: 1 1 0 plus
+     min-height: 0 bounds the child to its slice of the stack, so the box never
+     grows past its band; overflow: hidden keeps a card from painting over its
+     neighbour while the body below is the real scrollport. Without this chain
+     the box's own overflow: hidden simply clipped tall content. */
+  .panel.box > .box-body > .panel {
+    flex: 1 1 0; height: auto; width: auto; min-height: 0; margin: 0;
+    align-self: stretch; display: flex; flex-direction: column;
+    overflow: hidden; }
+  /* Send work has no .panel-body to scroll: its form is a direct child, so
+     the composer itself is the stack's scrollport, and a pinned % width gives
+     way to the column like any other stack child. The .ws-fixed restatement is
+     needed because that dock-item rule is (0,3,1) and outranks this one: a
+     composer pinned to 30% would otherwise stay narrow inside the box. */
+  .panel.box > .box-body > .composer {
+    overflow-y: auto; overscroll-behavior: contain;
+    width: auto; max-width: none; }
+  .panel.box > .box-body > .composer.ws-fixed {
+    flex: 1 1 0; align-self: stretch;
+    width: auto; max-width: none; height: auto; max-height: none; }
+  /* The body is the scroll root, so the title row and its filters stay put
+     while rows move under them - the same reading order as a full-height
+     panel. It has to be a direct child selector: this is the chain the real
+     DOM has (#left > .panel.box > .box-body > .panel). */
+  .panel.box > .box-body > .panel > .panel-head { flex: 0 0 auto; }
+  .panel.box > .box-body > .panel > .panel-body {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+    overscroll-behavior: contain; }
+  /* This rule sets display, so it outranks the generic hide rule and a panel
+     stacked in a box owned by another workspace would stay painted. Restate
+     the hide above the child rule's specificity. */
+  .panel.box > .box-body > .panel.hidden-panel { display: none; }
+  /* A box paints no border in either state: the empty drop target is the
+     "Drop a panel here" copy in the body, and a populated box reads as its
+     stacked panels. The state lives on the container itself
+     (syncBoxes/applyBoxMembership toggle `.empty` from the real child count),
+     so one rule covers both the desktop band and the <=900px stacked page. */
+  .panel.box.empty > .box-body::after { content: "Drop a panel here";
+    color: var(--dim); font-size: 12px; margin: auto; }
+  .box-add { font-size: 12px; line-height: 16px; padding: 3px 9px;
+    border-radius: 999px; border: 1px solid var(--line);
+    background: transparent; color: var(--dim); cursor: pointer; }
+  .box-add:hover { border-color: var(--accent); color: var(--accent); }
+  .box-add:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* Columns mode: every panel is its own scroll container, so pin the title
+     row and its controls (counts, filters, backlog tick) to the panel's top
+     edge. Each panel head carries the top padding and paints the panel's own
+     surface (var(--panel), the .panel background), not a darker app token:
+     the sticky band must read as the card showing through, not as a separate
+     bar, while still hiding scrolling rows. The head's bottom padding
+     replaces the last child's own margin so it closes flush with no layout
+     shift. Tabs mode and <=900px stacking keep plain headers. */
+  @media (min-width: 901px) {
+    /* The head owns the panel's top padding, so it starts flush with the
+       scrollport: no 10px slide (and no uncovered strip) on the first scroll. */
+    body.mode-columns #left > .panel { padding-top: 0; }
+    body.mode-columns #left > .panel > .panel-head {
+      position: sticky; top: 0; z-index: 2;
+      padding: 10px 0 8px;
+      background: var(--panel); }
+    body.mode-columns #left > .panel > .panel-head > :last-child { margin-bottom: 0; }
+    /* Send work lives outside #left, so re-appending panels cannot move it.
+       --dock-order (written from the combined dockOrder() on every render and
+       on every drag preview) is therefore the placement source for all grid
+       panels. Without this rule a send-work drag saved composeAt and repainted
+       nothing, so the panel looked undraggable. Desktop only: the stacked
+       mobile layout keeps its own #left/send-work order. */
+    body.mode-columns main > .panel, body.mode-columns #left > .panel {
+      order: var(--dock-order, 0); }
+  }
+  /* Send work and the Following panel are grid sections like the rest; their
+     place comes from DOM order, which dock.order re-appends. */
+  @media (max-height: 700px) {
+    body.mode-columns main > .panel, body.mode-columns #left > .panel,
+    body.mode-columns .composer { min-height: 100px; }
+  }
+  #d-side { display: flex; flex-direction: column; gap: 8px;
+            min-height: 0; overflow: hidden; }
+  /* Workspace switcher: lives in the header so the observation column keeps
+     its full height. Workspaces are positional (1-4) with no category and no
+     fixed panel set: any panel can be moved to any workspace, and each panel
+     is on exactly one of them. The order, placement and per-workspace hidden
+     map persist in localStorage. This toolbar is the only common chrome;
+     every panel, Send work included, belongs to one workspace at a time. */
+  #dock-bar { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 6px; align-items: center;
+              min-width: 0; padding: 0; }
+  #dock-workspaces { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  /* Workspace icons are plain tab switches, never drop targets: a panel moves
+     by being pulled into the destination, not pushed onto a tab. Keep the
+     larger 64px width and icon size, but halve the vertical padding so the
+     strip is the same width yet visibly shorter. */
+  .ws-tab { display: inline-flex; align-items: center; justify-content: center;
+            width: 64px; padding: 10px 0; border-radius: 12px;
+            font-size: 22px; font-weight: 600; line-height: 1;
+            border: 1px solid var(--line); background: transparent;
+            color: var(--dim); cursor: pointer;
+            transition: border-color .12s, color .12s, background .12s; }
+  .ws-tab:hover { border-color: var(--accent); color: var(--accent); }
+  .ws-tab.on { border-color: var(--accent); color: var(--accent); background: var(--panel-2); }
+  .ws-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* Outbox panel: the destination for agent mail the human has to see.
+     Rows are newest first; unread keeps a left rule, needs_input raises the
+     whole panel (or its tab/menu chip when it is elsewhere). */
+  #outbox { display: flex; flex-direction: column; gap: 4px; }
+  .ob-item { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+             background: var(--panel-2); cursor: pointer; }
+  .ob-item:hover, .ob-item:focus-visible { border-color: var(--accent); }
+  .ob-item.unread { border-left: 3px solid var(--accent); }
+  .ob-item.needs { border-left: 3px solid var(--warn); }
+  .ob-subj { font-size: 12px; overflow-wrap: anywhere; }
+  .ob-meta { display: flex; gap: 6px; align-items: center; font-size: 11px;
+             color: var(--dim); flex-wrap: wrap; }
+  .ob-meta .spacer { margin-left: auto; }
+  .ob-link { color: var(--accent); font-size: 11px; }
+  .ob-answer-btn { margin-top: 6px; font-size: 11px; }
+  .ob-answer { margin-top: 6px; }
+  .ob-answer .answer-box { margin: 0; }
+  .ob-sent { font-size: 12px; color: var(--ok); }
+  .panel.needs-alert { border-color: var(--warn);
+                       box-shadow: 0 0 0 2px rgba(210, 153, 34, .35); }
+  .panel.needs-alert > .panel-head h2::after { content: "needs input"; color: var(--warn);
+      font-size: 10px; text-transform: uppercase; letter-spacing: .6px; }
+  .ws-tab.needs { border-color: var(--warn); color: var(--warn); }
+  .ws-tab.needs::after { content: "•"; margin-left: 3px; }
+  .pull-tab.needs { border-color: var(--warn); color: var(--warn); }
+  /* Add Panel: the desktop header's one panel selector. The button borrows the
+     workspace tab's shape (64px, same border and pill radius) so the header
+     never grows with the panel set; the chips live in the menu underneath it.
+     The menu is a 4-column grid that scrolls internally and is never allowed
+     to widen the header. Dragging a chip into a box rehomes/stacks it; a
+     pointer click adds nothing and a drop never closes the menu. */
+  #dock-add { position: relative; display: flex; align-items: center;
+              flex: 0 0 auto; }
+  #dock-add-panel { gap: 1px; }
+  #dock-add-panel .ap-grip { color: var(--accent); font-weight: 700;
+                             letter-spacing: -1px; }
+  #dock-add-panel[aria-expanded="true"] { border-color: var(--accent);
+      color: var(--accent); background: var(--panel-2); }
+  #dock-pull { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
+               display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+               gap: 4px; padding: 8px; width: min(30rem, calc(100vw - 2rem));
+               max-height: min(60vh, 22rem); overflow-y: auto;
+               background: var(--panel); border: 1px solid var(--line);
+               border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
+  #dock-pull[hidden] { display: none; }
+  /* Below the one-row desktop layout (#dock-bar can wrap after the brand and
+     health pills) a left-anchored 30rem menu starts too far right and its last
+     columns land past the viewport, where body overflow:hidden makes them
+     unreachable. Anchor it to the button's right edge there instead. */
+  @media (max-width: 1099px) {
+    #dock-pull { left: auto; right: 0; }
+  }
+  #dock-pull .pull-tab { min-width: 0; white-space: nowrap; overflow: hidden;
+                         text-overflow: ellipsis; }
+  /* Menu chips are grab targets: a chip dragged into a box
+     adds the panel there, and a pointer click adds nothing (2026-11-28). The
+     glyph is the same grip a panel head uses, and nothing here places a panel
+     beside a box. */
+  .pull-tab { font-size: 12px; line-height: 16px; padding: 3px 9px;
+              border-radius: 999px; border: 1px solid var(--line);
+              background: transparent; color: var(--dim); cursor: grab; }
+  .pull-tab[aria-grabbed="true"] { cursor: grabbing; }
+  .pull-tab::before { content: "\2807  "; color: var(--accent); font-weight: 700; }
+  .pull-tab:hover { border-color: var(--accent); color: var(--accent); }
+  .pull-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* A menu with nothing left to add says so instead of reading as a broken
+     control; it spans the grid so the note is one line. */
+  #dock-pull .pull-empty { grid-column: 1 / -1; font-size: 12px; line-height: 16px;
+                           color: var(--dim); padding: 2px 3px; white-space: nowrap; }
+  /* A chip has no resting "chosen" style. Choosing a panel paints it, so an
+     accent border or inset ring left on a chip reads as a state the menu does
+     not have (2026-11-28 human report: the History option looked selected
+     beside siblings that were neutral). The reveal itself is the cue. */
+  /* Desktop keeps the per-panel grab handle and the X close control (#424,
+     #825). The mobile shell hides both inside its gate below: HTML5 drag has
+     no touch support and the swipe strip is the only switcher there. The head
+     stays focusable so arrows reorder and Alt+1-4 moves workspaces with or
+     without a visible grab affordance. */
+  .ph-grip { cursor: grab; letter-spacing: -1px; }
+  .ph-grip:active { cursor: grabbing; }
+  .ph-hide { display: inline-block; }
+  .panel.box .ph-box-remove { font-size: 12px; line-height: 16px; padding: 0 5px;
+    background: transparent; color: var(--dim); cursor: pointer; }
+  .panel.box .ph-box-remove:hover { border-color: var(--bad); color: var(--bad); }
+  /* The in-flight section keeps its painted place and size: the 1px drag proxy
+     keeps the browser's ghost copy away, so opacity alone marks the source. */
+  .panel.dragging { opacity: .55; }
+  /* A container drags among containers only, and the dock paints the final
+     layout under the pointer: the dragged box sits in the slot it would take,
+     so drag is insertion (not a swap). No ghost, placeholder, swap outline or
+     inter-box insertion bar is painted, and no element is resized. */
+  /* A panel has no slot beside a box, only inside one. The container's border
+     width is 0 in every state, so this accent border-color paints nothing;
+     the in-box .dock-gap caret is the only destination cue, and the page
+     gutter, the header and the space between boxes stay ordinary no-drop
+     ground. */
+  body.dock-dragging-panel .panel.box:not(.dragging) {
+    border-color: var(--accent); }
+  /* A hovered box paints no target outline of its own: the .dock-gap caret
+     inside it already shows where the panel will land, and a second frame on
+     the box and its body read as a loud double highlight. */
+  /* Insertion slots inside one stack. A panel reorders among the members of
+     the box that already holds it, so these are never painted between boxes. */
+  .dock-gap { flex: 0 0 10px; align-self: stretch; min-height: 10px;
+    border-radius: 6px; border: 1px dashed transparent; display: none; }
+  body.dock-dragging-panel .dock-gap { display: block; }
+  body.dock-dragging-panel .dock-gap.on { border-color: var(--accent);
+    background: var(--panel-2); }
+  .panel > .panel-head h2[tabindex] { cursor: default; border-radius: 4px; }
+  .panel > .panel-head h2[tabindex]:focus-visible { outline: 2px solid var(--accent);
+    outline-offset: 2px; }
+  /* A workspace may legitimately be empty; say so instead of showing a hole. */
+  #ws-empty { color: var(--dim); font-size: 13px; line-height: 1.5;
+              background: var(--panel); border: 1px dashed var(--line);
+              border-radius: 8px; padding: 12px; }
+  #ws-empty[hidden] { display: none; }
+  .panel h2 { display: flex; align-items: center; gap: 6px; }
+  .ph-tools { margin-left: auto; display: inline-flex; gap: 2px; align-items: center; }
+  .ph-tools button { padding: 0 5px; font-size: 11px; line-height: 16px; background: transparent;
+                     color: var(--dim); cursor: pointer; }
+  .ph-tools button:hover { border-color: var(--accent); color: var(--accent); }
+  #left.mode-columns > .panel.hidden-panel { display: none; }
+  .agent { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px;
+           padding: 6px 8px; border-radius: 6px; cursor: default; }
+  .agent.has-run { cursor: pointer; }
+  .agent.has-run:hover, .agent.has-run:focus-visible { background: var(--panel-2); }
+  .agent.has-run:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .agent .name { font-weight: 600; }
+  .agent .role { color: var(--dim); font-size: 12px; grid-column: 1; }
+  .agent .state { grid-row: 1 / span 2; align-self: center; font-size: 12px; }
+  .s-idle { color: var(--dim); } .s-running { color: var(--accent); }
+  .s-needs_input { color: var(--warn); } .s-dead, .s-failed { color: var(--bad); }
+  .s-user_review { color: var(--review); }
+  .msg { padding: 6px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
+  .msg:hover { background: var(--panel-2); }
+  .msg.sel { border-color: var(--accent); background: var(--panel-2); }
+  .msg .subj { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg .meta { color: var(--dim); font-size: 12px; display: flex; gap: 8px; }
+  .badge { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); }
+  .badge.done { color: var(--ok); } .badge.queued { color: var(--dim); }
+  .badge.running, .badge.claimed { color: var(--accent); }
+  .badge.needs_input { color: var(--warn); } .badge.dead, .badge.failed { color: var(--bad); }
+  .badge.user_review { color: var(--review); }
+  /* Send-work Active Agents control: one row with label, slider and status
+     text. It wraps cleanly at narrow widths instead of overflowing the
+     composer. The whole group stays [hidden] until the server's payload
+     carries an enabled low_power block, so an older build never paints a
+     control whose writes would 404. */
+  .compose-controls { gap: 8px; flex-wrap: wrap; align-items: center;
+    font-size: 12px; min-width: 0; }
+  .low-power { display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+    font-size: 12px; min-width: 0; }
+  .low-power[hidden] { display: none; }
+  .low-power-label { font-size: 12px; color: var(--dim); white-space: nowrap; }
+  .low-power-slider { flex: 1 1 120px; min-width: 96px; max-width: 220px;
+    height: 24px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .low-power-slider:disabled { opacity: .55; cursor: default; }
+  .low-power-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .low-power-note { font-size: 11px; min-width: 0; overflow-wrap: anywhere; }
+  .q-defer-wrap { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .q-defer { flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px;
+    border: 1px solid var(--line); background: transparent; color: var(--dim);
+    cursor: pointer; }
+  .q-defer:hover { border-color: var(--accent); color: var(--accent); }
+  .q-defer:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .q-defer:disabled { opacity: .55; cursor: default; }
+  .badge.deferred { color: var(--warn); border-color: var(--warn); }
+  .q-count.review { color: var(--review); border-color: #3d2b5c; }
+  /* Terminal but not completed: review rows never offer a reply textarea. */
+  .q-item .q-done, .review-head .q-done { flex: none; font-size: 11px; padding: 1px 8px;
+    border-radius: 999px; border: 1px solid var(--review); background: transparent;
+    color: var(--review); cursor: pointer; }
+  .q-item .q-done:hover, .review-head .q-done:hover { background: var(--panel-2); }
+  .q-item .q-done:disabled, .review-head .q-done:disabled { opacity: .55; cursor: default; }
+  .q-item .t .q-done { margin-left: 6px; vertical-align: 1px; }
+  .review-head { display: flex; align-items: baseline; gap: 8px; padding: 6px 9px 0;
+    font-size: 12px; color: var(--review); }
+  .review-head .dim { color: var(--dim); }
+  /* One bulk acknowledgement sits beside the heading / Queue title. It reuses
+     the per-row Done tokens, stays hidden with zero review rows, and gives way
+     to the heading on narrow widths instead of overflowing the panel head. */
+  .review-head .review-clear, .panel-head .review-clear { margin-left: auto;
+    flex: none; white-space: nowrap; align-self: center; }
+  .panel-head .review-clear { margin-bottom: 0; }
+  .review-clear[hidden] { display: none; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line);
+          background: transparent; color: var(--dim); cursor: pointer; }
+  .chip:hover { border-color: var(--accent); }
+  .chip.on { border-color: var(--accent); color: var(--accent); background: var(--panel-2); }
+  .chip .n { opacity: .7; margin-left: 4px; }
+  /* Self-improvement backlog: one compact row per item, colour-coded by the
+     row's Status value. Every colour is a theme token (--ok/--accent/--warn/
+     --bad/--review/--dim), so the whole panel follows a light or dark palette
+     without a second set of literals. The text label stays, so colour is
+     never the only signal. */
+  .si-chip { --sc: var(--dim); }
+  .si-chip.ready { --sc: var(--ok); }
+  .si-chip.in_progress { --sc: var(--accent); }
+  .si-chip.pending { --sc: var(--warn); }
+  .si-chip.gated { --sc: var(--review); }
+  .si-chip.blocked { --sc: var(--bad); }
+  .si-chip.done { --sc: var(--ok); }
+  .si-chip.dropped, .si-chip.unknown { --sc: var(--dim); }
+  .si-chip[aria-pressed="true"] {
+    border-color: var(--sc); color: var(--sc); background: var(--panel-2); }
+  .si-chip[aria-pressed="false"] { opacity: .55; }
+  .si-chip[aria-pressed="false"]:hover {
+    opacity: 1; border-color: var(--sc); color: var(--sc); }
+  /* Outbox type chips (needs input / mail / acks) use the same token palette
+     as the inbox and self-improvement bars; the label carries the type, colour
+     only reinforces it. */
+  .ob-chip { --sc: var(--dim); }
+  .ob-chip.needs_input { --sc: var(--warn); }
+  .ob-chip.mail { --sc: var(--accent); }
+  .ob-chip.ack { --sc: var(--dim); }
+  .ob-chip.on { border-color: var(--sc); color: var(--sc); background: var(--panel-2); }
+  .ob-chip[aria-pressed="false"] { opacity: .55; }
+  .ob-chip[aria-pressed="false"]:hover {
+    opacity: 1; border-color: var(--sc); color: var(--sc); }
+  .ob-item[hidden] { display: none; }
+  .si-list { list-style: none; margin: 0; padding: 0; }
+  .si-row { display: grid; align-items: center; gap: 4px 8px;
+            grid-template-columns: auto 64px minmax(0, 1fr) auto auto;
+            padding: 5px 6px 5px 8px; font-size: 13px; min-width: 0;
+            border-left: 3px solid var(--line); border-bottom: 1px dashed var(--line); }
+  .si-row:last-child { border-bottom: 0; }
+  .si-row:hover { background: var(--panel-2); }
+  .si-row.ready { border-left-color: var(--ok); }
+  .si-row.in_progress { border-left-color: var(--accent); }
+  .si-row.pending { border-left-color: var(--warn); }
+  .si-row.gated { border-left-color: var(--review); }
+  .si-row.blocked { border-left-color: var(--bad); }
+  .si-row.done { border-left-color: var(--ok); }
+  .si-row.dropped, .si-row.unknown { border-left-color: var(--line); }
+  .si-row.done, .si-row.dropped { opacity: .74; }
+  .si-status { --sc: var(--dim); white-space: nowrap; font-size: 11px;
+               line-height: 16px; padding: 0 6px; border-radius: 999px;
+               border: 1px solid var(--sc); color: var(--sc);
+               background: color-mix(in srgb, var(--sc) 14%, transparent); }
+  .si-status.ready { --sc: var(--ok); font-weight: 600; }
+  .si-status.in_progress { --sc: var(--accent); }
+  .si-status.pending { --sc: var(--warn); }
+  .si-status.parked { --sc: var(--warn); }
+  .si-status.gated { --sc: var(--review); }
+  .si-status.blocked { --sc: var(--bad); }
+  .si-status.done { --sc: var(--ok); }
+  .si-status.dropped, .si-status.unknown { --sc: var(--dim); }
+  .si-id { font-family: var(--mono); font-size: 11px; color: var(--dim);
+           white-space: nowrap; }
+  .si-title { min-width: 0; overflow: hidden; text-overflow: ellipsis;
+              white-space: nowrap; }
+  .si-row.done .si-title, .si-row.dropped .si-title { color: var(--dim); }
+  .si-meta { font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .si-notes-btn { padding: 1px 7px; font-size: 11px; line-height: 18px; flex: none; }
+  .si-notes { grid-column: 1 / span 5; margin: 2px 0 4px; padding: 6px 8px;
+              border: 1px solid var(--line); border-radius: 6px;
+              background: var(--panel-2); color: var(--dim); font-size: 12px;
+              white-space: pre-wrap; overflow-wrap: anywhere;
+              max-height: 14em; overflow-y: auto; }
+  .si-notes[hidden] { display: none; }
+  .si-empty { color: var(--dim); font-size: 13px; padding: 6px 2px; }
+  .si-empty-counts { display: block; font-family: var(--mono); font-size: 11px;
+                     margin-top: 2px; }
+  /* Sprint view: rows grouped by status, each group with its own count. The
+     sprint chips are single-select (all / W1 / W2 / …); the status chips above
+     stay multi-select. Both reuse the same theme tokens, so light and dark
+     palettes need no second set of literals. */
+  .si-sprint { --sc: var(--accent); }
+  .si-sprint[aria-pressed="true"] {
+    border-color: var(--sc); color: var(--sc); background: var(--panel-2); }
+  .si-sprint[aria-pressed="false"] { opacity: .55; }
+  .si-sprint[aria-pressed="false"]:hover {
+    opacity: 1; border-color: var(--sc); color: var(--sc); }
+  .si-group { margin: 0 0 10px; min-width: 0; }
+  .si-group:last-child { margin-bottom: 0; }
+  .si-group-head { display: flex; align-items: center; gap: 6px; margin: 6px 0 2px;
+                   padding: 0 2px; font-size: 11px; color: var(--dim); }
+  .si-group-count { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .si-detail { grid-column: 1 / span 5; display: flex; flex-wrap: wrap;
+               align-items: center; gap: 4px 8px; min-width: 0;
+               font-size: 11px; color: var(--dim); }
+  .si-owner, .si-wave { white-space: nowrap; }
+  .si-owner.unowned { opacity: .7; }
+  .si-wave { font-family: var(--mono); }
+  .si-pr, .si-merge { color: var(--accent); text-decoration: none; white-space: nowrap; }
+  .si-depends { color: var(--warn); overflow-wrap: anywhere; }
+  .si-pr:hover, .si-merge:hover { text-decoration: underline; }
+  /* The tick badge stays a one-line, glanceable stamp; the full summary is
+     always reachable without hover through a details/summary disclosure, so
+     the ellipsis never hides text a reader cannot open. */
+  #backlog-tick { display: flex; flex-wrap: wrap; align-items: baseline;
+                  gap: 2px 8px; max-width: 100%; min-width: 0; }
+  #backlog-tick .tick-line { display: inline-block; min-width: 0; max-width: 100%;
+                             overflow: hidden; text-overflow: ellipsis;
+                             white-space: nowrap; }
+  #backlog-tick .tick-more { flex: 1 1 100%; min-width: 0; font-size: 11px; }
+  #backlog-tick .tick-more > summary { cursor: pointer; color: var(--accent); }
+  #backlog-tick .tick-more > summary:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px; }
+  #backlog-tick .tick-full { margin: 2px 0 0; color: var(--dim);
+                             white-space: normal; overflow-wrap: anywhere;
+                             max-height: 12em; overflow-y: auto; }
+  @media (max-width: 600px) {
+    .si-row { display: flex; flex-wrap: wrap; }
+    .si-title { flex: 1 1 100%; order: 1; white-space: normal;
+                overflow-wrap: anywhere; }
+    .si-notes { flex: 1 1 100%; order: 2; }
+    .si-detail { flex: 1 1 100%; order: 3; }
+    .si-notes-btn { min-height: 32px; }
+  }
+  .badge.cat { color: var(--dim); border-style: dashed; cursor: pointer; }
+  .badge.cat:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .badge.cat.human { color: var(--accent); border-color: var(--accent); }
+  .badge.cat.standup { color: #a371f7; }
+  .badge.cat.triage { color: #39c5cf; }
+  .badge.cat.report { color: var(--ok); }
+  .active-run { padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+  .active-run:hover { background: var(--panel-2); }
+  .active-run .t { color: var(--accent); }
+  .active-run.stale { opacity: .7; }
+  .active-run.stale .t { color: var(--dim); }
+  .active-run .stale-tag { color: var(--dim); font-size: 11px; }
+  .empty { color: var(--dim); font-size: 13px; padding: 4px 0; }
+  .inbox-note { color: var(--dim); font-size: 12px; padding: 6px 0 0; }
+  /* Metrics: tiles, a dependency-free SVG chart and compact tables. Everything
+     uses the page tokens so the panel inherits the app's surfaces and borders;
+     the chart is a single column of stacked blocks that wraps at 600px. */
+  #metrics-window { margin-top: 2px; }
+  .m-block { margin-bottom: 12px; }
+  .m-block:last-child { margin-bottom: 0; }
+  .m-block h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
+                color: var(--dim); margin: 0 0 6px; font-weight: 600; }
+  .m-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+  .m-tile { border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
+            background: var(--panel-2); min-width: 0; }
+  .m-tile .m-val { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums;
+                   overflow-wrap: anywhere; }
+  .m-tile .m-label { font-size: 11px; color: var(--dim); text-transform: uppercase;
+                     letter-spacing: .5px; }
+  .m-tile .m-sub { font-size: 11px; color: var(--dim); }
+  .m-chart { position: relative; border: 1px solid var(--line); border-radius: 6px;
+             background: var(--panel-2); padding: 6px; overflow: visible; }
+  .m-chart-body { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px; }
+  .m-chart-plot { position: relative; min-width: 0; }
+  .m-chart svg { display: block; width: 100%; height: 130px; }
+  .m-chart .grid { stroke: var(--line); stroke-width: 1; }
+  .m-chart .bar-input { fill: var(--accent); }
+  .m-chart .bar-output { fill: var(--ok); }
+  .m-chart .bar-cache { fill: var(--review); }
+  /* Y-axis labels are HTML, not SVG text: preserveAspectRatio=none would
+     stretch SVG glyphs. Each label sits on the same fraction as a gridline. */
+  .m-yaxis { position: relative; height: 130px; min-width: 26px; font-size: 10px;
+             color: var(--dim); font-variant-numeric: tabular-nums; }
+  .m-yaxis span { position: absolute; right: 3px; line-height: 1;
+                  white-space: nowrap; transform: translateY(-50%); }
+  .m-yaxis span.first { transform: none; }
+  .m-yaxis span.last { transform: translateY(-100%); }
+  /* One transparent, focusable button per bucket over the SVG. */
+  .m-hits { position: absolute; top: 0; left: 0; right: 0; height: 130px;
+            display: grid; }
+  .m-hit { appearance: none; background: transparent; border: 0; padding: 0;
+           margin: 0; color: transparent; font: inherit; }
+  .m-hit:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* Wide enough for a label plus "<count> tokens · <pct>" on one row. */
+  .m-tip { position: absolute; top: 2px; z-index: 2; max-width: 240px;
+           padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px;
+           background: var(--panel); color: var(--fg); font-size: 11px;
+           box-shadow: 0 2px 8px rgba(0, 0, 0, .35); pointer-events: none;
+           white-space: nowrap; }
+  .m-tip[hidden] { display: none; }
+  .m-tip.mid { left: 50%; transform: translateX(-50%); }
+  .m-tip.start { left: 0; }
+  .m-tip.end { right: 0; }
+  .m-tip .m-tip-total { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .m-tip .m-tip-when { color: var(--dim); margin-bottom: 2px; }
+  .m-tip .m-tip-row { display: flex; justify-content: space-between; gap: 10px;
+                      color: var(--dim); font-variant-numeric: tabular-nums; }
+  .m-tip .m-tip-cost { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--line);
+                       font-variant-numeric: tabular-nums; }
+  .m-tip .m-tip-cost[hidden] { display: none; }
+  .m-xaxis { display: grid; gap: 0; margin-top: 3px; font-size: 10px;
+             color: var(--dim); font-variant-numeric: tabular-nums; }
+  .m-xaxis span { min-width: 0; overflow: hidden; white-space: nowrap;
+                  text-align: center; text-overflow: ellipsis; }
+  .m-chart-note { margin-top: 4px; font-size: 11px; color: var(--dim); }
+  .m-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px;
+              font-size: 11px; color: var(--dim); }
+  .m-legend .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+                  margin-right: 4px; vertical-align: middle; }
+  .m-legend .sw.input { background: var(--accent); }
+  .m-legend .sw.output { background: var(--ok); }
+  .m-legend .sw.cache { background: var(--review); }
+  .m-table-wrap { overflow-x: auto; }
+  .m-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .m-table th, .m-table td { text-align: right; padding: 4px 6px;
+                             border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .m-table th:first-child, .m-table td:first-child { text-align: left;
+    white-space: normal; overflow-wrap: anywhere; }
+  .m-table th { color: var(--dim); font-weight: 600; font-size: 11px;
+                text-transform: uppercase; letter-spacing: .4px; }
+  .m-table tr:last-child td { border-bottom: 0; }
+  .m-sort { background: transparent; border: 0; color: inherit; font: inherit;
+            text-transform: inherit; letter-spacing: inherit; padding: 0;
+            cursor: pointer; }
+  .m-sort:hover, .m-sort:focus-visible { color: var(--accent); }
+  .m-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .m-bar { display: flex; height: 6px; min-width: 60px; border-radius: 3px;
+           overflow: hidden; background: var(--line); }
+  .m-bar span { display: block; height: 100%; }
+  .m-bar .in { background: var(--accent); }
+  .m-bar .out { background: var(--ok); }
+  .m-bar .cache { background: var(--review); }
+  .m-breakdown { display: flex; align-items: center; gap: 8px; }
+  .m-breakdown .m-bar { flex: 1 1 auto; }
+  .m-breakdown .dim { font-size: 11px; white-space: nowrap; }
+  .m-list { display: flex; flex-direction: column; gap: 6px; }
+  .m-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+  .m-row .m-name { font-weight: 600; }
+  .m-row .dim { font-size: 11px; }
+  .m-segs { display: flex; flex-direction: column; gap: 6px; }
+  .m-seg { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .m-seg-head { display: flex; flex-wrap: wrap; justify-content: space-between;
+                gap: 2px 8px; align-items: baseline; font-size: 12px; }
+  .m-seg-name { font-weight: 600; }
+  .m-seg-head .dim { font-size: 11px; font-variant-numeric: tabular-nums; }
+  .m-seg-track { height: 8px; border-radius: 4px; background: var(--line);
+                 overflow: hidden; }
+  .m-seg-fill { display: block; height: 100%; border-radius: 4px;
+                background: var(--accent); }
+  @media (max-width: 600px) {
+    /* Five windows must stay legible and in one row on a phone. */
+    #metrics-panel > .panel-head { flex-wrap: wrap; row-gap: 6px; }
+    #metrics-window { display: flex; max-width: 100%; }
+    #metrics-window button { flex: 1 1 auto; padding: 6px 4px; }
+    .m-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .m-table th, .m-table td { padding: 4px 4px; }
+    /* Labels thin out to six ticks, so 24 hourly bars still fit a phone. */
+    .m-xaxis { font-size: 9px; }
+    .m-yaxis { font-size: 9px; min-width: 22px; }
+  }
+  #d-failure { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+               margin: 0; font-size: 12px; }
+  #d-failure[hidden], #d-failure:empty { display: none; }
+  .badge.failure-class { color: var(--bad); border-color: var(--bad); }
+  .badge.tool-error { color: var(--warn); border-color: var(--warn); max-width: 100%;
+                      overflow-wrap: anywhere; }
+  .run-failure-text { flex: 1 1 100%; white-space: pre-wrap; overflow-wrap: anywhere;
+                      max-height: 120px; overflow: auto; }
+  #d-actions { display: flex; gap: 8px; margin: 0; flex-wrap: wrap; }
+  #d-actions:empty { display: none; }
+  #d-answer:empty { display: none; }
+  .answer-box { border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 6px;
+                padding: 8px 10px; margin-bottom: 8px; background: var(--panel-2); }
+  .answer-box h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px;
+                   color: var(--warn); margin: 0 0 6px; font-weight: 600; }
+  .answer-box ol { margin: 0 0 8px 18px; padding: 0; }
+  .answer-box li { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .answer-box .answer-msg { color: var(--dim); margin-bottom: 8px; white-space: pre-wrap;
+                            overflow-wrap: anywhere; max-height: 140px; overflow: auto; }
+  .answer-box textarea { width: 100%; min-height: 84px; resize: vertical; background: #0b0f14;
+                         color: var(--fg); border: 1px solid var(--line); border-radius: 6px;
+                         padding: 6px 8px; font: inherit; }
+  /* The answer's submit rides the textarea row exactly like Send work: the
+     textarea keeps the free space, the button stretches to its box so the
+     edges align at every width and resize, and it wraps under only when the
+     row cannot hold a 44px touch target beside the textarea. */
+  .answer-send { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch;
+                 min-width: 0; margin-bottom: 8px; }
+  .answer-send > textarea { flex: 1 1 160px; min-width: 0; }
+  .answer-send > button { flex: 0 0 auto; align-self: stretch;
+                          display: inline-flex; align-items: center;
+                          justify-content: center; padding: 0 12px;
+                          min-width: 44px; min-height: 44px; white-space: nowrap; }
+  .answer-send > button:focus-visible { outline: 2px solid var(--accent);
+                                        outline-offset: 1px; }
+  .answer-status { font-size: 12px; overflow-wrap: anywhere; }
+  .answer-status.ok { color: var(--ok); }
+  .answer-status.bad { color: var(--bad); }
+  .answer-box.answered { border-left-color: var(--ok); }
+  .answer-box.answered h3 { color: var(--ok); }
+  .answer-sent { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* The ask is up front and one line; the full verbosity sits behind the
+     collapsed <details> disclosure. */
+  .answer-ask { font-weight: 600; line-height: 1.35; margin: 0 0 6px;
+                overflow-wrap: anywhere; }
+  .answer-more { margin: 0 0 6px 18px; padding: 0; }
+  .answer-more li { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .answer-details { margin: 0 0 8px; font-size: 12px; color: var(--dim); }
+  .answer-details > summary { cursor: pointer; color: var(--dim); }
+  .answer-details > summary:hover { color: var(--accent); }
+  .answer-details[open] > summary { margin-bottom: 6px; }
+  .answer-full-questions { margin: 0 0 6px 18px; padding: 0; }
+  .answer-full-questions li { margin: 2px 0; white-space: pre-wrap;
+                              overflow-wrap: anywhere; }
+  button { background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);
+           border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .msg.needs-input { border-left: 3px solid var(--warn); }
+  .msg.user-review { border-left: 3px solid var(--review); }
+  #transcript { flex: 1 1 auto; min-height: 0; font-family: var(--mono); font-size: 12.5px;
+                background: #0b0f14; border: 1px solid var(--line); border-radius: 6px;
+                padding: 10px; overflow-y: auto;
+                white-space: pre-wrap; word-break: break-word; }
+  /* Log follower: the same monospace well as the agent transcript, driven by a
+     configured source. The body scrolls on its own so a fast producer cannot
+     grow the panel or the page. */
+  /* Logs is one dock section like the rest: no full-width margin of its own,
+     the panel surface and grip come from the workspace dock. An empty source
+     list is explained inside the panel (#logs-empty), never by hiding it:
+     panels paint only as box members now, so the old display:none left the
+     box painting an empty slot with nothing to explain it (2026-11-28 human
+     report). The source API is already site/project scoped. */
+  #logs-panel .log-body { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+  #logs-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #logs-controls .select-ctl { max-width: 14rem; }
+  #logs-view { flex: 1 1 auto; min-height: 180px; max-height: 45dvh; overflow-y: auto;
+               font-family: var(--mono); font-size: 12.5px; background: #0b0f14;
+               color: #c9d6e4;
+               border: 1px solid var(--line); border-radius: 6px; padding: 10px;
+               white-space: pre-wrap; word-break: break-word; }
+  #logs-view.empty, #logs-view:empty { color: var(--dim); }
+  .log-line { margin: 0 0 4px; }
+  .log-line:last-child { margin-bottom: 0; }
+  .ev.gap { color: var(--warn); text-align: center; margin: 4px 0; }
+  #logs-error { color: var(--bad); font-size: 12px; }
+  #logs-error[hidden], #logs-resume[hidden], #logs-empty[hidden],
+  #logs-source-note[hidden] { display: none; }
+  #logs-source-note { color: var(--warn); font-size: 12px; }
+  #logs-status.badge.ok { color: var(--ok); border-color: var(--ok); }
+  #logs-status.badge.bad { color: var(--bad); border-color: var(--bad); }
+  #logs-status.badge.warn { color: var(--warn); border-color: var(--warn); }
+  #logs-resume { border: 1px solid var(--warn); color: var(--warn);
+                 background: transparent; border-radius: 4px; padding: 1px 6px; }
+  #logs-more { align-self: flex-start; font-size: 12px; }
+  #logs-more[hidden] { display: none; }
+  #logs-more[disabled] { opacity: 0.6; cursor: progress; }
+  @media (max-width: 700px) {
+    #logs-controls { flex-direction: column; align-items: stretch; }
+    #logs-controls .select-ctl { max-width: none; }
+    #logs-view { max-height: 40dvh; }
+  }
+  /* Following panel run progress: compact, wraps at phone width and never
+     replaces the transcript's scroll-pinning behaviour. */
+  #run-progress { flex: 0 0 auto; min-width: 0; border: 1px solid var(--line);
+                  border-radius: 6px; background: var(--panel-2); padding: 6px 8px;
+                  font-size: 12px; line-height: 1.35; }
+  #run-progress[hidden] { display: none; }
+  .run-progress .rp-subject { margin-bottom: 3px; color: var(--fg); font-weight: 600;
+      font-size: 12.5px; line-height: 1.35; overflow-wrap: anywhere; }
+  .run-progress .rp-subject[hidden] { display: none; }
+  .run-progress .rp-line { display: flex; flex-wrap: wrap; align-items: center;
+                           gap: 4px 8px; min-width: 0; }
+  .run-progress .rp-agent { color: var(--fg); font-weight: 600; min-width: 0;
+                            overflow-wrap: anywhere; }
+  .run-progress .rp-status { border: 1px solid var(--line); border-radius: 999px;
+                             padding: 0 6px; font-size: 11px; color: var(--dim); }
+  .run-progress .rp-status.running { color: var(--accent); border-color: var(--accent); }
+  .run-progress .rp-status.completed { color: var(--ok); border-color: var(--ok); }
+  .run-progress .rp-status.failed,
+  .run-progress .rp-status.cancelled { color: var(--bad); border-color: var(--bad); }
+  .run-progress .rp-elapsed, .run-progress .rp-tools { color: var(--dim);
+      font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .run-progress .rp-turn, .run-progress .rp-tokens, .run-progress .rp-last {
+      color: var(--dim); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .run-progress .rp-tokens { color: var(--fg); }
+  .run-progress .rp-turn[hidden], .run-progress .rp-tokens[hidden],
+  .run-progress .rp-last[hidden] { display: none; }
+  .run-progress .rp-timing[hidden], .run-progress .rp-phases[hidden],
+  .run-progress .rp-api[hidden], .run-progress .rp-tooltime[hidden],
+  .run-progress .rp-turntiming[hidden] { display: none; }
+  .run-progress .rp-timing { margin-top: 2px; }
+  .run-progress .rp-api, .run-progress .rp-tooltime, .run-progress .rp-turntiming {
+      color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .run-progress .rp-turntiming { color: var(--fg); }
+  .run-progress .rp-phases { margin-top: 2px; color: var(--dim); font-size: 11.5px;
+      font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .run-progress .rp-action { margin-top: 3px; color: var(--fg); font-family: var(--mono);
+      font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
+  .run-progress .rp-action.dim { color: var(--dim); }
+  .ev { margin: 0 0 8px; min-width: 0; }
+  .ev .k { display: block; color: var(--dim); font-size: 11px; line-height: 1.3;
+           margin-bottom: 2px; }
+  .ev .txt, .ev .ev-text { display: block; white-space: pre-wrap;
+                           overflow-wrap: anywhere; }
+  .ev.user { border-left: 2px solid var(--line); padding: 2px 0 2px 8px; }
+  .ev.user .txt { color: var(--fg); }
+  .ev.agent { border-left: 2px solid var(--accent); background: var(--panel-2);
+              border-radius: 0 6px 6px 0; padding: 6px 8px; }
+  .ev.agent .txt { color: var(--fg); }
+  .ev.thinking { border-left: 2px dashed var(--review); padding: 4px 0 4px 8px; }
+  .ev.thinking .k { color: var(--review); }
+  .ev-thinking-head { display: flex; align-items: baseline; gap: 6px; width: 100%;
+      min-width: 0; margin: 0; padding: 0; text-align: left; background: transparent;
+      border: 0; color: inherit; font: inherit; font-size: 12px; line-height: 1.35;
+      cursor: pointer; }
+  .ev-thinking-head .k { display: inline; flex: 0 0 auto; margin-bottom: 0; }
+  .ev-thinking-head:hover .ev-thinking-preview { color: var(--fg); }
+  .ev-thinking-head:hover .ev-toggle-label { color: var(--accent); }
+  .ev-thinking-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
+      border-radius: 4px; }
+  .ev-thinking-preview { flex: 1 1 auto; min-width: 0; color: var(--dim);
+      font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ev.thinking .ev-thinking-text { color: var(--dim); font-style: italic;
+      margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ev.thinking .ev-thinking-text[hidden] { display: none; }
+  .ev.tool { background: var(--panel-2); border: 1px solid var(--line);
+             border-radius: 6px; padding: 5px 7px; color: var(--fg); }
+  .ev.tool.ok { border-left: 3px solid var(--ok); }
+  .ev.tool.bad { border-left: 3px solid var(--bad); }
+  .ev.tool.running { border-left: 3px solid var(--accent); }
+  .ev-tool-head { display: flex; align-items: flex-start; gap: 6px; width: 100%;
+      min-width: 0; margin: 0; padding: 0; text-align: left; background: transparent;
+      border: 0; color: inherit; font: inherit; font-size: 12.5px; line-height: 1.35;
+      cursor: pointer; }
+  .ev-tool-head:hover .ev-action { color: var(--accent); }
+  .ev-tool-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px;
+      border-radius: 4px; }
+  .ev-status { flex: 0 0 auto; width: 1.1em; text-align: center; color: var(--dim);
+      font-weight: 700; order: 0; }
+  .ev.tool.ok .ev-status { color: var(--ok); }
+  .ev.tool.bad .ev-status { color: var(--bad); }
+  .ev.tool.running .ev-status { color: var(--accent); }
+  .ev-action { flex: 1 1 auto; min-width: 0; color: var(--fg); white-space: normal;
+      overflow-wrap: anywhere; order: 1; }
+  .ev-duration { flex: 0 0 auto; color: var(--dim); font-size: 11.5px;
+      font-variant-numeric: tabular-nums; white-space: nowrap; order: 2; }
+  .ev-duration[hidden] { display: none; }
+  .ev-toggle-label { flex: 0 0 auto; color: var(--dim); font-size: 11px;
+      text-decoration: underline dotted; white-space: nowrap; order: 3; }
+  .ev-tool-head:hover .ev-toggle-label { color: var(--accent); }
+  .ev-preview { display: flex; align-items: baseline; gap: 6px; min-width: 0;
+      margin: 3px 0 0 1.4em; color: var(--dim); font-size: 11.5px; line-height: 1.35; }
+  .ev-preview[hidden] { display: none; }
+  .ev-preview-line { flex: 1 1 auto; min-width: 0; white-space: normal;
+      overflow-wrap: anywhere; }
+  .ev.tool.bad .ev-preview-line { color: var(--bad); }
+  .ev-more { flex: 0 0 auto; color: var(--dim); white-space: nowrap; }
+  .ev-more[hidden] { display: none; }
+  .ev-details { margin: 5px 0 0 1.4em; padding-top: 4px; border-top: 1px dashed var(--line);
+      font-size: 11.5px; }
+  .ev-details[hidden] { display: none; }
+  .ev-detail-label { color: var(--dim); font-size: 11px; margin: 4px 0 2px; }
+  .ev-detail-pre { margin: 0; padding: 6px; background: var(--bg);
+      border: 1px solid var(--line); border-radius: 4px; color: var(--fg);
+      white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+      max-height: 18rem; overflow: auto; font-family: var(--mono); font-size: 11.5px; }
+  .ev.warn { color: var(--warn); }
+  .ev.timing { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px;
+      color: var(--dim); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .ev.timing .k { display: inline; margin: 0; }
+  .ev.timing .ev-text { display: inline; color: var(--dim); }
+  .ev.result { border-top: 1px dashed var(--line); padding-top: 6px; margin-top: 8px; }
+  @media (max-width: 600px) {
+    #run-progress { padding: 5px 6px; }
+    .ev-preview, .ev-details { margin-left: 0; }
+  }
+  .composer { display: flex; flex-direction: column; min-height: 0;
+              min-width: 0; overflow-y: auto; }
+  /* Send work is a tabbed panel: Send work (composer) and Respond (the
+     needs-input question + shared answer form). The head holds the tabs and
+     the attention cue so the cue paints even while the Send work tab is on. */
+  .compose-head { display: flex; flex-wrap: wrap; align-items: center;
+                  gap: 6px 8px; margin-bottom: 8px; min-width: 0; }
+  .compose-head h2 { margin: 0; }
+  .compose-tabs { display: inline-flex; border: 1px solid var(--line);
+                  border-radius: 6px; overflow: hidden; }
+  .compose-tab { border: 0; border-radius: 0; padding: 4px 9px; font-size: 12px;
+                 background: transparent; display: inline-flex; align-items: center;
+                 gap: 5px; white-space: nowrap; }
+  .compose-tab + .compose-tab { border-left: 1px solid var(--line); }
+  .compose-tab.on { background: var(--panel-2); color: var(--accent); }
+  .compose-tab.respond-tab.needs { color: var(--warn); border-color: var(--warn);
+                                   font-weight: 600; }
+  .compose-tab.respond-tab.needs::before { content: ""; width: 7px; height: 7px;
+                                           border-radius: 50%; background: var(--warn);
+                                           flex: none; }
+  .respond-badge { min-width: 16px; padding: 0 4px; border-radius: 999px;
+                   background: var(--warn); color: #0b0f14; font-size: 11px;
+                   font-weight: 700; line-height: 16px; text-align: center; }
+  .respond-badge[hidden] { display: none; }
+  .respond-cue { font-size: 12px; color: var(--warn); font-weight: 600;
+                 overflow-wrap: anywhere; }
+  .respond-cue[hidden] { display: none; }
+  .compose-pane { display: flex; flex-direction: column; gap: 8px;
+                  min-height: 0; min-width: 0; }
+  .compose-pane[hidden] { display: none; }
+  .respond-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .respond-list[hidden] { display: none; }
+  .respond-pick { font-size: 12px; padding: 3px 8px; border-radius: 999px;
+                  background: transparent; border: 1px solid var(--line);
+                  color: var(--dim); max-width: 100%; overflow: hidden;
+                  text-overflow: ellipsis; white-space: nowrap; }
+  .respond-pick.on, .respond-pick[aria-pressed="true"] { color: var(--warn);
+                  border-color: var(--warn); }
+  .respond-empty[hidden], .respond-answer:empty { display: none; }
+  .respond-empty { font-size: 12px; }
+  /* Send work's pinned width comes from the shared .ws-fixed rule above. When
+     the page stacks (<=900px) a pinned % is meaningless, so that width is
+     dropped in the max-width: 900px block. */
+  .composer form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  /* Operation and task selectors share one row instead of stacking, so the
+     panel fits a short dock cell. The row packs what fits and wraps the rest
+     below ~400px rather than squeezing a select to a few characters. */
+  .compose-picks { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  .compose-picks > .select-ctl { flex: 1 1 128px; width: auto; }
+  /* Project picker: a dropdown of the configured projects, with a free-text
+     slug revealed only when "New Project" is chosen. Both take the shared
+     control width; the picker never widens the composer. */
+  .compose-project { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  .compose-project > .select-ctl { flex: 1 1 160px; width: auto; }
+  .compose-project > .compose-project-new { flex: 1 1 140px; min-width: 0; }
+  .compose-project > .compose-project-new[hidden] { display: none; }
+  /* Send rides the body row: the textarea keeps the free space and its 3-4
+     line min-height, and the button stretches to the textarea's box so both
+     edges align at every width, font size and resize. Below ~360px the button
+     wraps under the textarea and keeps a 44x44 touch target. */
+  .compose-send { display: flex; flex-wrap: wrap; gap: 8px;
+                  align-items: stretch; min-width: 0; }
+  .compose-send > textarea { flex: 1 1 160px; min-width: 0; }
+  .compose-send > button { flex: 0 0 auto; align-self: stretch;
+                           display: inline-flex; align-items: center;
+                           justify-content: center; padding: 0 12px;
+                           min-width: 44px; min-height: 44px; }
+  .compose-send > button:focus-visible { outline: 2px solid var(--accent);
+                                         outline-offset: 1px; }
+  .compose-send > button svg { display: block; width: 20px; height: 20px; }
+  /* One control surface: .select-ctl is applied to every dropdown, so the
+     Send-work and Projects selectors cannot drift apart. */
+  .composer input, .composer textarea, .select-ctl {
+    width: 100%; min-width: 0; max-width: 100%;
+    background: #0b0f14; color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font: inherit; }
+  /* Send-work priority dropdown: the closed control and each option wear the
+     same tokens as the queue chips and legend. Normal stays neutral. */
+  .priority-select { color: var(--pri-normal); }
+  .priority-select[data-priority="normal"] { color: var(--pri-normal);
+    border-color: var(--line); }
+  .priority-select[data-priority="urgent"] { color: var(--pri-urgent);
+    border-color: var(--pri-urgent); }
+  .priority-select[data-priority="high"] { color: var(--pri-high);
+    border-color: var(--pri-high); }
+  .priority-select[data-priority="low"] { color: var(--pri-low);
+    border-color: var(--pri-low); }
+  .priority-select option { background: #0b0f14; color: var(--pri-normal); }
+  .priority-select option.prio-normal { color: var(--pri-normal); }
+  .priority-select option.prio-urgent { color: var(--pri-urgent); }
+  .priority-select option.prio-high { color: var(--pri-high); }
+  .priority-select option.prio-low { color: var(--pri-low); }
+  .composer textarea { grid-column: auto; min-height: 72px; resize: vertical; }
+  .composer .check { grid-column: auto; display: flex; align-items: center; gap: 6px;
+                     font-size: 12px; color: var(--dim); }
+  .composer .check input { width: auto; background: transparent; border: 0; padding: 0;
+                           accent-color: var(--accent); }
+  .composer button { grid-column: auto; justify-self: stretch; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  /* Secondary/ghost action: present but quiet beside a count chip. */
+  .ghost { background: transparent; color: var(--dim); border: 1px solid var(--line);
+           padding: 0 8px; font-size: 12px; line-height: 20px; cursor: pointer; }
+  .ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .ghost[hidden] { display: none; }
+  /* Queue visibility: one card per agent, counts first, oldest items next.
+     Mobile-first: cards stack, rows wrap, titles truncate instead of pushing
+     the counts off-screen. */
+  /* The stats live in the header strip (see #queue-total above), not here. */
+  .q-agent { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px;
+             background: var(--panel); overflow: hidden; }
+  .q-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px;
+            padding: 7px 9px; background: var(--panel-2); }
+  .q-name { font-weight: 600; overflow-wrap: anywhere; }
+  .q-counts { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+  .q-count { font-size: 11px; padding: 1px 7px; border-radius: 999px;
+             border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+  .q-count.running { color: var(--accent); border-color: #1e3a5f; }
+  .q-count.queued { color: var(--fg); }
+  .q-count.zero { opacity: .6; }
+  .q-count.warn { color: var(--warn); border-color: #5a4a1c; }
+  .q-count.bad { color: var(--bad); border-color: #5a2422; }
+  .q-bar { height: 3px; background: var(--panel-2); }
+  .q-bar > span { display: block; height: 100%; background: var(--accent); }
+  .q-bar.hot > span { background: var(--warn); }
+  .q-list { list-style: none; margin: 0; padding: 2px 9px 6px; }
+  .q-item { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 13px;
+            cursor: pointer; }
+  .q-item:last-child { border-bottom: 0; }
+  .q-item:hover .t { color: var(--accent); }
+  .q-item .t { display: block; white-space: nowrap; overflow: hidden;
+               text-overflow: ellipsis; }
+  .q-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 2px;
+            color: var(--dim); font-size: 12px; }
+  .q-meta .q-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+                  font-size: 11px; min-width: 0; max-width: 100%; overflow: hidden;
+                  text-overflow: ellipsis; white-space: nowrap; }
+  .q-meta .q-run { flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px;
+                   border: 1px solid var(--line); background: transparent;
+                   color: var(--accent); cursor: pointer; }
+  .q-meta .q-run:hover { border-color: var(--accent); }
+  .q-meta .q-run:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .q-meta .q-duration { flex: none; font-size: 11px; white-space: nowrap;
+                        font-variant-numeric: tabular-nums; }
+  .q-empty { color: var(--dim); font-size: 13px; padding: 6px 9px 8px; }
+  .q-more { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px;
+            margin: 0 9px 8px; padding: 2px 6px; border: 1px solid transparent;
+            border-radius: 4px; background: transparent; color: var(--dim);
+            font: inherit; font-size: 12px; cursor: pointer; }
+  .q-more:hover { border-color: var(--accent); color: var(--accent); }
+  .q-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .q-residual { font-size: 11px; padding: 2px 9px 8px; line-height: 1.35; }
+  .q-pri { flex: none; font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 999px;
+           border: 1px solid var(--line); white-space: nowrap; }
+  .q-pri.urgent { color: var(--pri-urgent); border-color: var(--pri-urgent); }
+  .q-pri.high { color: var(--pri-high); border-color: var(--pri-high); }
+  .q-pri.low { color: var(--pri-low); border-style: dashed; }
+  .q-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+              margin: 4px 0 0; padding: 6px 0 0; border-top: 1px dashed var(--line);
+              color: var(--dim); font-size: 11px; line-height: 1.6;
+              flex: 1 0 100%; min-width: 0; }
+  .q-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .q-bar-swatch { display: inline-block; flex: none; width: 3px; height: 12px; border-radius: 1px; }
+  .q-bar-swatch.running { background: var(--q-running-bar); }
+  .q-bar-swatch.runnable { background: var(--q-runnable-bar); }
+  .q-bar-swatch.deferred { background: var(--q-deferred-bar); }
+  .q-item.q-non-runnable .t { opacity: .72; }
+  .q-item.q-non-runnable, .q-item.q-deferred, .q-item.q-runnable, .q-item.q-running {
+    padding-left: 7px; border-left: 2px solid var(--line); }
+  .q-item.q-deferred { border-left-color: var(--q-deferred-bar); }
+  .q-item.q-runnable { border-left-color: var(--q-runnable-bar); }
+  .q-item.q-running { border-left-color: var(--q-running-bar); }
+  .q-item.q-running .t { font-weight: 600; }
+  @media (max-width: 600px) {
+    .q-meta { gap: 4px 6px; }
+    .q-pri { font-size: 10px; padding: 0 5px; }
+    .q-residual { padding-left: 9px; padding-right: 9px; }
+  }
+  .q-toggle { display: flex; flex: 1 1 auto; align-items: baseline; gap: 4px 8px;
+              min-width: 0; padding: 0; border: 0; background: transparent;
+              color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .q-toggle:hover .q-name { color: var(--accent); }
+  .q-toggle:disabled { cursor: default; }
+  .q-toggle:disabled:hover .q-name { color: inherit; }
+  .q-toggle:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+  .q-chev { flex: none; width: 10px; color: var(--dim); font-size: 11px; }
+  .q-agent.collapsed .q-body { display: none; }
+  .q-agent.dragging { opacity: .55; }
+  .q-agent.drop-target { border-color: var(--accent); }
+  /* PRs panel: the artifacts tab strip, one tab per project. State chips reuse
+     the palette tokens; no new hard-coded colours. */
+  .pr-tabs { flex-wrap: wrap; }
+  .pr-tab .pr-dot { display: inline-block; width: 6px; height: 6px; margin-left: 4px;
+    border-radius: 50%; background: var(--bad); vertical-align: middle; }
+  .pr-link { color: var(--accent); text-decoration: none; overflow-wrap: anywhere;
+    min-width: 0; }
+  .pr-link:hover { text-decoration: underline; }
+  .pr-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 2px 10px; align-items: baseline; padding: 6px 10px;
+    border-bottom: 1px solid var(--line); }
+  .pr-row:last-child { border-bottom: 0; }
+  .pr-meta { color: var(--dim); font-size: 12px; white-space: nowrap; }
+  .pr-chip { font-size: 11px; padding: 0 6px; border-radius: 4px;
+    border: 1px solid var(--line); }
+  .pr-chip.ready { color: var(--ok); border-color: #23442c; }
+  .pr-chip.blocked { color: var(--bad); border-color: #5a2422; }
+  .pr-chip.draft { color: var(--dim); }
+  .pr-chip.conflict { color: var(--warn); border-color: #5a4422; }
+  .pr-error { color: var(--warn); }
+  @media (max-width: 600px) {
+    .pr-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .pr-meta { grid-column: 1 / -1; white-space: normal; }
+  }
+  /* Artifacts panel: previews are untrusted bytes, so a thumbnail is always an
+     <img> served by the panel's own read-only endpoint. SVG stays a glyph.
+     The card grid is one column on phones, two at tablet width and three on
+     desktop; the card itself never scrolls sideways. */
+  .art-library { min-width: 0; }
+  .art-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  @media (min-width: 601px) {
+    .art-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (min-width: 1025px) {
+    .art-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  .art-card { display: flex; flex-direction: column; min-width: 0; min-height: 44px;
+              padding: 0; overflow: hidden; text-align: left; font: inherit;
+              color: inherit; background: var(--panel-2); border: 1px solid var(--line);
+              border-radius: 8px; cursor: pointer; }
+  .art-card:hover { border-color: var(--accent); }
+  .art-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .art-thumb { position: relative; aspect-ratio: 4 / 3; display: flex;
+               align-items: center; justify-content: center; overflow: hidden;
+               background: #11161d; }
+  .art-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .art-glyph { font-size: 32px; line-height: 1; color: var(--dim); }
+  .art-badge { position: absolute; top: 6px; left: 6px; font-size: 11px;
+               padding: 1px 7px; border-radius: 999px; color: var(--fg);
+               background: rgba(14, 17, 22, .84); border: 1px solid var(--line); }
+  .art-body { min-width: 0; padding: 7px 9px 9px; }
+  .art-title { display: -webkit-box; -webkit-box-orient: vertical;
+               -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+               overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+  .art-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 3px;
+              color: var(--dim); font-size: 12px; }
+  .art-more { display: flex; justify-content: center; margin-top: 10px; }
+  .art-more button { min-height: 44px; min-width: 96px; }
+  .art-empty { color: var(--dim); font-size: 13px; padding: 6px 0; }
+  .art-empty code { padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px;
+                    background: var(--panel-2); color: var(--fg);
+                    font-family: var(--mono); font-size: 12px; }
+  .art-retry { margin-top: 8px; min-height: 44px; }
+  /* View/tile controls and the Inbox/Archive tabs. Both radio groups are
+     roving-focus, so only the checked choice is in the tab order. */
+  .art-views, .art-tiles { display: flex; gap: 4px; }
+  #artifacts-panel .panel-head { flex-direction: column; align-items: stretch; gap: 6px; }
+  .art-head-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .art-head-row h2 { margin: 0; }
+  /* View/tile buttons live in the head row and are pushed right by the
+     panel control cluster, so they sit with the grip/height/hide buttons
+     instead of claiming a row of their own. */
+  .art-head-row .art-views, .art-head-row .art-tiles { margin-left: 0; }
+  .art-seg { min-height: 32px; padding: 0 10px; font: inherit; font-size: 12px;
+             color: var(--fg); background: transparent; border: 1px solid var(--line);
+             border-radius: 6px; cursor: pointer; }
+  .art-seg[aria-checked="true"] { border-color: var(--accent); color: var(--accent);
+                                  background: var(--panel-2); }
+  .art-seg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .art-tiles[hidden] { display: none; }
+  .art-tabs { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+  .art-tab { min-height: 44px; padding: 0 12px; font: inherit; font-size: 13px;
+             color: var(--dim); background: none; border: 0;
+             border-bottom: 2px solid transparent; cursor: pointer; }
+  .art-tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent);
+                                   font-weight: 600; }
+  .art-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .art-tab .dim { font-weight: 400; }
+  /* Tiled view: small tiles add columns on wide screens only, so phones keep
+     the single-column reflow. */
+  @media (min-width: 601px) {
+    .art-library[data-tile="small"] .art-grid {
+      grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    }
+  }
+  .art-library[data-tile="small"] .art-title { font-size: 12px; }
+  /* List view: compact rows, each action a real focusable control. */
+  .art-list { display: flex; flex-direction: column; gap: 6px; }
+  .art-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px;
+             border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+  .art-row .art-thumb { flex: 0 0 44px; width: 44px; height: 44px; aspect-ratio: auto;
+                        border-radius: 6px; }
+  .art-row .art-thumb .art-badge { display: none; }
+  .art-row-open { flex: 1 1 auto; min-width: 0; min-height: 44px; display: flex;
+                  flex-direction: column; justify-content: center; gap: 2px; padding: 0;
+                  text-align: left; font: inherit; color: inherit; background: none;
+                  border: 0; cursor: pointer; }
+  .art-row-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .art-row-title { font-size: 13px; font-weight: 600; overflow: hidden;
+                   text-overflow: ellipsis; white-space: nowrap; }
+  .art-row-meta { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
+  .art-row-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .art-row-dl, .art-archive { min-height: 36px; display: inline-flex; align-items: center;
+                               padding: 0 10px; border-radius: 6px; border: 1px solid var(--line);
+                               color: var(--fg); background: none; font: inherit; font-size: 12px;
+                               text-decoration: none; cursor: pointer; }
+  .art-archive { color: var(--accent); border-color: var(--accent); }
+  .art-archive:focus-visible, .art-row-dl:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px; }
+  .art-tile { position: relative; display: flex; min-width: 0; }
+  .art-tile .art-card { flex: 1 1 auto; }
+  .art-tile .art-archive { position: absolute; top: 6px; right: 6px;
+                           background: rgba(14, 17, 22, .88); }
+  @media (max-width: 600px) {
+    .art-row { flex-wrap: wrap; }
+    .art-row-actions { width: 100%; justify-content: flex-end; }
+    .art-row-dl, .art-archive, .art-seg { min-height: 44px; }
+  }
+  /* Detail drawer: a right-hand sheet on wide screens, a bottom sheet on
+     phones so Download stays inside the viewport. */
+  #art-drawer { position: fixed; inset: 0; z-index: 30; display: none; }
+  #art-drawer.open { display: block; }
+  .art-scrim { position: absolute; inset: 0; background: rgba(0, 0, 0, .55); }
+  .art-sheet { position: absolute; top: 0; right: 0; bottom: 0;
+               width: min(420px, 100%); display: flex; flex-direction: column;
+               gap: 10px; padding: 14px; overflow-y: auto;
+               background: var(--panel); border-left: 1px solid var(--line); }
+  .art-sheet h2 { margin: 0; font-size: 15px; text-transform: none; letter-spacing: 0;
+                  color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+  .art-close { align-self: flex-end; min-height: 44px; min-width: 44px; }
+  .art-preview { aspect-ratio: 4 / 3; display: flex; align-items: center;
+                 justify-content: center; overflow: hidden; border-radius: 8px;
+                 border: 1px solid var(--line); background: #11161d; }
+  .art-preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .art-facts { display: grid; grid-template-columns: auto minmax(0, 1fr);
+               gap: 4px 10px; margin: 0; font-size: 12px; }
+  .art-facts dt { color: var(--dim); }
+  .art-facts dd { margin: 0; overflow-wrap: anywhere; }
+  .art-facts .art-hash { font-family: var(--mono); font-size: 11px; }
+  .art-download { display: inline-flex; align-items: center; justify-content: center;
+                  min-height: 44px; padding: 0 14px; border-radius: 6px;
+                  border: 1px solid var(--accent); color: var(--accent);
+                  text-decoration: none; font-weight: 600; }
+  .art-download:hover { background: var(--panel-2); }
+  @media (max-width: 600px) {
+    .art-sheet { top: auto; left: 0; width: auto; max-height: 88dvh;
+                 border-left: 0; border-top: 1px solid var(--line);
+                 border-radius: 12px 12px 0 0; }
+    .art-download { width: 100%; }
+  }
+  @media (max-width: 900px) {
+    body { display: block; height: auto; min-height: 0; overflow: visible; }
+    /* Stacked page: one column in DOM order, panels sized to content, so the
+       accepted narrow-viewport stacking order is unchanged. */
+    body.mode-columns main > .panel, body.mode-columns #left > .panel,
+    body.mode-columns .composer {
+      flex: 1 1 auto; height: auto; width: auto; max-width: none;
+      max-height: 78dvh; min-height: 0; }
+    /* A viewport-% Result width cannot fit a single column: the stacked page
+       gives it the full width like every other panel. The shared .ws-fixed
+       release below already covers it, so Result needs no twin rule. */
+    main { display: flex; flex-direction: column; gap: 0; padding: 12px; }
+    /* A container stacks its panels in the same single column; the min
+       heights keep an empty or single-panel stack tappable. The ID-scoped
+       band rule outranks the generic stacked-page rule above, so restate the
+       content-sized height here or the box keeps the desktop band and clips
+       the stack behind overflow:hidden. The max-height twin must release the
+       band too: this rule outranks the `max-height: none` restatement below,
+       and a 4+ stack would otherwise paint past the container. */
+    body.mode-columns #left > .panel.box {
+      height: auto; max-height: none; overflow: visible; }
+    body.mode-columns #left > .panel.box > .box-body { min-height: 200px; }
+    /* A stacked page scrolls the page itself: a fixed-height scroll inner
+       would clip the card, so the scroll chain above is released here. The
+       flex basis must be auto as well - a 0 basis resolves to the 160px
+       min-height against an indefinite column and lets tall content paint
+       over the next card. The ID keeps these above the ID-less child rules
+       (.4.0) that set overflow, whatever the source order. */
+    body.mode-columns #left > .panel.box > .box-body > .panel {
+      flex: 1 1 auto; min-height: 160px; max-height: none;
+      overflow: visible; }
+    body.mode-columns #left > .panel.box > .box-body > .panel > .panel-body {
+      flex: 0 1 auto; overflow-y: visible; }
+    .panel { margin-bottom: 12px; }
+    #left, #left.mode-columns { order: 1; display: block; max-height: none; position: static;
+                                overflow: visible; }
+    #left.mode-columns > .panel { overflow: visible; }
+    body.mode-columns main { display: flex; flex-direction: column; }
+    body.mode-columns #left { display: block; }
+    body.mode-columns #left > .panel, body.mode-columns .composer {
+      order: initial; max-height: none; }
+    .composer { order: 2; overflow: visible; }
+    /* Stacked page: one column means a pinned % is meaningless and only makes
+       the panel narrow, so a stored 30/40/50 paints as full width here. Height
+       stays content-sized, never a band borrowed from desktop. */
+    body.mode-columns main > .panel.ws-fixed,
+    body.mode-columns #left > .panel.ws-fixed,
+    body.mode-columns .composer.ws-fixed {
+      flex: 1 1 auto; align-self: auto; width: auto; max-width: none;
+      height: auto; max-height: 78dvh; }
+    /* A pinned container's desktop rule is (1,4,1), so it outranks the release
+       rule above and would keep the 220px clamp on a stacked page. Restate the
+       release at container specificity so a stored 30/40/50 paints full
+       width, exactly like a plain pinned panel. */
+    body.mode-columns #left > .panel.box.ws-fixed {
+      flex: 1 1 auto; align-self: auto; width: auto; max-width: none; }
+    #d-side { overflow: visible; }
+    #transcript { flex: none; height: auto; min-height: 240px; max-height: 45dvh; }
+    /* Phones: keep the pull strip to one scrollable row so the sticky header
+       does not eat the page. Tabs never shrink below their label. */
+    #dock-pull { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+    .pull-tab { flex: 0 0 auto; }
+    /* Four 44px-wide workspace tabs fit one row; width and icon size stay,
+       and the vertical padding is halved like the desktop rule. */
+    #dock-workspaces { gap: 6px; }
+    .ws-tab { width: 44px; padding: 6px 0; font-size: 18px; border-radius: 10px; }
+  }
+  @media (max-width: 420px) {
+    .q-head { padding: 8px; }
+    .q-counts { margin-left: 0; width: 100%; }
+    .q-item .t { white-space: normal; overflow-wrap: anywhere; }
+  }
+  /* Phones and the stacked layout scroll the page itself. Pin the backlog's
+     title, status chips and tick under the site header so the filter bar stays
+     reachable while the rows move. Desktop keeps the head fixed by the
+     panel/tabs scroll chain, so this override is stacked-only. */
+  @media (max-width: 900px) {
+    #backlog-panel > .panel-head {
+      position: sticky; top: var(--header-h); z-index: 3;
+      margin: -10px -12px 8px; padding: 8px 12px;
+      background: var(--panel); border-bottom: 1px solid var(--line); }
+  }
+  /* ---- Providers: host-side service store + global switch ----------- */
+  .prov-body { display: flex; flex-direction: column; gap: 10px; }
+  .prov-card { border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+               background: var(--panel-2); display: flex; flex-direction: column;
+               gap: 6px; }
+  .prov-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .prov-title .name { font-weight: 600; }
+  .prov-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+               gap: 4px 10px; font-size: 12px; }
+  .prov-k { color: var(--dim); font-size: 11px; text-transform: uppercase;
+            letter-spacing: .04em; }
+  .prov-v { overflow-wrap: anywhere; }
+  .prov-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .prov-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+               gap: 6px; }
+  .prov-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .prov-field label { color: var(--dim); font-size: 11px; }
+  .prov-field input, .prov-field select, .prov-field textarea {
+    font: inherit; font-size: 12px; color: var(--fg); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; min-width: 0; }
+  .prov-field input[type=checkbox] { width: auto; }
+  .prov-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .prov-status { font-size: 12px; }
+  .prov-status.ok { color: var(--ok); }
+  .prov-status.bad { color: var(--bad); }
+  .prov-status.warn { color: var(--warn); }
+  .prov-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px;
+                border: 1px solid var(--line); }
+  .prov-badge.active { border-color: var(--accent); color: var(--accent); }
+  .prov-badge.missing { border-color: var(--warn); color: var(--warn); }
+  /* ---- Project services: project -> service state and controls ------- */
+  /* The panel is read-only about secrets: the payload carries no env or
+     key, and the rows only show what the contract returns. Long values
+     wrap instead of widening the column on a phone. */
+  .ps-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .ps-refresh { flex: 0 0 auto; padding: 2px 8px; font-size: 12px; }
+  .ps-project { border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+                 background: var(--panel-2); display: flex; flex-direction: column;
+                 gap: 6px; min-width: 0; }
+  .ps-project-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+                      min-width: 0; }
+  .ps-project-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .ps-meta { color: var(--dim); font-size: 12px; min-width: 0;
+             overflow-wrap: anywhere; }
+  .ps-message { font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .ps-message.ok { color: var(--ok); }
+  .ps-message.bad { color: var(--bad); }
+  .ps-message[hidden] { display: none; }
+  .ps-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .ps-service { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+                 display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+                 min-width: 0; }
+  .ps-service-label { font-weight: 600; min-width: 0; overflow-wrap: anywhere;
+                      flex: 1 1 8rem; }
+  .ps-service-unit { color: var(--dim); font-family: var(--mono); font-size: 11px;
+                     min-width: 0; overflow-wrap: anywhere; }
+  .ps-service-detail { flex: 1 1 100%; color: var(--dim); font-size: 12px;
+                       min-width: 0; overflow-wrap: anywhere; }
+  .ps-pill { font-size: 11px; padding: 1px 7px; border-radius: 999px;
+             border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+  .ps-pill.active { color: var(--ok); border-color: #23442c; }
+  .ps-pill.failed { color: var(--bad); border-color: #5a2422; }
+  .ps-pill.inactive { color: var(--dim); }
+  .ps-pill.unknown { color: var(--warn); border-color: #5a4422; }
+  .ps-pill.remote { color: var(--dim); border-style: dashed; }
+  .ps-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
+                 flex: 1 1 100%; }
+  .ps-actions button { padding: 2px 8px; font-size: 12px; }
+  .ps-actions button[disabled] { opacity: .5; cursor: default; }
+  .ps-confirm { flex: 1 1 100%; border: 1px solid var(--warn); border-radius: 6px;
+                padding: 6px 8px; background: rgba(210, 153, 34, .1);
+                display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+                min-width: 0; }
+  .ps-confirm[hidden] { display: none; }
+  .ps-confirm-text { flex: 1 1 12rem; min-width: 0; font-size: 12px;
+                     overflow-wrap: anywhere; }
+  .ps-confirm button { padding: 2px 8px; font-size: 12px; }
+  .ps-confirm .ps-confirm-go { color: var(--bad); border-color: #5a2422; }
+  .ps-confirm button[disabled] { opacity: .5; cursor: default; }
+  .ps-error { color: var(--bad); font-size: 12px; min-width: 0;
+              overflow-wrap: anywhere; flex: 1 1 100%; }
+  .ps-error:empty { display: none; }
+  @media (max-width: 600px) {
+    .ps-service-label { flex: 1 1 100%; }
+    .ps-actions button, .ps-confirm button { min-height: 32px; }
+  }
+  /* ---- Tools inventory: every role's capabilities and the tool recipes --- */
+  /* Read-only reference panel. Every colour is a theme token, so the cards
+     follow the active palette; long commands and sheet paths wrap instead of
+     widening the column on a phone. */
+  .tools-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .tools-refresh { flex: 0 0 auto; padding: 2px 8px; font-size: 12px; }
+  .tools-controls { position: sticky; top: 0; z-index: 2; display: flex;
+                    flex-wrap: wrap; align-items: center; gap: 6px;
+                    padding-bottom: 6px; background: var(--panel); min-width: 0; }
+  .tools-q { flex: 1 1 12rem; min-width: 0; font: inherit; font-size: 12px;
+             color: var(--fg); background: var(--panel-2); border: 1px solid var(--line);
+             border-radius: 6px; padding: 5px 8px; }
+  .tools-q:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tools-reset { flex: 0 0 auto; padding: 2px 8px; font-size: 12px; }
+  .tools-reset[disabled], .tools-refresh[disabled] { opacity: .5; cursor: default; }
+  .tools-status { color: var(--dim); font-size: 12px; min-width: 0;
+                  overflow-wrap: anywhere; }
+  .tools-status:empty { display: none; }
+  .tools-list { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .tl-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .tl-block-title { font-size: 13px; font-weight: 600; margin: 0; display: flex;
+                    flex-wrap: wrap; align-items: baseline; gap: 6px; }
+  .tl-block-title .dim { font-size: 11px; font-weight: 400; }
+  .tl-roles, .tl-tools { display: grid; gap: 8px; min-width: 0;
+                         grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); }
+  .tl-role, .tl-tool { border: 1px solid var(--line); border-radius: 8px;
+                       background: var(--panel-2); padding: 9px 10px; min-width: 0;
+                       display: flex; flex-direction: column; gap: 7px; }
+  .tl-role-head, .tl-tool-head { display: flex; flex-wrap: wrap; align-items: center;
+                                 gap: 5px 6px; min-width: 0; }
+  .tl-role-name { font-size: 14px; font-weight: 600; margin: 0; min-width: 0;
+                  overflow-wrap: anywhere; }
+  .tl-pill { font-size: 11px; line-height: 16px; padding: 0 7px; border-radius: 999px;
+             border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+  .tl-role-type { color: var(--accent); border-color: var(--accent); }
+  .tl-tool-id { font-family: var(--mono); font-size: 12px; font-weight: 600;
+                color: var(--accent); min-width: 0; overflow-wrap: anywhere; }
+  .tl-tool-area { color: var(--warn); border-color: var(--warn); }
+  .tl-summary { margin: 0; font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .tl-sec { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .tl-sec-title { margin: 0; font-size: 11px; text-transform: uppercase;
+                  letter-spacing: .5px; color: var(--dim); font-weight: 600; }
+  .tl-md { font-size: 12px; line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
+  .tl-md p, .tl-md ul, .tl-md ol { margin: 0 0 6px; }
+  .tl-md ul, .tl-md ol { padding-left: 18px; }
+  .tl-md li { margin: 1px 0; }
+  .tl-md > :last-child { margin-bottom: 0; }
+  .tl-md code { overflow-wrap: anywhere; }
+  .tl-md a { overflow-wrap: anywhere; }
+  .tl-md pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tl-preamble { color: var(--dim); border-left: 2px solid var(--line);
+                 padding-left: 8px; }
+  .tl-more { border-top: 1px dashed var(--line); padding-top: 5px; min-width: 0; }
+  .tl-more > summary { cursor: pointer; color: var(--accent); font-size: 12px; }
+  .tl-more > summary:focus-visible { outline: 2px solid var(--accent);
+                                     outline-offset: 2px; }
+  .tl-more-body { display: flex; flex-direction: column; gap: 7px; margin-top: 6px;
+                  min-width: 0; }
+  .tl-sheet-path { font-family: var(--mono); font-size: 11px; min-width: 0;
+                   overflow-wrap: anywhere; }
+  .tl-sheet-error { color: var(--warn); font-size: 12px; min-width: 0;
+                    overflow-wrap: anywhere; }
+  .tl-sheet-note { color: var(--dim); font-size: 12px; min-width: 0;
+                   overflow-wrap: anywhere; }
+  .tl-when { margin: 0; font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .tl-cmd { margin: 0; padding: 6px 8px; background: var(--panel);
+            border: 1px solid var(--line); border-radius: 6px;
+            white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0;
+            font-family: var(--mono); font-size: 11.5px; line-height: 1.45; }
+  .tl-cmd code { font-family: inherit; }
+  .tl-out, .tl-source { font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+  .tl-k { color: var(--dim); font-size: 11px; text-transform: uppercase;
+          letter-spacing: .4px; margin-right: 4px; }
+  .tl-area { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .tl-area-title { margin: 0; font-size: 11px; text-transform: uppercase;
+                   letter-spacing: .6px; color: var(--fg); font-weight: 600;
+                   display: flex; align-items: baseline; gap: 6px; }
+  .tl-area-title .dim { font-weight: 400; }
+  .tl-sec-empty { font-size: 12px; padding: 0; }
+  @media (max-width: 600px) {
+    .tools-q { flex: 1 1 100%; min-height: 36px; }
+    .tools-controls .seg { flex: 1 1 auto; }
+    .tools-controls .seg button { flex: 1 1 auto; min-height: 32px; }
+    .tools-reset, .tools-refresh { min-height: 32px; }
+    .tl-roles, .tl-tools { grid-template-columns: minmax(0, 1fr); }
+  }
+  /* ---- History: search, filters and paging over completed work ------- */
+  /* The controls ride the panel body's scroll, so they stick to the head and
+     stay reachable while the rows move. Every colour is a theme variable:
+     the panel ships one dark palette now, but these controls inherit any
+     future light theme instead of hard-coding a background. */
+  .history-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .history-controls { position: sticky; top: 0; z-index: 2; display: flex;
+                      flex-direction: column; gap: 6px; padding-bottom: 6px;
+                      flex: 0 0 auto; background: var(--panel); }
+  .h-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .h-row[hidden] { display: none; }
+  .h-input { flex: 1 1 10rem; min-width: 0; padding: 4px 8px; font: inherit;
+             font-size: 13px; color: var(--fg); background: var(--panel-2);
+             border: 1px solid var(--line); border-radius: 6px; }
+  .h-input:focus-visible { outline: 1px solid var(--accent); outline-offset: 0; }
+  /* The shared .select-ctl hard-codes a dark background; these selects use
+     the panel tokens so the controls follow a light or dark palette. */
+  .history-controls .select-ctl { background: var(--panel-2); }
+  .h-range, .h-agent, .h-project { flex: 0 1 auto; max-width: 9rem; }
+  .h-reset { flex: 0 0 auto; padding: 4px 10px; font-size: 12px; }
+  .h-row-dates label { flex: 0 0 auto; font-size: 11px; text-transform: uppercase;
+                       letter-spacing: .6px; color: var(--dim); }
+  .h-row-dates .h-input { flex: 1 1 7rem; }
+  .h-status { font-size: 12px; min-height: 1.2em; color: var(--dim); }
+  .h-status.bad { color: var(--bad); }
+  /* The panel body is the scrollport: the controls and the whole row stack
+     keep their natural heights and scroll instead of shrinking. Without this
+     the review block and the done list collapse inside a short panel and
+     paint on top of each other. */
+  .history-rows { display: flex; flex-direction: column; gap: 8px;
+                  flex: 0 0 auto; min-height: 0; }
+  /* The review block is repainted on its own when the queue payload changes,
+     so it is a container of head + rows rather than loose siblings. */
+  .history-review { display: flex; flex-direction: column; gap: 4px;
+                    flex: 0 0 auto; min-height: 0; }
+  .history-more { align-self: flex-start; padding: 4px 12px; font-size: 12px; }
+  .history-more[disabled] { opacity: .6; cursor: default; }
+  @media (max-width: 600px) {
+    /* One control per row on a phone: search and every select take the full
+       width so none is clipped, and the two dates share a row. */
+    .h-q, .h-range, .h-agent, .h-project { flex: 1 1 100%; max-width: none; }
+    .h-reset { flex: 1 1 auto; }
+    .h-row-dates .h-input { flex: 1 1 40%; }
+  }
+
+  /* ---- Notes: freeform, autosaved markdown --------------------------- */
+  /* The tab strip is one scrollable row, so many notes never grow the panel
+     head; the editor is the only scroll child. Colours are theme tokens so
+     the panel follows the palette instead of hard-coding a dark background. */
+  .notes-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .notes-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+                min-width: 0; }
+  .notes-tab { display: inline-flex; align-items: stretch; min-width: 0;
+               background: var(--panel-2); border: 1px solid var(--line);
+               border-radius: 6px; overflow: hidden; }
+  .notes-tab.on { border-color: var(--accent); }
+  .notes-tab [role="tab"] { border: 0; background: transparent; color: var(--dim);
+                            font: inherit; font-size: 12px; padding: 4px 8px;
+                            max-width: 12rem; overflow: hidden; text-overflow: ellipsis;
+                            white-space: nowrap; }
+  .notes-tab.on [role="tab"] { color: var(--fg); }
+  .notes-tab-x { border: 0; border-left: 1px solid var(--line);
+                 background: transparent; color: var(--dim); font: inherit;
+                 font-size: 12px; line-height: 1; padding: 4px 6px; }
+  .notes-tab-x:hover { color: var(--bad); }
+  .notes-add { border: 1px dashed var(--line); background: transparent;
+               color: var(--dim); font: inherit; font-size: 14px; line-height: 1;
+               border-radius: 6px; padding: 4px 10px; }
+  .notes-add:hover { color: var(--accent); border-color: var(--accent); }
+  /* One focus ring for every control in the panel: the tab buttons, the
+     remove ×, the + tab, the editor and the markdown buttons. */
+  .notes-tab [role="tab"]:focus-visible, .notes-tab-x:focus-visible,
+  .notes-add:focus-visible, .notes-input:focus-visible,
+  .notes-md-btn:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px; }
+  .notes-md-toggle[aria-pressed="true"] { color: var(--accent);
+                                          border-color: var(--accent); }
+  .notes-editor { display: flex; flex-direction: column; gap: 6px;
+                  flex: 1 1 auto; min-height: 0; }
+  .notes-toolbar { display: flex; flex-wrap: wrap; gap: 4px; }
+  .notes-toolbar[hidden] { display: none; }
+  .notes-md-btn { min-width: 32px; padding: 3px 8px; font-size: 13px;
+                  font-family: inherit; background: var(--panel-2);
+                  color: var(--fg); border: 1px solid var(--line);
+                  border-radius: 6px; }
+  .notes-md-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .notes-input { flex: 1 1 auto; width: 100%; min-height: 6rem;
+                 resize: vertical; font: inherit; font-size: 13px;
+                 line-height: 1.5; color: var(--fg); background: var(--panel-2);
+                 border: 1px solid var(--line); border-radius: 6px;
+                 padding: 6px 8px; }
+  .notes-status { font-size: 11px; min-height: 1.2em; color: var(--dim); }
+  .notes-status.bad { color: var(--bad); }
+  .notes-status.warn { color: var(--warn); }
+  .notes-add[disabled] { opacity: .5; cursor: default; border-color: var(--line);
+                         color: var(--dim); }
+  @media (max-width: 600px) {
+    /* A phone shows the first few words of each tab and never clips the ×. */
+    .notes-tab [role="tab"] { max-width: 7rem; }
+  }
+
+  /* ---- Projects: read-only markdown browser ------------------------- */
+  .project-browser { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  /* One control per row: each dropdown is full width under its own label,
+     exactly like the Send-work selects, never inline with its sibling. */
+  .pb-controls { display: flex; flex-direction: column; gap: 8px; }
+  .pb-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .pb-field label { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; }
+  /* Reload shares its own row with the current-file status, below the selectors. */
+  .pb-foot { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .pb-refresh { flex: 0 0 auto; padding: 3px 8px; font-size: 12px; }
+  #pb-status { flex: 1 1 auto; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+  #pb-status.bad { color: var(--bad); }
+  #pb-doc-body { min-height: 0; overflow-wrap: anywhere; }
+  #pb-doc-body:empty { display: none; }
+  .markdown { font-size: 13px; line-height: 1.55; color: var(--fg); }
+  .markdown h1, .markdown h2, .markdown h3,
+  .markdown h4, .markdown h5, .markdown h6 {
+    color: var(--fg); letter-spacing: 0; text-transform: none;
+    margin: 14px 0 6px; line-height: 1.3; font-weight: 600; }
+  .markdown h1 { font-size: 18px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+  .markdown h2 { font-size: 16px; }
+  .markdown h3 { font-size: 14px; }
+  .markdown h4, .markdown h5, .markdown h6 { font-size: 13px; color: var(--dim); }
+  .markdown p { margin: 0 0 8px; }
+  .markdown ul, .markdown ol { margin: 0 0 8px; padding-left: 22px; }
+  .markdown li { margin: 2px 0; }
+  .markdown li > ul, .markdown li > ol { margin: 2px 0; }
+  .markdown a { color: var(--accent); }
+  .markdown .md-link-ref { border-bottom: 1px dotted var(--line); }
+  .markdown code { font-family: var(--mono); font-size: 12px; background: var(--panel-2);
+                   border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  .markdown pre { margin: 0 0 8px; padding: 8px 10px; background: var(--panel-2);
+                  border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
+  .markdown pre code { background: transparent; border: 0; padding: 0; white-space: pre; }
+  .markdown blockquote { margin: 0 0 8px; padding: 2px 10px; border-left: 3px solid var(--line);
+                         color: var(--dim); }
+  .markdown hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+  .markdown .md-table { overflow-x: auto; margin: 0 0 8px; }
+  .markdown table { border-collapse: collapse; font-size: 12px; }
+  .markdown th, .markdown td { border: 1px solid var(--line); padding: 3px 7px;
+                               text-align: left; vertical-align: top; }
+  .markdown th { background: var(--panel-2); font-weight: 600; }
+  .markdown .md-embed { color: var(--dim); font-style: italic; }
+  .pb-text { margin: 0; }
+
+  /* ---- Project dashboards: spawner control + dynamic dock panel --------- */
+  .pb-dash { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .pb-dash[hidden] { display: none; }
+  .pb-dash-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+    font-size: 12px; font-weight: 600; color: var(--fg); background: var(--panel-2);
+    border: 1px solid var(--line); border-radius: 6px; cursor: grab; min-width: 0; }
+  .pb-dash-chip[disabled] { opacity: .5; cursor: default; }
+  .pb-dash-chip[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+  .pb-dash-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .pb-dash-grip { cursor: grab; color: var(--dim); letter-spacing: -1px; }
+  .pb-dash-slug { font-family: var(--mono); font-size: 11px; color: var(--accent);
+    overflow-wrap: anywhere; }
+  .pb-dash-hint { font-size: 11px; min-width: 0; overflow-wrap: anywhere; }
+  .pb-dash-dests { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2);
+    min-width: 0; }
+  .pb-dash-dests[hidden] { display: none; }
+  .pd-dest-label { flex: 1 1 100%; font-size: 11px; color: var(--dim); }
+  .pb-dash-dests button { padding: 3px 8px; font-size: 12px; }
+  .pd-head-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center;
+    margin-left: auto; }
+  .pd-head-actions button { padding: 2px 7px; font-size: 11px; }
+  .project-dashboard .panel-head { flex-wrap: wrap; gap: 6px; }
+  .pd-slug { font-family: var(--mono); letter-spacing: 0; text-transform: none; }
+  .pd-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    align-items: start; gap: 8px; min-height: 0; overflow-y: auto; }
+  .pd-body > .pd-summary, .pd-body > .pd-foot { grid-column: 1 / -1; }
+  .pd-section { border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px;
+    background: var(--panel-2); display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .pd-section h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .7px;
+    color: var(--dim); }
+  .pd-section h4 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+    color: var(--dim); }
+  .pd-sec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .pd-sec-head h3 { margin-right: auto; }
+  .pd-counts { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+  .pd-link { padding: 1px 6px; font-size: 11px; }
+  .pd-subhead { margin-top: 2px; }
+  .pd-ident { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .pd-name { font-weight: 600; font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
+  .pd-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 4px 10px; margin: 0; }
+  .pd-fact { min-width: 0; }
+  .pd-fact dt { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--dim); }
+  .pd-fact dd { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+  .pd-path { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .pd-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column;
+    gap: 3px; min-width: 0; }
+  .pd-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 3px 0;
+    border-top: 1px solid var(--line); min-width: 0; }
+  .pd-row:first-child { border-top: 0; }
+  .pd-subject, .pd-subject-btn { flex: 1 1 8rem; min-width: 0; overflow-wrap: anywhere;
+    font-size: 12px; text-align: left; color: var(--fg); }
+  .pd-subject-btn { background: transparent; border: 0; padding: 0; font: inherit; cursor: pointer; }
+  .pd-subject-btn:hover { color: var(--accent); }
+  .pd-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 5px;
+    font-size: 11px; color: var(--dim); min-width: 0; }
+  .pd-agent { font-family: var(--mono); color: var(--dim); }
+  .pd-state { border: 1px solid var(--line); border-radius: 999px; padding: 0 6px;
+    font-size: 11px; color: var(--dim); }
+  .pd-state.blocked, .pd-state.dead { color: var(--bad); border-color: #5a2422; }
+  .pd-state.needs_input { color: var(--warn); border-color: #5a4422; }
+  .pd-state.done { color: var(--ok); border-color: #23442c; }
+  .pd-age { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .pd-jump { padding: 1px 6px; font-size: 11px; flex: 0 0 auto; }
+  .pd-empty { padding: 2px 0; font-size: 12px; }
+  .pd-error { margin: 0; }
+  .pd-more { font-size: 11px; }
+  .pd-doc-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+  .pd-doc-controls label { font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+    color: var(--dim); }
+  .pd-doc-controls select { flex: 1 1 8rem; min-width: 0; }
+  .pd-doc-status { font-size: 11px; overflow-wrap: anywhere; }
+  .pd-doc-body { min-height: 40px; max-height: 320px; overflow: auto;
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+    background: var(--panel); overflow-wrap: anywhere; }
+  .pd-window { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+  .pd-window select { padding: 1px 4px; font-size: 11px; }
+  .pd-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(78px, 1fr)); gap: 4px; }
+  .pd-tile { border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px;
+    background: var(--panel); display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .pd-tile-k { font-size: 11px; text-transform: uppercase; letter-spacing: .4px; color: var(--dim); }
+  .pd-tile-v { font-size: 13px; font-family: var(--mono); font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere; }
+  .pd-token-meta { font-size: 11px; color: var(--dim); }
+  .pd-table-wrap { overflow-x: auto; min-width: 0; }
+  .pd-table { border-collapse: collapse; width: 100%; font-size: 11px; }
+  .pd-table caption { text-align: left; font-size: 11px; color: var(--dim); padding-bottom: 3px; }
+  .pd-table th, .pd-table td { border-top: 1px solid var(--line); padding: 2px 4px;
+    text-align: left; vertical-align: top; }
+  .pd-table th { color: var(--dim); font-weight: 600; white-space: nowrap; }
+  .pd-task-name { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pd-num { font-family: var(--mono); white-space: nowrap; }
+  .pd-service-list { margin-top: 2px; }
+  .pd-foot { display: flex; justify-content: flex-end; padding-top: 2px; }
+  .pd-remove-bottom { padding: 2px 8px; font-size: 11px; }
+  @media (max-width: 600px) {
+    .pb-dash-dests button, .pd-head-actions button, .pd-jump, .pd-link, .pd-remove-bottom {
+      min-height: 32px; }
+    .pd-body { grid-template-columns: minmax(0, 1fr); }
+    .pd-facts { grid-template-columns: minmax(0, 1fr); }
+    .pd-doc-body { max-height: 260px; }
+  }
+
+  /* ---- Help: browseable README ------------------------------------- */
+  #help-view { position: fixed; inset: 0; z-index: 26; display: flex;
+    flex-direction: column; background: var(--bg); }
+  #help-view[hidden] { display: none; }
+  .help-head { display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+    border-bottom: 1px solid var(--line); background: var(--panel);
+    position: sticky; top: 0; z-index: 2; flex-wrap: wrap; }
+  .help-head h2 { margin: 0; font-size: 15px; text-transform: none; letter-spacing: 0; }
+  #help-crumbs { display: flex; gap: 4px; align-items: center; flex: 1 1 auto;
+    min-width: 0; flex-wrap: wrap; font-size: 12px; }
+  .help-crumb { background: transparent; border: 0; color: var(--dim);
+    font: inherit; cursor: pointer; padding: 2px 3px; border-radius: 4px; }
+  .help-crumb:hover { color: var(--accent); }
+  .help-crumb[aria-current="page"] { color: var(--fg); }
+  .help-crumb-sep { color: var(--dim); font-size: 11px; }
+  #help-search { flex: 0 1 260px; min-width: 0; }
+  .help-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr);
+    min-height: 0; flex: 1 1 auto; }
+  .help-nav { border-right: 1px solid var(--line); background: var(--panel);
+    overflow: auto; padding: 8px 6px 24px; position: sticky; top: 0;
+    max-height: 100%; }
+  .help-nav ul { list-style: none; margin: 0; padding: 0 0 0 10px; }
+  .help-nav > ul { padding-left: 0; }
+  .help-node { display: flex; align-items: center; gap: 2px; }
+  .help-toggle { flex: 0 0 auto; width: 20px; height: 24px; padding: 0; border: 0;
+    background: transparent; color: var(--dim); cursor: pointer; font-size: 11px; }
+  .help-toggle:focus-visible, .help-link:focus-visible, .help-crumb:focus-visible,
+  #help-close:focus-visible, #help-open:focus-visible, #help-search:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px; }
+  .help-link { flex: 1 1 auto; text-align: left; border: 0; background: transparent;
+    color: var(--fg); font: inherit; font-size: 13px; padding: 3px 5px;
+    border-radius: 5px; cursor: pointer; overflow-wrap: anywhere; }
+  .help-link:hover { background: var(--panel-2); }
+  .help-link[aria-current="page"] { color: var(--accent); background: var(--panel-2); }
+  .help-link .help-lvl { color: var(--dim); font-size: 10px; margin-right: 4px; }
+  .help-doc { overflow: auto; padding: 18px 24px 48px; min-width: 0; }
+  .help-doc > * { max-width: 76ch; }
+  .help-doc h2.help-title { font-size: 22px; margin-top: 0; }
+  .help-doc .help-subnav { margin-top: 18px; padding-top: 10px;
+    border-top: 1px solid var(--line); }
+  .help-status { font-size: 12px; color: var(--dim); padding: 4px 6px; }
+  .help-empty { margin: 24px; padding: 18px; border: 1px dashed var(--line);
+    border-radius: 8px; color: var(--dim); line-height: 1.5; }
+  .help-empty[hidden] { display: none; }
+  @media (max-width: 700px) {
+    .help-layout { grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 38vh) minmax(0, 1fr); }
+    .help-nav { border-right: 0; border-bottom: 1px solid var(--line);
+      position: static; }
+    .help-doc { padding: 12px 14px 40px; }
+    #help-search { flex: 1 1 100%; }
+    .help-head { padding: 8px 10px; }
+  }
+  /* Auth is on: a 401 must read as an explanation, not as an empty panel. */
+  .auth-notice { margin: 8px 12px 0; padding: 10px 12px; border: 1px solid #d29922;
+    border-radius: 8px; background: var(--panel-2, #161b22); font-size: 13px; line-height: 1.4; }
+  .auth-notice[hidden] { display: none; }
+
+  /* ---- Desktop header: one line, fixed-size selector button -----------
+     The panel set no longer rides the header inline: one fixed-width Add Panel
+     button replaces the chip strip, so the workspace tabs, the clock strip and
+     Help keep their places at 1280px and 1440px however many panels exist. The
+     chips live in the menu under the button (absolute, internally scrolling),
+     which cannot widen the header. The clock strip keeps a readable minimum
+     and sends its queue total to a second line rather than collide.
+     The mobile gate below is untouched: there the dock is the swipe strip. */
+  @media (min-width: 1100px) {
+    header { flex-wrap: nowrap; }
+    header > .brand, #health, #help-open { flex: 0 0 auto; }
+    #dock-bar { flex-wrap: nowrap; }
+    #dock-workspaces, #dock-add, #dock-add-box { flex: 0 0 auto; }
+    #clock-strip { flex: 1 0 8.25rem; flex-wrap: wrap; min-width: 8.25rem; }
+  }
+  /* ---- Mobile / tablet shell -----------------------------------------
+     Every layout rule below is gated: a >900px fine-pointer desktop keeps
+     the dock byte-for-byte (the two base rules only hide chrome that the
+     gate turns on). On touch/narrow viewports panels become swipe pages
+     with a tab strip, and Send work gets a pinned, safe-area-aware bar. */
+  #mobile-tabs, #mobile-bar { display: none; }
+  @media (max-width: 900px), (pointer: coarse) and (max-width: 1024px) {
+    /* One visual viewport tall; the page never scrolls vertically, only the
+       slide scroller and the page inside it do. */
+    body { display: flex; flex-direction: column; height: 100dvh; min-height: 0;
+           overflow: hidden; }
+    header { position: static; }
+    /* The mobile tab strip below is the whole panel set, so the desktop dock
+       chrome would be a second, redundant switcher. Hide the workspace tabs,
+       the pull-in strip and "+ Box" in place - markup, listeners and desktop
+       rules stay - and dissolve their bar (display: contents) so the header
+       keeps no empty band where the tabs were. */
+    #dock-workspaces, #dock-pull, #dock-add-box { display: none; }
+    #dock-bar { display: contents; }
+    /* The grab handle, the X close control (panel and container) and the dock
+       insertion gaps are desktop drag chrome. Touch has no HTML5 DnD and the
+       strip is the whole panel set, so hide them here and nowhere else. */
+    .ph-grip, .ph-hide, .panel.box .ph-box-remove, .dock-gap { display: none; }
+    /* The in-box ▲▼ stack arrows are desktop box chrome as well: boxes never
+       paint on this gate, so a panel head must not offer a reorder of a stack
+       the human cannot see. */
+    .panel.box > .box-body .ph-box-move { display: none; }
+    main {
+      display: flex; flex-direction: row; flex-wrap: nowrap;
+      align-items: stretch; gap: 0; padding: 0;
+      overflow-x: auto; overflow-y: hidden;
+      scroll-snap-type: x mandatory; overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch; scrollbar-width: none;
+      padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+    main::-webkit-scrollbar { display: none; }
+    body.mode-columns main { flex-direction: row; flex-wrap: nowrap;
+      overflow-x: auto; }
+    /* Each section is one viewport-width slide. Vertical panning stays inside
+       the page, so a horizontal swipe never fights a panel's own scroll; a
+       code/JSON/log block keeps its internal horizontal scroller. */
+    body.mode-columns main > .panel,
+    body.mode-columns #left > .panel,
+    body.mode-columns .composer,
+    body.mode-columns #left > .panel.box {
+      flex: 0 0 100%; width: 100%; max-width: 100%; height: auto;
+      min-height: 0; max-height: 100%; margin: 0;
+      border-radius: 0; border-left: 0; border-right: 0;
+      overflow-y: auto; overscroll-behavior-y: contain;
+      scroll-snap-align: start; scroll-snap-stop: always; }
+    body.mode-columns #left > .panel.box > .box-body { min-height: 0; }
+    body.mode-columns #left > .panel.box > .box-body > .panel { min-height: 0; }
+    /* A stored 30/40/50 must not shrink a swipe page. The stacked-page release
+       (body.mode-columns #left > .panel.ws-fixed, (1,3,1)) outranks this
+       block's slide rule and hands the page `flex: 1 1 auto`, which in the
+       horizontal strip resolves to a few dozen pixels beside its neighbour -
+       the 'very narrow column' the human saw. Restate the slide at the
+       pinned-width specificity so every page, pinned or not, is 100%.
+
+       The pin must not carry the desktop band height onto the slide: the
+       shared .ws-fixed rule (0,3,0) beats the stacked-page `height: auto`
+       (0,2,2), so a pinned page painted var(--dock-band) and every page
+       jumped 734px -> 702px the moment a width was chosen. Height, alignment
+       and cap are restated here at the pinned specificity so a width never
+       moves a page's height. */
+    body.mode-columns main > .panel.ws-fixed,
+    body.mode-columns #left > .panel.ws-fixed,
+    body.mode-columns .composer.ws-fixed,
+    body.mode-columns #left > .panel.box.ws-fixed {
+      flex: 0 0 100%; width: 100%; max-width: 100%;
+      height: auto; max-height: 100%; min-height: 0; align-self: auto; }
+    body.mode-columns .panel { margin-bottom: 0; }
+    /* #left still dissolves so its sections are slides of main; this uses the
+       same display:contents desktop ships, restated at container specificity
+       so the older stacked-page rule cannot bring the wrapper back. */
+    #left, #left.mode-columns { display: contents; overflow: visible; }
+    body.mode-columns #left, body.mode-columns #left.mode-columns {
+      display: contents; overflow: visible; }
+    /* Pages are chosen by JS: every off-workspace section is a slide (the
+       stored dock partition is read, never written). The strip is the whole
+       panel set, so a desktop hide flag does not drop a page. */
+    body.mobile-shell .panel.hidden-panel { display: none; }
+    /* A box is desktop dock chrome: on the gate it dissolves completely - no
+       frame, no head, no grip or close control, no body wrapper and no slide
+       of its own - so a stacked member becomes a slide of main exactly like an
+       unboxed panel and an empty box paints nothing at all. Every box rule is
+       ID-scoped (1,4,1), so the dissolve has to win with !important. */
+    body.mobile-shell #left > .panel.box,
+    body.mobile-shell #left > .panel.box.ws-fixed,
+    body.mobile-shell #left > .panel.box.hidden-panel,
+    body.mobile-shell #left > .panel.box.empty {
+      display: contents !important; }
+    body.mobile-shell .panel.box > .panel-head { display: none; }
+    body.mobile-shell .panel.box > .box-body { display: contents; }
+    /* display:contents still emits the body's ::after as an anonymous flex
+       item of main, so the "Drop a panel here" text would paint as a blank
+       leading slide and widen the scroller by its own width. */
+    body.mobile-shell .panel.box > .box-body::after { content: none; }
+    /* One panel at a time: the strip is the selector, so only the selected
+       panel paints. Off-workspace members and a desktop hide flag do not
+       remove a page, hence the !important over the ID-scoped hide rules. A box
+       is already display:contents, and the .box exemption keeps its wrapper
+       (and so its members) in the box tree. */
+    body.mobile-shell .panel:not(.mobile-page):not(.box) {
+      display: none !important; }
+    body.mobile-shell .panel.mobile-page { display: block !important; }
+    /* Send work keeps its own page and its flex column form. */
+    body.mobile-shell .composer.mobile-page { display: flex !important; }
+    body.mobile-shell #left > .panel.mobile-page { overflow-y: auto; }
+    /* A boxed member is not a DOM child of main (display:contents changes the
+       box tree only), so no `main > .panel` slide rule matches it. Repeat the
+       slide geometry above the box child rules (1,4,1) and the stacked page so
+       a member swipes, snaps and scrolls exactly like an unboxed page. */
+    body.mobile-shell #left > .panel.box > .box-body > .panel {
+      flex: 0 0 100%; width: 100%; max-width: 100%; height: auto;
+      min-height: 0; max-height: 100%; margin: 0; align-self: auto;
+      border-radius: 0; border-left: 0; border-right: 0;
+      overflow-y: auto; overscroll-behavior-y: contain;
+      scroll-snap-align: start; scroll-snap-stop: always; }
+    body.mobile-shell #left > .panel.box > .box-body > .panel > .panel-body {
+      flex: 0 1 auto; overflow: visible; }
+    /* Tab index i is page index i: the strip is a flex row of the same
+       ordered list the tabs render from, so --mobile-order (written by
+       renderMobileTabs from that list) decides the slide order. It is set on
+       every page, boxed or not, because the box wrapper is display:contents.
+       The composer is a DOM sibling after #left, which would otherwise always
+       pin it last while its tab sat at composeAt. Desktop keeps --dock-order. */
+    /* A panel that sits directly under main (an unboxed member after #left
+       dissolves) would otherwise take the desktop --dock-order rule above and
+       fall to slide 0. Restate the deck order at that selector's specificity so
+       every page keeps its tab position. */
+    body.mobile-shell #left > .panel.mobile-page {
+      order: var(--mobile-order, 0); }
+    body.mobile-shell .panel.mobile-page {
+      order: var(--mobile-order, 0); }
+
+    /* Finger-sized controls; 16px fields so iOS never zooms on focus. */
+    .panel button, .panel select, .panel input, .panel textarea,
+    .panel .seg button, #mobile-tabs button, #mobile-send {
+      min-height: 44px; }
+    .panel input, .panel select, .panel textarea,
+    #mobile-tabs button { font-size: 16px; }
+    .panel .seg button { padding: 0 12px; }
+    .panel-head { flex-wrap: wrap; }
+
+    /* Tab strip: one scrollable row of panels, under the header. */
+    #mobile-tabs:not([hidden]) {
+      display: flex; flex: 0 0 auto; gap: 4px; padding: 6px 8px;
+      align-items: center; overflow-x: auto; overflow-y: hidden;
+      scrollbar-width: none; -webkit-overflow-scrolling: touch;
+      border-bottom: 1px solid var(--line); background: var(--panel);
+      position: sticky; top: 0; z-index: 4; }
+    #mobile-tabs::-webkit-scrollbar { display: none; }
+    #mobile-tabs button {
+      display: inline-flex; align-items: center; gap: 5px;
+      flex: 0 0 auto; padding: 0 12px; touch-action: manipulation;
+      border: 1px solid var(--line); border-radius: 999px;
+      background: transparent; color: var(--dim); font-size: 14px;
+      white-space: nowrap; }
+    #mobile-tabs button[aria-selected="true"] {
+      background: var(--panel-2); color: var(--accent);
+      border-color: var(--accent); }
+    #mobile-tabs button:focus-visible { outline: 2px solid var(--accent);
+      outline-offset: 1px; }
+    #mobile-tabs button.needs { color: var(--warn); border-color: var(--warn); }
+    .mt-badge, #mobile-needs-count {
+      min-width: 18px; padding: 0 5px; border-radius: 999px;
+      background: var(--warn); color: #0b0f14; font-size: 11px;
+      font-weight: 700; line-height: 18px; text-align: center; }
+    .mt-badge[hidden], #mobile-needs-count[hidden] { display: none; }
+
+    /* Pinned bar: Send work in one tap, plus everything waiting on a human. */
+    #mobile-bar:not([hidden]) {
+      display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 6;
+      gap: 8px; align-items: center;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+      background: rgba(14, 17, 22, .97); border-top: 1px solid var(--line);
+      backdrop-filter: blur(6px); }
+    #mobile-needs:not([hidden]) {
+      display: inline-flex; align-items: center; gap: 6px;
+      flex: 0 1 auto; min-width: 0; min-height: 44px; padding: 0 12px;
+      border: 1px solid var(--warn); border-radius: 999px;
+      background: rgba(210, 153, 34, .14); color: var(--warn);
+      font-weight: 600; white-space: nowrap; overflow: hidden;
+      text-overflow: ellipsis; }
+    #mobile-send {
+      flex: 1 1 auto; border-radius: 8px; font-weight: 700; }
+    #mobile-bar.composing #mobile-send { background: var(--accent);
+      color: #0b0f14; border-color: var(--accent); }
+    #d-side { overflow-y: auto; }
+    #transcript { max-height: 45dvh; }
+
+    /* Swipe animation is motion: honour the OS preference. */
+    @media (prefers-reduced-motion: reduce) {
+      main, #mobile-tabs { scroll-behavior: auto; }
+    }
+  }
+  /* The Add Panel button and its menu are desktop chrome, exactly like the
+     #dock-pull strip the existing gate above already hides. This second gate
+     rule hides the new control in place so the mobile swipe strip stays the
+     only panel selector; it changes nothing else in the gate. */
+  @media (max-width: 900px), (pointer: coarse) and (max-width: 1024px) {
+    #dock-add, #dock-add-panel { display: none; }
+  }
+
+  /* ---- Mobile drive-first shell (Option A) ---------------------------
+     Hidden on desktop (>900px fine pointer): the dock, boxes, selectors and
+     columns stay untouched. Under the mobile gate the JS adds
+     body.mobile-drive and #mapp replaces the header/main presentation with
+     four destinations (Home / Queue / Waiting / Send) and a bottom tab bar.
+     Every class is ms-* so no rule here can touch an existing panel class. */
+  #mapp { display: none; }
+  body.mobile-drive, #mapp, #mapp[data-ms-theme="dark"] {
+    --ms-stage: #070a0e; --ms-app: #10141a; --ms-panel: #161b22;
+    --ms-panel-2: #1c232c; --ms-line: #2a333d; --ms-line-strong: #3a4652;
+    --ms-fg: #d7dee7; --ms-fg-strong: #f0f4f8; --ms-dim: #96a3b2;
+    --ms-accent: #4c9aff; --ms-accent-fg: #0b0f14;
+    --ms-accent-bg: rgba(76, 154, 255, .14); --ms-accent-line: rgba(76, 154, 255, .5);
+    --ms-ok: #3fb950; --ms-ok-bg: rgba(63, 185, 80, .12); --ms-ok-line: rgba(63, 185, 80, .5);
+    --ms-warn: #d29922; --ms-warn-fg: #0b0f14;
+    --ms-warn-bg: rgba(210, 153, 34, .12); --ms-warn-line: rgba(210, 153, 34, .5);
+    --ms-bad: #f85149; --ms-bad-fg: #0b0f14;
+    --ms-danger-bg: rgba(248, 81, 73, .12); --ms-bad-line: rgba(248, 81, 73, .5);
+    --ms-shadow: rgba(0, 0, 0, .45);
+  }
+  body.mobile-drive[data-ms-theme="light"], #mapp[data-ms-theme="light"] {
+    --ms-stage: #dde3ea; --ms-app: #f5f7fa; --ms-panel: #ffffff;
+    --ms-panel-2: #eef2f6; --ms-line: #d3dae2; --ms-line-strong: #b8c2cd;
+    --ms-fg: #1f2933; --ms-fg-strong: #0e141a; --ms-dim: #52606d;
+    --ms-accent: #1364d6; --ms-accent-fg: #ffffff;
+    --ms-accent-bg: rgba(19, 100, 214, .10); --ms-accent-line: rgba(19, 100, 214, .5);
+    --ms-ok: #1a7f37; --ms-ok-bg: rgba(26, 127, 55, .10); --ms-ok-line: rgba(26, 127, 55, .5);
+    --ms-warn: #8a5a00; --ms-warn-fg: #ffffff;
+    --ms-warn-bg: rgba(138, 90, 0, .10); --ms-warn-line: rgba(138, 90, 0, .45);
+    --ms-bad: #cf222e; --ms-bad-fg: #ffffff;
+    --ms-danger-bg: rgba(207, 34, 46, .08); --ms-bad-line: rgba(207, 34, 46, .45);
+    --ms-shadow: rgba(20, 30, 45, .30);
+  }
+  #mapp [hidden] { display: none !important; }
+  #mapp button, #mapp input, #mapp select, #mapp textarea { font: inherit; }
+  #mapp button { touch-action: manipulation; }
+  #mapp :focus-visible { outline: 2px solid var(--ms-accent); outline-offset: 2px; }
+  #mapp .ms-sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+  #mapp .ms-dim { color: var(--ms-dim); }
+  #mapp .ms-bad { color: var(--ms-bad); }
+  #mapp .ms-warn-text { color: var(--ms-warn); }
+
+  #mapp .ms-top {
+    flex: 0 0 auto; position: static; z-index: auto; display: flex;
+    flex-wrap: nowrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 10px 14px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+    background: var(--ms-app); border-bottom: 1px solid var(--ms-line);
+    backdrop-filter: none; }
+  #mapp .ms-brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  #mapp .ms-brand-mark {
+    width: 30px; height: 30px; border-radius: 9px; display: inline-flex;
+    align-items: center; justify-content: center; flex: 0 0 auto;
+    background: var(--ms-accent); color: var(--ms-accent-fg);
+    font-weight: 800; font-size: 16px; }
+  #mapp .ms-brand-text { display: flex; flex-direction: column; min-width: 0; }
+  #mapp .ms-brand-name { font-weight: 700; font-size: 15px; line-height: 1.15;
+    color: var(--ms-fg-strong); }
+  #mapp .ms-brand-sub { font-size: 11px; color: var(--ms-dim); line-height: 1.3;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #mapp .ms-top-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+  #mapp .ms-icon-btn {
+    width: 44px; height: 44px; min-height: 44px; display: inline-flex;
+    align-items: center; justify-content: center;
+    border: 1px solid var(--ms-line); border-radius: 12px;
+    background: var(--ms-panel); color: var(--ms-fg); cursor: pointer; }
+  #mapp .ms-icon-btn svg { width: 21px; height: 21px; }
+  #mapp .ms-banner {
+    flex: 0 0 auto; margin: 8px 12px 0; padding: 9px 12px;
+    border: 1px solid var(--ms-warn-line); border-radius: 10px;
+    background: var(--ms-warn-bg); color: var(--ms-fg); font-size: 13px; }
+  #mapp .ms-main {
+    flex: 1 1 auto; min-height: 0; display: block; padding: 0;
+    overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch; scroll-snap-type: none; }
+  #mapp .ms-screen { padding: 12px 14px 28px; min-width: 0; }
+  #mapp .ms-screen h1 {
+    margin: 4px 0 2px; font-size: 22px; line-height: 1.2;
+    letter-spacing: -.01em; color: var(--ms-fg-strong); }
+  #mapp .ms-screen h1:focus { outline: none; }
+  #mapp .ms-lead { margin: 0 0 10px; color: var(--ms-dim); font-size: 13px;
+    line-height: 1.45; }
+
+  #mapp .ms-tabbar {
+    flex: 0 0 auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px; padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+    background: var(--ms-panel); border-top: 1px solid var(--ms-line); }
+  #mapp .ms-tab {
+    position: relative; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 3px; min-height: 52px; padding: 4px 2px;
+    border: 0; border-radius: 12px; background: transparent;
+    color: var(--ms-dim); font-size: 11px; font-weight: 700; cursor: pointer; }
+  #mapp .ms-tab svg { width: 22px; height: 22px; }
+  #mapp .ms-tab[aria-current="page"] { color: var(--ms-accent); background: var(--ms-accent-bg); }
+  #mapp .ms-tab-send { color: var(--ms-accent); }
+  #mapp .ms-tab-send[aria-current="page"] { color: var(--ms-accent-fg); background: var(--ms-accent); }
+  #mapp .ms-tab-badge {
+    position: absolute; top: 3px; right: calc(50% - 24px);
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: var(--ms-warn); color: var(--ms-warn-fg);
+    font-size: 11px; font-weight: 800; line-height: 18px; text-align: center; }
+
+  #mapp .ms-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 44px; padding: 0 14px; min-width: 0;
+    border: 1px solid var(--ms-line-strong); border-radius: 10px;
+    background: var(--ms-panel-2); color: var(--ms-fg);
+    font-size: 14px; font-weight: 650; cursor: pointer; }
+  #mapp .ms-btn svg { width: 16px; height: 16px; flex: 0 0 auto; }
+  #mapp .ms-btn:active { transform: translateY(1px); }
+  #mapp .ms-btn-primary { background: var(--ms-accent); border-color: var(--ms-accent);
+    color: var(--ms-accent-fg); }
+  #mapp .ms-btn-danger-outline { background: transparent; border-color: var(--ms-bad-line);
+    color: var(--ms-bad); }
+  #mapp .ms-btn-danger { background: var(--ms-bad); border-color: var(--ms-bad);
+    color: var(--ms-bad-fg); }
+  #mapp .ms-btn-big { width: 100%; min-height: 52px; font-size: 16px; border-radius: 12px; }
+  #mapp .ms-btn:disabled { opacity: .45; cursor: default; }
+  #mapp .ms-link {
+    display: inline-flex; align-items: center; min-height: 44px; padding: 0 4px;
+    border: 0; background: none; color: var(--ms-dim); font-size: 13px;
+    font-weight: 600; text-decoration: underline; text-underline-offset: 2px;
+    cursor: pointer; }
+  #mapp .ms-tag {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: var(--ms-panel-2); border: 1px solid var(--ms-line);
+    color: var(--ms-dim); white-space: nowrap; }
+  #mapp .ms-badge {
+    font-size: 10px; font-weight: 800; letter-spacing: .04em;
+    text-transform: uppercase; padding: 2px 7px; border-radius: 999px;
+    border: 1px solid var(--ms-line-strong); color: var(--ms-dim);
+    white-space: nowrap; }
+  #mapp .ms-badge.accent { color: var(--ms-accent); border-color: var(--ms-accent-line);
+    background: var(--ms-accent-bg); }
+  #mapp .ms-badge.warn { color: var(--ms-warn); border-color: var(--ms-warn-line);
+    background: var(--ms-warn-bg); }
+  #mapp .ms-badge.deferred { color: var(--ms-warn); border-color: var(--ms-warn-line); }
+  #mapp .ms-badge.urgent { color: var(--ms-bad); border-color: var(--ms-bad-line);
+    background: var(--ms-danger-bg); }
+  #mapp .ms-badge.high { color: var(--ms-warn); border-color: var(--ms-warn-line);
+    background: var(--ms-warn-bg); }
+  #mapp .ms-badge.low { color: var(--ms-dim); border-style: dashed; }
+  #mapp .ms-legend { display: flex; flex-wrap: wrap; align-items: center;
+    gap: 6px 8px; margin-top: 10px; color: var(--ms-dim); font-size: 12px; }
+  #mapp .ms-legend-title { font-size: 11px; font-weight: 800; letter-spacing: .06em;
+    text-transform: uppercase; }
+  #mapp .ms-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    flex: 0 0 auto; }
+  #mapp .ms-dot.ok { background: var(--ms-ok); }
+  #mapp .ms-dot.warn { background: var(--ms-warn); }
+  #mapp .ms-dot.bad { background: var(--ms-bad); }
+
+  #mapp .ms-section { margin-top: 14px; }
+  #mapp .ms-section-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 8px; min-height: 28px; }
+  #mapp .ms-section-head h2 {
+    margin: 0; font-size: 12px; font-weight: 800; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--ms-dim); }
+  #mapp .ms-card {
+    background: var(--ms-panel); border: 1px solid var(--ms-line);
+    border-radius: 14px; padding: 12px; margin-bottom: 10px; min-width: 0; }
+  #mapp .ms-card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  #mapp .ms-card-title {
+    margin: 8px 0 6px; font-size: 15px; line-height: 1.35; font-weight: 650;
+    color: var(--ms-fg-strong); overflow-wrap: anywhere; }
+  #mapp .ms-card-meta { display: flex; flex-wrap: wrap; align-items: center;
+    gap: 8px; font-size: 12px; color: var(--ms-dim); overflow-wrap: anywhere; }
+  #mapp .ms-card-context { margin: 0; font-size: 13px; line-height: 1.45;
+    color: var(--ms-dim); overflow-wrap: anywhere; white-space: pre-wrap; }
+  #mapp .ms-card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  #mapp .ms-card-actions .ms-btn { flex: 1 1 110px; min-width: 0; }
+  #mapp .ms-agent-chip { display: inline-flex; align-items: center; gap: 6px;
+    font-size: 13px; font-weight: 700; color: var(--ms-fg); }
+  #mapp .ms-avatar {
+    width: 24px; height: 24px; border-radius: 8px; display: inline-flex;
+    align-items: center; justify-content: center; background: var(--ms-panel-2);
+    border: 1px solid var(--ms-line-strong); color: var(--ms-accent);
+    font-size: 10px; font-weight: 800; text-transform: uppercase; flex: 0 0 auto; }
+  #mapp .ms-state-chip {
+    font-size: 11px; font-weight: 750; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--ms-line-strong); color: var(--ms-dim); }
+  #mapp .ms-state-chip.running { color: var(--ms-accent); border-color: var(--ms-accent-line);
+    background: var(--ms-accent-bg); }
+  #mapp .ms-state-chip.stale { color: var(--ms-warn); border-color: var(--ms-warn-line);
+    background: var(--ms-warn-bg); }
+  #mapp .ms-state-chip.failed { color: var(--ms-bad); border-color: var(--ms-bad-line);
+    background: var(--ms-danger-bg); }
+  #mapp .ms-run-card { border-left: 3px solid var(--ms-line-strong); }
+  #mapp .ms-run-card.running { border-left-color: var(--ms-accent); }
+  #mapp .ms-run-card.stale { border-left-color: var(--ms-warn); }
+  #mapp .ms-run-card.failed { border-left-color: var(--ms-bad); }
+
+  #mapp .ms-status-card {
+    background: linear-gradient(180deg, var(--ms-panel), var(--ms-panel-2));
+    border: 1px solid var(--ms-line); border-radius: 16px; padding: 14px; }
+  #mapp .ms-status-top { display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; }
+  #mapp .ms-status-health { display: inline-flex; align-items: center; gap: 7px;
+    font-size: 13px; font-weight: 700; }
+  #mapp .ms-status-counts { margin: 10px 0 8px; font-size: 15px; overflow-wrap: anywhere; }
+  #mapp .ms-status-counts strong { font-size: 22px; font-variant-numeric: tabular-nums; }
+  #mapp .ms-meter { display: flex; gap: 4px; }
+  #mapp .ms-slot { flex: 1; height: 8px; border-radius: 999px; background: var(--ms-line); }
+  #mapp .ms-slot.on { background: var(--ms-accent); }
+  #mapp .ms-status-sub { font-size: 12px; margin-top: 6px; }
+  #mapp .ms-needs-banner {
+    width: 100%; margin-top: 10px; display: flex; align-items: center; gap: 10px;
+    text-align: left; min-height: 64px; padding: 10px 12px;
+    border: 1px solid var(--ms-warn-line); border-radius: 14px;
+    background: var(--ms-warn-bg); color: var(--ms-fg); cursor: pointer; }
+  #mapp .ms-nb-icon {
+    flex: 0 0 auto; width: 32px; height: 32px; border-radius: 50%; display: flex;
+    align-items: center; justify-content: center; background: var(--ms-warn);
+    color: var(--ms-warn-fg); font-weight: 800; font-size: 16px; }
+  #mapp .ms-nb-text { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+  #mapp .ms-nb-text strong { font-size: 14px; color: var(--ms-warn); }
+  #mapp .ms-nb-sub {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; font-size: 12px; color: var(--ms-fg); line-height: 1.35; }
+  #mapp .ms-nb-go { margin-left: auto; flex: 0 0 auto; color: var(--ms-warn);
+    font-weight: 750; font-size: 13px; }
+  #mapp .ms-quiet-row { display: flex; align-items: center; gap: 8px; min-height: 44px;
+    margin-top: 10px; padding: 0 4px; font-size: 13px; color: var(--ms-dim); }
+  #mapp .ms-quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; }
+  #mapp .ms-quick {
+    display: flex; align-items: center; gap: 9px; min-height: 54px; padding: 7px 10px;
+    border: 1px solid var(--ms-line); border-radius: 12px; background: var(--ms-panel);
+    color: var(--ms-fg); font-size: 13px; font-weight: 650; text-align: left;
+    cursor: pointer; min-width: 0; }
+  #mapp .ms-quick svg { flex: 0 0 auto; width: 20px; height: 20px; color: var(--ms-accent); }
+  #mapp .ms-q-sub { display: block; font-size: 11px; font-weight: 500;
+    color: var(--ms-dim); margin-top: 1px; }
+  #mapp .ms-quick.on { border-color: var(--ms-warn-line); background: var(--ms-warn-bg); }
+  #mapp .ms-quick.on svg { color: var(--ms-warn); }
+  #mapp .ms-upnext { background: var(--ms-panel); border: 1px solid var(--ms-line);
+    border-radius: 14px; overflow: hidden; }
+  #mapp .ms-upnext-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    min-height: 52px; }
+  #mapp .ms-upnext-row + .ms-upnext-row { border-top: 1px solid var(--ms-line); }
+  #mapp .ms-upnext-main { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+  #mapp .ms-upnext-agent { font-size: 11px; color: var(--ms-dim); font-weight: 600; }
+  #mapp .ms-upnext-title { font-size: 13px; font-weight: 600; color: var(--ms-fg);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #mapp .ms-pos {
+    width: 24px; height: 24px; flex: 0 0 auto; border-radius: 8px; display: inline-flex;
+    align-items: center; justify-content: center; background: var(--ms-panel-2);
+    border: 1px solid var(--ms-line); font-size: 11px; font-weight: 750;
+    color: var(--ms-dim); }
+  #mapp .ms-home-foot { margin: 20px 0 0; font-size: 12px; color: var(--ms-dim);
+    line-height: 1.5; }
+  #mapp .ms-foot-note { margin: 14px 2px 0; font-size: 12px; color: var(--ms-dim);
+    line-height: 1.45; }
+  #mapp .ms-empty-row { padding: 12px; border: 1px dashed var(--ms-line-strong);
+    border-radius: 12px; font-size: 13px; color: var(--ms-dim); text-align: center; }
+  #mapp .ms-stat-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  #mapp .ms-stat { display: inline-flex; align-items: baseline; gap: 5px; padding: 5px 10px;
+    border-radius: 10px; background: var(--ms-panel); border: 1px solid var(--ms-line);
+    font-size: 12px; color: var(--ms-dim); }
+  #mapp .ms-stat strong { font-size: 15px; color: var(--ms-fg-strong);
+    font-variant-numeric: tabular-nums; }
+  #mapp .ms-queued-card.fresh { border-color: var(--ms-accent);
+    box-shadow: 0 0 0 2px var(--ms-accent-bg); }
+  #mapp .ms-empty-state {
+    margin-top: 28px; padding: 24px 16px; text-align: center;
+    border: 1px dashed var(--ms-line-strong); border-radius: 16px;
+    background: var(--ms-panel); }
+  #mapp .ms-empty-icon {
+    width: 48px; height: 48px; margin: 0 auto 10px; border-radius: 50%; display: flex;
+    align-items: center; justify-content: center; background: var(--ms-ok-bg);
+    border: 1px solid var(--ms-ok-line); color: var(--ms-ok); }
+  #mapp .ms-empty-icon svg { width: 24px; height: 24px; }
+  #mapp .ms-empty-state h2 { margin: 0 0 6px; font-size: 16px; color: var(--ms-fg-strong); }
+  #mapp .ms-empty-state p { margin: 0 0 14px; font-size: 13px; color: var(--ms-dim); }
+
+  #mapp .ms-wait-card { border-left: 3px solid var(--ms-warn); }
+  #mapp .ms-wait-age { margin-left: auto; font-size: 11px; color: var(--ms-dim); }
+  #mapp .ms-questions { margin: 8px 0 0; padding-left: 20px; font-size: 14px;
+    line-height: 1.45; color: var(--ms-fg); }
+  #mapp .ms-questions li + li { margin-top: 8px; }
+  #mapp .ms-q-text { display: block; overflow-wrap: anywhere; }
+  #mapp .ms-answer-options { display: flex; flex-direction: column; gap: 8px;
+    margin-top: 10px; }
+  #mapp .ms-answer-options .ms-btn { width: 100%; min-height: 48px; }
+  #mapp .ms-reply-box { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  #mapp .ms-wait-foot { display: flex; justify-content: flex-end; margin-top: 4px; }
+  #mapp textarea, #mapp input, #mapp select {
+    width: 100%; color: var(--ms-fg); background: var(--ms-panel-2);
+    border: 1px solid var(--ms-line-strong); border-radius: 10px;
+    padding: 10px 12px; font-size: 16px; }
+  #mapp textarea { resize: vertical; min-height: 88px; line-height: 1.45; }
+  #mapp textarea:focus-visible, #mapp select:focus-visible, #mapp input:focus-visible {
+    outline: 2px solid var(--ms-accent); outline-offset: 1px; border-color: var(--ms-accent); }
+  #mapp textarea.invalid { border-color: var(--ms-bad); }
+  #mapp select { min-height: 44px; }
+
+  #mapp .ms-field { margin-top: 14px; }
+  #mapp .ms-field-label { display: block; font-size: 13px; font-weight: 700;
+    color: var(--ms-fg); margin-bottom: 6px; }
+  #mapp .ms-field-hint { font-size: 12px; color: var(--ms-dim); margin-top: 6px;
+    line-height: 1.4; }
+  #mapp .ms-field-error { font-size: 12px; font-weight: 650; color: var(--ms-bad);
+    margin: 6px 0 0; }
+  #mapp .ms-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  #mapp .ms-chip {
+    min-height: 44px; padding: 0 14px; border-radius: 999px;
+    border: 1px solid var(--ms-line-strong); background: var(--ms-panel);
+    color: var(--ms-fg); font-size: 14px; font-weight: 600; cursor: pointer; }
+  #mapp .ms-chip[aria-pressed="true"] {
+    border-color: var(--ms-accent); background: var(--ms-accent-bg);
+    color: var(--ms-accent); }
+  #mapp .ms-seg {
+    display: flex; border: 1px solid var(--ms-line-strong); border-radius: 12px;
+    overflow: hidden; background: var(--ms-panel); }
+  #mapp .ms-seg button {
+    flex: 1 1 0; min-height: 44px; border: 0; background: transparent;
+    color: var(--ms-dim); font-size: 14px; font-weight: 650; cursor: pointer; }
+  #mapp .ms-seg button + button { border-left: 1px solid var(--ms-line); }
+  #mapp .ms-seg button[data-ms-priority="urgent"] { color: var(--ms-bad); }
+  #mapp .ms-seg button[data-ms-priority="high"] { color: var(--ms-warn); }
+  #mapp .ms-seg button[data-ms-priority="low"] { color: var(--ms-dim); }
+  #mapp .ms-seg button[data-ms-priority="normal"] { color: var(--ms-fg); }
+  #mapp .ms-seg button[aria-pressed="true"] { background: var(--ms-accent-bg);
+    color: var(--ms-accent); }
+  #mapp .ms-send-actions {
+    position: sticky; bottom: 0; z-index: 2; margin-top: 16px;
+    padding: 10px 0 calc(4px + env(safe-area-inset-bottom, 0px));
+    background: var(--ms-app); }
+
+  #mapp .ms-modal {
+    position: absolute; inset: 0; z-index: 60; display: flex;
+    align-items: flex-end; justify-content: center; }
+  #mapp .ms-modal-backdrop {
+    position: absolute; inset: 0; min-height: 100%; background: rgba(0, 0, 0, .55);
+    border: 0; padding: 0; cursor: pointer; }
+  #mapp .ms-sheet {
+    position: relative; width: 100%; max-width: 460px; max-height: 88%;
+    overflow-y: auto; background: var(--ms-panel);
+    border-top: 1px solid var(--ms-line-strong); border-radius: 18px 18px 0 0;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -12px 40px var(--ms-shadow); }
+  #mapp .ms-sheet h2 { margin: 0 0 6px; font-size: 17px; color: var(--ms-fg-strong); }
+  #mapp .ms-sheet p { margin: 0 0 14px; font-size: 14px; line-height: 1.45;
+    color: var(--ms-dim); }
+  #mapp .ms-sheet-options { display: flex; flex-direction: column; gap: 8px;
+    margin-bottom: 12px; }
+  #mapp .ms-sheet-options .ms-btn { width: 100%; min-height: 48px; }
+  #mapp .ms-sheet-options .ms-btn[aria-pressed="true"] { border-color: var(--ms-accent);
+    background: var(--ms-accent-bg); color: var(--ms-accent); }
+  #mapp .ms-range-label { display: block; font-size: 13px; font-weight: 600;
+    color: var(--ms-fg-strong); margin-bottom: 2px; }
+  #mapp .ms-range { display: block; width: 100%; height: 44px; margin: 0;
+    accent-color: var(--ms-accent); cursor: pointer; }
+  #mapp .ms-range-note { font-size: 13px; color: var(--ms-fg); margin-top: 2px; }
+  #mapp .ms-sheet-actions { display: flex; flex-direction: column; gap: 8px; }
+  #mapp .ms-sheet-actions .ms-btn { width: 100%; min-height: 48px; }
+  #mapp .ms-toast {
+    position: absolute; left: 12px; right: 12px; z-index: 70;
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    padding: 10px 14px; border-radius: 12px;
+    background: var(--ms-fg-strong); color: var(--ms-app);
+    font-size: 13px; font-weight: 650; text-align: center;
+    box-shadow: 0 6px 20px var(--ms-shadow); opacity: 0;
+    transform: translateY(8px); pointer-events: none;
+    transition: opacity .18s ease, transform .18s ease; }
+  #mapp .ms-toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 900px), (pointer: coarse) and (max-width: 1024px) {
+    body.mobile-drive {
+      display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+      min-height: 0; overflow: hidden; background: var(--ms-stage, #070a0e); }
+    body.mobile-drive > header,
+    body.mobile-drive > main,
+    body.mobile-drive > #mobile-tabs,
+    body.mobile-drive > #mobile-bar { display: none !important; }
+    body.mobile-drive > #auth { flex: 0 0 auto; }
+    body.mobile-drive #mapp:not([hidden]) {
+      display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column;
+      position: relative; overflow: hidden; background: var(--ms-app);
+      color: var(--ms-fg);
+      font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      -webkit-text-size-adjust: 100%; }
+    body.mobile-drive #mapp .ms-top {
+      padding-top: calc(10px + env(safe-area-inset-top, 0px)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #mapp *, #mapp *::before, #mapp *::after {
+      transition: none !important; animation: none !important; }
+  }
+  /* ---- Mobile drive shell: reach the panel tabs (Projects + dashboards) -- */
+  #mobile-drive-back { display: none; }
+  @media (max-width: 900px), (pointer: coarse) and (max-width: 1024px) {
+    #mapp .ms-panels-btn { width: auto; min-width: 44px; padding: 0 11px;
+      font: inherit; font-size: 13px; font-weight: 600; white-space: nowrap; }
+    body.mobile-drive.mobile-tabs-open { background: var(--bg); }
+    body.mobile-drive.mobile-tabs-open > header { display: flex !important; }
+    body.mobile-drive.mobile-tabs-open > main { display: flex !important; }
+    body.mobile-drive.mobile-tabs-open > #mobile-tabs { display: flex !important; }
+    body.mobile-drive.mobile-tabs-open > #mobile-bar { display: flex !important; }
+    body.mobile-drive.mobile-tabs-open #mapp { display: none !important; }
+    body.mobile-drive.mobile-tabs-open #mobile-drive-back { display: inline-block; }
+    body.mobile-drive.mobile-tabs-open #mobile-bar:not([hidden]) { background: var(--panel); }
+    body.mobile-drive[data-ms-theme="light"].mobile-tabs-open {
+      --bg: var(--ms-app); --panel: var(--ms-panel); --panel-2: var(--ms-panel-2);
+      --line: var(--ms-line); --fg: var(--ms-fg); --dim: var(--ms-dim);
+      --accent: var(--ms-accent); --ok: var(--ms-ok); --warn: var(--ms-warn);
+      --bad: var(--ms-bad); --review: #7c3aed; }
+    body.mobile-drive[data-ms-theme="light"].mobile-tabs-open header {
+      background: var(--ms-app); }
+    body.mobile-drive[data-ms-theme="light"].mobile-tabs-open #clock {
+      background: var(--ms-panel-2); }
+  }

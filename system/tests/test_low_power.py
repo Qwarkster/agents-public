@@ -1,4 +1,4 @@
-"""Low Power manual caps + per-task defer: state, metrics block, queue contract and POSTs."""
+"""Low Power manual Active Agents caps + per-task defer: state, metrics, queue, POSTs."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentsctl import db, inbox, low_power, web  # noqa: E402
-from agentsctl.config import ConfigError, Org, PeakWindow, Settings  # noqa: E402
+from agentsctl.config import AgentConfig, ConfigError, Org, PeakWindow, Settings  # noqa: E402
 from agentsctl.models import Envelope  # noqa: E402
+from agentsctl.supervisor import Supervisor  # noqa: E402
 
 WINDOW = PeakWindow(days=(0, 1, 2, 3, 4), windows=((60, 240), (360, 600)), tz="UTC")
 PEAK = datetime(2026, 11, 25, 2, 0, tzinfo=timezone.utc)      # Wednesday 02:00
@@ -34,54 +35,94 @@ class LowPowerStateTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_default_is_manual_100_and_never_auto_engages_at_peak(self) -> None:
+    def test_default_is_manual_max_agents_and_never_auto_engages_at_peak(self) -> None:
         for at in (PEAK, OFF_PEAK):
             with self.subTest(at=at):
                 state = low_power.status(self.settings, WINDOW, now=at)
                 self.assertEqual(state["mode"], "manual")
+                self.assertEqual((state["agents"], state["max_agents"], state["cap"]),
+                                 (6, 6, 6))
                 self.assertEqual(state["percentage"], 100)
                 self.assertEqual(state["percentages"], [100, 50, 25])
                 self.assertFalse(state["engaged"])
-                self.assertEqual((state["cap"], state["normal_cap"]), (6, 6))
+                self.assertEqual(state["normal_cap"], 6)
                 self.assertIsNone(state["next_arm_utc"])
                 self.assertEqual(state["endpoint"], "/api/low-power")
 
-    def test_manual_50_and_25_set_caps_and_persist(self) -> None:
-        state = low_power.set_percentage(self.settings, 50, WINDOW, now=PEAK)
-        self.assertEqual((state["percentage"], state["cap"], state["engaged"]), (50, 3, True))
+    def test_set_agents_zero_mid_and_max_persist(self) -> None:
+        state = low_power.set_agents(self.settings, 0, WINDOW, now=PEAK)
+        self.assertEqual((state["agents"], state["max_agents"], state["cap"],
+                          state["engaged"]), (0, 6, 0, True))
         saved = json.loads((self.settings.runtime_dir / "low_power.json").read_text())
-        self.assertEqual(saved, {"percentage": 50})
-        self.assertEqual(low_power.status(self.settings, WINDOW, now=OFF_PEAK)["cap"], 3)
-        state = low_power.set_percentage(self.settings, "25%", WINDOW, now=PEAK)
-        self.assertEqual((state["percentage"], state["cap"]), (25, 1))
-        self.assertEqual(low_power.effective_cap(self.settings, WINDOW, now=PEAK), 1)
+        self.assertEqual(saved, {"agents": 0})
+        self.assertEqual(low_power.effective_cap(self.settings, WINDOW, now=PEAK), 0)
+        self.assertEqual(low_power.status(self.settings, WINDOW, now=OFF_PEAK)["cap"], 0)
 
-    def test_home_caps_are_four_two_one(self) -> None:
+        state = low_power.set_agents(self.settings, 2, WINDOW, now=PEAK)
+        self.assertEqual((state["agents"], state["cap"], state["engaged"]), (2, 2, True))
+        saved = json.loads((self.settings.runtime_dir / "low_power.json").read_text())
+        self.assertEqual(saved, {"agents": 2})
+        self.assertEqual(low_power.effective_cap(self.settings, WINDOW, now=PEAK), 2)
+        self.assertEqual(low_power.status(self.settings, WINDOW, now=OFF_PEAK)["cap"], 2)
+
+        state = low_power.set_agents(self.settings, 6, WINDOW, now=PEAK)
+        self.assertEqual((state["agents"], state["cap"], state["engaged"]), (6, 6, False))
+        saved = json.loads((self.settings.runtime_dir / "low_power.json").read_text())
+        self.assertEqual(saved, {"agents": 6})
+
+    def test_home_active_agents_zero_to_four(self) -> None:
+        settings = Settings(home=self.home, file_env={}, env={"AGENTS_MAX_PARALLEL": "4"})
+        settings.ensure_dirs()
+        for agents in (0, 1, 2, 4):
+            with self.subTest(agents=agents):
+                state = low_power.set_agents(settings, agents, WINDOW, now=PEAK)
+                self.assertEqual(state["cap"], agents)
+                self.assertEqual(state["agents"], agents)
+                self.assertEqual(state["max_agents"], 4)
+                self.assertEqual(state["engaged"], agents < 4)
+                self.assertIsNone(state["next_arm_utc"])
+
+    def test_out_of_range_agents_rejected(self) -> None:
+        for value in (-1, 7, 1.5, True, False, "2", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    low_power.set_agents(self.settings, value, WINDOW, now=PEAK)
+
+    def test_legacy_percentage_state_maps_to_absolute_agents(self) -> None:
+        path = self.settings.runtime_dir / "low_power.json"
+        for percentage, expected in ((100, 6), (50, 3), (25, 1)):
+            with self.subTest(percentage=percentage):
+                path.write_text(json.dumps({"percentage": percentage}), encoding="utf-8")
+                state = low_power.status(self.settings, WINDOW, now=PEAK)
+                self.assertEqual((state["agents"], state["cap"]), (expected, expected))
+                self.assertEqual(state["engaged"], expected < 6)
+
+    def test_home_legacy_percentages_map_four_two_one(self) -> None:
         settings = Settings(home=self.home, file_env={}, env={"AGENTS_MAX_PARALLEL": "4"})
         settings.ensure_dirs()
         for percentage, expected in ((100, 4), (50, 2), (25, 1)):
             with self.subTest(percentage=percentage):
                 state = low_power.set_percentage(settings, percentage, WINDOW, now=PEAK)
-                self.assertEqual(state["cap"], expected)
+                self.assertEqual((state["agents"], state["cap"]), (expected, expected))
                 self.assertEqual(state["engaged"], expected < 4)
                 self.assertIsNone(state["next_arm_utc"])
 
-    def test_manual_choice_never_rearms_at_a_later_peak(self) -> None:
-        low_power.set_percentage(self.settings, 50, WINDOW, now=PEAK)
+    def test_manual_agents_never_rearms_at_a_later_peak(self) -> None:
+        low_power.set_agents(self.settings, 2, WINDOW, now=PEAK)
         later_peak = datetime(2026, 11, 26, 2, 0, tzinfo=timezone.utc)
         state = low_power.status(self.settings, WINDOW, now=later_peak)
-        self.assertEqual((state["percentage"], state["cap"]), (50, 3))
+        self.assertEqual((state["agents"], state["cap"]), (2, 2))
         self.assertIsNone(state["next_arm_utc"])
 
-    def test_legacy_mode_file_loads_as_100(self) -> None:
+    def test_legacy_mode_file_loads_as_max(self) -> None:
         path = self.settings.runtime_dir / "low_power.json"
         for legacy in ({"mode": "off", "off_until": "2026-11-26T01:00:00Z"},
                        {"mode": "on"}, {"mode": "auto"}):
             with self.subTest(legacy=legacy):
                 path.write_text(json.dumps(legacy), encoding="utf-8")
                 state = low_power.status(self.settings, WINDOW, now=PEAK)
-                self.assertEqual((state["mode"], state["percentage"], state["cap"]),
-                                 ("manual", 100, 6))
+                self.assertEqual((state["mode"], state["agents"], state["cap"]),
+                                 ("manual", 6, 6))
                 self.assertFalse(state["engaged"])
 
     def test_irrelevant_peak_never_auto_engages_but_manual_still_applies(self) -> None:
@@ -89,9 +130,9 @@ class LowPowerStateTests(unittest.TestCase):
                             tz="UTC", relevant=False)
         state = low_power.status(self.settings, window, now=PEAK)
         self.assertFalse(state["engaged"])
-        self.assertEqual((state["cap"], state["normal_cap"]), (6, 6))
-        state = low_power.set_percentage(self.settings, 50, window, now=PEAK)
-        self.assertEqual((state["percentage"], state["cap"]), (50, 3))
+        self.assertEqual((state["agents"], state["max_agents"], state["cap"]), (6, 6, 6))
+        state = low_power.set_agents(self.settings, 2, window, now=PEAK)
+        self.assertEqual((state["agents"], state["cap"]), (2, 2))
 
     def test_auto_on_off_words_rejected_as_percentages(self) -> None:
         for value in ("auto", "on", "off", "turbo", 33):
@@ -101,9 +142,11 @@ class LowPowerStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             low_power.set_mode(self.settings, "auto", WINDOW, now=PEAK)
 
-    def test_set_mode_accepts_percentage_alias(self) -> None:
+    def test_set_mode_accepts_legacy_percentage_alias(self) -> None:
         state = low_power.set_mode(self.settings, 50, WINDOW, now=PEAK)
-        self.assertEqual((state["percentage"], state["cap"]), (50, 3))
+        self.assertEqual((state["agents"], state["cap"]), (3, 3))
+        saved = json.loads((self.settings.runtime_dir / "low_power.json").read_text())
+        self.assertEqual(saved, {"agents": 3})
 
 
 class LowPowerConfigTests(unittest.TestCase):
@@ -123,9 +166,31 @@ class LowPowerConfigTests(unittest.TestCase):
         self.assertEqual(org.sendwork["low_power"],
                          {"enabled": True, "percentage": 50})
         self.assertEqual(low_power.default_percentage(org), 50)
+        self.assertIsNone(low_power.default_agents(org, 6))
         org = self._org({"enabled": True})
         self.assertEqual(org.sendwork["low_power"]["percentage"], 100)
         self.assertEqual(low_power.default_percentage(org), 100)
+
+    def test_agents_config_parses_and_clamps_to_max_parallel(self) -> None:
+        org = self._org({"enabled": True, "agents": 3})
+        self.assertEqual(org.sendwork["low_power"]["agents"], 3)
+        self.assertEqual(low_power.default_agents(org, 6), 3)
+        self.assertEqual(low_power.default_agents(org, 2), 2)
+        org = self._org({"enabled": True, "agents": 10})
+        self.assertEqual(low_power.default_agents(org, 4), 4)
+        self.assertEqual(low_power.default_agents(org), 10)
+        org = self._org({"enabled": True, "agents": 0})
+        self.assertEqual(low_power.default_agents(org, 4), 0)
+
+    def test_bad_agents_config_rejected(self) -> None:
+        for block in ({"enabled": True, "agents": -1},
+                      {"enabled": True, "agents": 1.5},
+                      {"enabled": True, "agents": True},
+                      {"enabled": True, "agents": "3"},
+                      {"enabled": True, "agents": None}):
+            with self.subTest(block=block):
+                with self.assertRaises(ConfigError):
+                    self._org(block)
 
     def test_legacy_cap_is_dropped_and_bad_values_rejected(self) -> None:
         org = self._org({"enabled": True, "cap": 2})
@@ -138,6 +203,18 @@ class LowPowerConfigTests(unittest.TestCase):
             with self.subTest(block=block):
                 with self.assertRaises(ConfigError):
                     self._org(block)
+
+    def test_default_agents_config_drives_effective_cap(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        settings = Settings(home=home, file_env={}, env={"AGENTS_MAX_PARALLEL": "4"})
+        settings.ensure_dirs()
+        org = self._org({"enabled": True, "agents": 2})
+        self.assertEqual(low_power.effective_cap(
+            settings, WINDOW, now=PEAK, enabled=low_power.enabled(org),
+            default_percentage=low_power.default_percentage(org),
+            default_agents=low_power.default_agents(org, settings.max_parallel)), 2)
 
 
 class LowPowerWebTests(unittest.TestCase):
@@ -189,32 +266,57 @@ class LowPowerWebTests(unittest.TestCase):
             "to": "alpha", "from": "human", "type": "task", "subject": subject, "body": "b",
         }), self.mailbox, list(self.org.agents))
 
-    def test_post_low_power_round_trip(self) -> None:
+    def test_post_agents_round_trip_zero_mid_max(self) -> None:
+        base = self.serve()
+        for agents, engaged in ((0, True), (3, True), (6, False)):
+            with self.subTest(agents=agents):
+                status, body = self.post(base + "/api/low-power", {"agents": agents})
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    (body["enabled"], body["mode"], body["agents"], body["max_agents"],
+                     body["cap"], body["engaged"], body["endpoint"]),
+                    (True, "manual", agents, 6, agents, engaged, "/api/low-power"))
+                saved = json.loads(
+                    (self.settings.runtime_dir / "low_power.json").read_text())
+                self.assertEqual(saved, {"agents": agents})
+
+    def test_post_agents_out_of_range_and_bad_types_400(self) -> None:
+        base = self.serve()
+        for bad in ({"agents": -1}, {"agents": 7}, {"agents": 2.5},
+                    {"agents": True}, {"agents": "2"}, {"agents": None},
+                    {}, {"mode": "auto"}, {"percentage": 33}, {"mode": "nope"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post(base + "/api/low-power", bad)[0], 400)
+
+    def test_legacy_percentage_and_mode_post_round_trip(self) -> None:
         base = self.serve()
         status, body = self.post(base + "/api/low-power", {"percentage": 50})
         self.assertEqual(status, 200)
-        self.assertEqual((body["mode"], body["percentage"], body["engaged"], body["cap"]),
-                         ("manual", 50, True, 3))
+        self.assertEqual((body["mode"], body["agents"], body["cap"], body["engaged"]),
+                         ("manual", 3, 3, True))
         status, body = self.post(base + "/api/low-power", {"mode": "25%"})
         self.assertEqual(status, 200)
-        self.assertEqual((body["percentage"], body["cap"]), (25, 1))
+        self.assertEqual((body["agents"], body["cap"]), (1, 1))
         status, body = self.post(base + "/api/low-power", {"percentage": 100})
-        self.assertEqual((status, body["percentage"], body["engaged"], body["cap"]),
-                         (200, 100, False, 6))
-        for bad in ({"mode": "auto"}, {"mode": "on"}, {"mode": "off"},
-                    {"percentage": 33}, {"mode": "nope"}, {}):
-            with self.subTest(bad=bad):
-                self.assertEqual(self.post(base + "/api/low-power", bad)[0], 400)
+        self.assertEqual((status, body["agents"], body["engaged"], body["cap"]),
+                         (200, 6, False, 6))
 
     def test_metrics_carries_low_power_block(self) -> None:
         base = self.serve()
         with self._opener.open(base + "/api/metrics?days=1", timeout=5) as response:
             payload = json.loads(response.read())
         block = payload["cost"]["low_power"]
-        for key in ("enabled", "mode", "percentage", "percentages", "engaged",
-                    "cap", "normal_cap", "next_arm_utc", "endpoint"):
+        for key in ("enabled", "mode", "agents", "max_agents", "cap", "engaged",
+                    "endpoint", "percentage", "percentages", "normal_cap",
+                    "next_arm_utc"):
             self.assertIn(key, block)
-        self.assertEqual((block["mode"], block["percentage"], block["cap"]), ("manual", 100, 6))
+        self.assertEqual((block["mode"], block["agents"], block["max_agents"],
+                          block["cap"], block["engaged"]), ("manual", 6, 6, 6, False))
+        self.assertEqual(self.post(base + "/api/low-power", {"agents": 2})[0], 200)
+        with self._opener.open(base + "/api/metrics?days=1", timeout=5) as response:
+            block = json.loads(response.read())["cost"]["low_power"]
+        self.assertEqual((block["agents"], block["max_agents"], block["cap"],
+                          block["engaged"]), (2, 6, 2, True))
 
     def test_queue_advertises_defer(self) -> None:
         message_id = self.enqueue("defer me")
@@ -228,16 +330,17 @@ class LowPowerWebTests(unittest.TestCase):
         self.assertTrue(item["deferrable"])
         self.assertIsNone(item["deferred_until"])
 
-    def test_queue_capacity_follows_manual_cap(self) -> None:
+    def test_queue_capacity_follows_active_agents(self) -> None:
         base = self.serve()
-        for percentage, expected_cap in ((50, 3), (25, 1), (100, 6)):
-            with self.subTest(percentage=percentage):
-                status, body = self.post(base + "/api/low-power",
-                                         {"percentage": percentage})
+        for payload, expected_cap in (({"agents": 0}, 0), ({"agents": 2}, 2),
+                                      ({"agents": 6}, 6), ({"percentage": 50}, 3),
+                                      ({"agents": 1}, 1)):
+            with self.subTest(payload=payload):
+                status, body = self.post(base + "/api/low-power", payload)
                 self.assertEqual((status, body["cap"]), (200, expected_cap))
                 with self._opener.open(base + "/api/queue", timeout=5) as response:
-                    payload = json.loads(response.read())
-                self.assertEqual(payload["capacity"], expected_cap)
+                    queue = json.loads(response.read())
+                self.assertEqual(queue["capacity"], expected_cap)
 
     def test_defer_and_undefer(self) -> None:
         message_id = self.enqueue("defer me")
@@ -259,3 +362,70 @@ class LowPowerWebTests(unittest.TestCase):
         self.assertEqual(self.post(f"{base}/api/queue/msg_missing/defer", {"deferred": True})[0], 404)
         self.assertEqual(self.post(f"{base}/api/queue/{message_id}/defer", {"deferred": True})[0], 409)
         self.assertEqual(self.post(f"{base}/api/queue/{message_id}/defer", {"deferred": "yes"})[0], 400)
+
+
+class LowPowerDispatchTests(unittest.TestCase):
+    """Supervisor dispatch honours the Active Agents count, including 0."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.settings = Settings(home=self.home, file_env={}, env={"AGENTS_MAX_PARALLEL": "4"})
+        self.settings.ensure_dirs()
+        self.org = Org(
+            agents={name: AgentConfig(name=name) for name in ("alpha", "beta", "gamma")},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+            sendwork={"low_power": {"enabled": True, "percentage": 100}},
+        )
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        for name in ("alpha", "beta", "gamma"):
+            inbox.enqueue(self.conn, Envelope.from_dict({
+                "to": name, "from": "human", "type": "task",
+                "subject": f"work {name}", "body": "b",
+            }), inbox.Mailbox(self.settings.mail_dir), list(self.org.agents))
+        self.gate = threading.Event()
+
+    def tearDown(self) -> None:
+        self.gate.set()
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def _state_counts(self) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT state, COUNT(*) AS n FROM messages GROUP BY state"
+        ).fetchall()
+        return {row["state"]: int(row["n"]) for row in rows}
+
+    def test_cap_zero_stops_dispatch_and_holds_queue(self) -> None:
+        low_power.set_agents(self.settings, 0, enabled=True)
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            self.assertEqual(supervisor._capacity(), 0)
+            self.assertEqual(supervisor._slots(), 0)
+            self.assertEqual(supervisor.dispatch(self.conn), 0)
+            self.assertEqual(self._state_counts(), {"queued": 3})
+        finally:
+            supervisor.close()
+
+    def test_mid_active_agents_caps_dispatch(self) -> None:
+        low_power.set_agents(self.settings, 2, enabled=True)
+        supervisor = Supervisor(self.settings, self.org)
+        supervisor._run_one = lambda message_id: self.gate.wait(5)
+        supervisor._on_done = lambda *args, **kwargs: None
+        try:
+            self.assertEqual(supervisor._capacity(), 2)
+            self.assertEqual(supervisor.dispatch(self.conn), 2)
+            counts = self._state_counts()
+            self.assertEqual(counts.get("claimed", 0) + counts.get("running", 0), 2)
+            self.assertEqual(counts.get("queued", 0), 1)
+        finally:
+            self.gate.set()
+            supervisor.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

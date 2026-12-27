@@ -73,6 +73,19 @@ class ValidateResultTests(unittest.TestCase):
         self.assertIn("memories[0] must be an object (dropped)", warnings)
         self.assertIn("questions[0] must be a string (dropped)", warnings)
 
+    def test_status_and_oversize_memories_warn_and_drop(self) -> None:
+        data = valid_result(
+            memories=[
+                {"key": "standup.2026-12-23", "value": "all healthy", "scope": "agent"},
+                {"key": "k", "value": "x" * 5000, "scope": "agent"},
+                {"key": "decision.keep", "value": "durable", "scope": "shared"},
+            ]
+        )
+        self.assertEqual(result_guard.validate_result(data), [])
+        warnings = result_guard.shape_warnings(data)
+        self.assertTrue(any("run-status" in warning for warning in warnings), warnings)
+        self.assertTrue(any("capped at" in warning for warning in warnings), warnings)
+
     def test_next_actions_need_to_and_type_warns_not_fails(self) -> None:
         data = valid_result(
             next_actions=[{"subject": "s"}, {"to": "pm", "type": ""}]
@@ -175,6 +188,35 @@ class ValidateResultTests(unittest.TestCase):
             result_guard.validate_result([]), ["result must be a JSON object"]
         )
 
+    def test_recommendation_round_trips_and_absent_keeps_old_shape(self) -> None:
+        data = valid_result(
+            status="needs_input",
+            questions=["Approve the plan?"],
+            recommendation="  Approve as proposed.  ",
+        )
+        self.assertEqual(result_guard.validate_result(data), [])
+        self.assertEqual(result_guard.shape_warnings(data), [])
+        result = AgentResult.from_dict(data)
+        self.assertEqual(result.recommendation, "Approve as proposed.")
+        self.assertEqual(result.to_dict()["recommendation"], "Approve as proposed.")
+        # Absent recommendation adds no key, so an existing result stays byte-identical.
+        plain = AgentResult.from_dict(valid_result())
+        self.assertIsNone(plain.recommendation)
+        self.assertNotIn("recommendation", plain.to_dict())
+        # Oversize values are capped like summary.
+        capped = AgentResult.from_dict(valid_result(recommendation="x" * 9000))
+        self.assertEqual(len(capped.recommendation or ""), 8000)
+
+    def test_non_string_recommendation_warns_and_is_coerced(self) -> None:
+        data = valid_result(recommendation=["approve"])
+        self.assertEqual(result_guard.validate_result(data), [])
+        self.assertIn(
+            "recommendation must be a string (coerced)",
+            result_guard.shape_warnings(data),
+        )
+        result = AgentResult.from_dict(data)
+        self.assertEqual(result.recommendation, '["approve"]')
+
     def test_repair_prompt_lists_errors_and_path(self) -> None:
         prompt = result_guard.repair_prompt(
             ["summary must be a non-empty string"],
@@ -184,6 +226,7 @@ class ValidateResultTests(unittest.TestCase):
         self.assertIn("summary must be a non-empty string", prompt)
         self.assertIn("/tmp/out/result.json", prompt)
         self.assertIn("Do not start new work", prompt)
+        self.assertIn('optional "recommendation"', prompt)
 
 
 class LintArtifactsTests(unittest.TestCase):
@@ -906,6 +949,15 @@ class DeployAskLintTests(unittest.TestCase):
             [],
         )
 
+    def test_standing_approval_target_passes(self) -> None:
+        targets = [dict(DEPLOY_TARGETS[0], standing_approval=True)]
+        self.assertEqual(
+            result_guard.lint_deploy_ask(
+                deploy_result(), deploy_targets=targets, pr_facts=[merged_fact()]
+            ),
+            [],
+        )
+
     def test_human_approval_naming_sha_passes(self) -> None:
         payload = deploy_result(summary=f"merged {DEPLOY_SHA[:12]}; msg_1796408243725767167 approved")
         self.assertEqual(
@@ -960,6 +1012,7 @@ class DeployAskRunTests(OrgTestCase):
                 "upstream-app": ProjectConfig(
                     slug="upstream-app",
                     repo="example-org/UpstreamApp",
+                    path=str(self.home),
                     lead="main",
                     deploy_branch="nextdev",
                 )
@@ -1034,6 +1087,23 @@ class DeployAskRunTests(OrgTestCase):
         )
         self.assertEqual(outcome.status, "done")
         self.assertNotIn("run.result_lint", audits)
+
+    def test_done_merge_under_standing_approval_passes(self) -> None:
+        self.org.projects["upstream-app-home"] = ProjectConfig(
+            slug="upstream-app-home",
+            repo="example-org/UpstreamApp",
+            lead="main",
+            deploy_branch="nextdev",
+            deploy_standing_approval=True,
+        )
+        outcome, run, audits, row = self._run(deploy_result())
+        self.assertEqual(outcome.status, "done")
+        self.assertNotIn("run.result_lint", audits)
+        self.assertEqual(
+            json.loads(run["result_json"])["summary"],
+            "merged UpstreamApp #144 into nextdev",
+        )
+        self.assertEqual(row["state"], "done")
 
 
 

@@ -14,7 +14,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import maintenance, routing, worktree_lifecycle
+from . import branch_hygiene, corpus_refresh, dead_settle, maintenance, metrics_shadow, panel_shadow, routing, track4_onweek, worktree_lifecycle
 from . import db
 from .config import ConfigError, Org, Settings
 from .inbox import Mailbox, enqueue
@@ -499,6 +499,24 @@ def fire_due(
             try:
                 if job == worktree_lifecycle.JOB_NAME:
                     detail = worktree_lifecycle.run(conn, org, settings, now=now_dt)
+                elif job == dead_settle.JOB_NAME:
+                    detail = dead_settle.run(
+                        conn, org, settings, now=now_dt, mailbox=mailbox
+                    )
+                elif job == panel_shadow.JOB_NAME:
+                    detail = panel_shadow.run(conn, org, settings, now=now_dt)
+                elif job == metrics_shadow.JOB_NAME:
+                    detail = metrics_shadow.run(conn, org, settings, now=now_dt)
+                elif job == corpus_refresh.JOB_NAME:
+                    detail = corpus_refresh.run(conn, org, settings, now=now_dt)
+                elif job == branch_hygiene.JOB_NAME:
+                    detail = branch_hygiene.run(conn, org, settings, now=now_dt)
+                elif job == track4_onweek.JOB_NAME:
+                    detail = track4_onweek.run(conn, org, settings, now=now_dt)
+                elif job == "public-sync":
+                    from . import public_sync
+
+                    detail = public_sync.run_job(conn, org, settings, now=now_dt)
                 else:
                     detail = maintenance.run(conn, org, settings, now=now_dt)
                 db.audit(conn, "scheduler", "schedule.job", row["id"], {"job": job, **detail})

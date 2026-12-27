@@ -296,6 +296,8 @@ class AgentResult:
     summary: str = ""
     artifacts: list[dict] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
+    # Optional advised answer for a human decision; absent keeps the old shape.
+    recommendation: str | None = None
     next_actions: list[dict] = field(default_factory=list)
     memories: list[dict] = field(default_factory=list)
     # SI-084: supervisor-written acceptance outcome; absent unless configured.
@@ -407,11 +409,14 @@ class AgentResult:
         if not isinstance(last_activity, dict) or not last_activity:
             last_activity = None
 
+        recommendation = _coerce_str(data.get("recommendation")).strip()[:8000]
+
         return cls(
             status=status,
             summary=_coerce_str(data.get("summary")).strip()[:8000],
             artifacts=artifacts,
             questions=_coerce_str_list(data.get("questions")),
+            recommendation=recommendation or None,
             next_actions=actions,
             memories=memories,
             verify=verify,
@@ -443,6 +448,10 @@ class AgentResult:
             "next_actions": self.next_actions,
             "memories": self.memories,
         }
+        # Optional advised answer: only present when supplied, so a result
+        # without one stays byte-identical to the pre-recommendation contract.
+        if self.recommendation:
+            data["recommendation"] = self.recommendation
         # SI-084: only a configured-and-run acceptance adds a key, so an
         # unconfigured run keeps its exact previous payload.
         if self.acceptance:

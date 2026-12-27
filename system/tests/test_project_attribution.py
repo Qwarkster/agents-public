@@ -20,9 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _ambient in [key for key in os.environ if key.startswith("AGENTS_")]:
     del os.environ[_ambient]
 
-from agentsctl import attribution, cli, db, inbox, ingress, web  # noqa: E402
+from agentsctl import attribution, cli, db, inbox, ingress, runner, web  # noqa: E402
 from agentsctl.config import AgentConfig, Org, ProjectConfig, Settings  # noqa: E402
 from agentsctl.inbox import Mailbox  # noqa: E402
+from agentsctl.models import AgentResult  # noqa: E402
 
 
 def _org(**extra) -> Org:
@@ -108,6 +109,18 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(found.project, "upstream-app")
         found = self.resolver.resolve(refs={"repo": "Qwarkster/agents#7"})
         self.assertEqual(found.project, "agents")
+
+    def test_refs_inputs_project_is_a_strong_signal(self) -> None:
+        found = self.resolver.resolve(
+            subject="Track 4 follow-up",
+            refs={"inputs": {"project": "agents", "track": "Track 4"}},
+        )
+        self.assertEqual(found.project, "agents")
+        self.assertEqual(found.source, attribution.SOURCE_INFERRED)
+        unknown = self.resolver.resolve(
+            subject="Track 4 follow-up", refs={"inputs": {"project": "custom"}}
+        )
+        self.assertIsNone(unknown.project)
 
     def test_scope_is_not_evidence(self) -> None:
         found = self.resolver.resolve(
@@ -335,11 +348,287 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(reverted.reverted, 1)
         self.assertEqual(self.project("msg_explicit")["project"], "upstream-app")
 
+    def test_backfill_uses_inputs_project_from_refs(self) -> None:
+        self.row(
+            "msg_input",
+            subject="Track 4 follow-up",
+            refs_json=json.dumps({"inputs": {"project": "agents"}}),
+        )
+        self.row("msg_ref_repo", subject="Review PR", refs_json=json.dumps(
+            {"url": "https://github.com/example-org/UpstreamApp/pull/9"}
+        ))
+        report = attribution.run(self.conn, self.settings, self.org)
+        self.assertEqual(report.projects, {"agents": 1, "upstream-app": 1})
+        applied = attribution.run(self.conn, self.settings, self.org, apply=True)
+        self.assertEqual(applied.updated, 2)
+        self.assertEqual(self.project("msg_input")["project"], "agents")
+        self.assertEqual(self.project("msg_ref_repo")["project"], "upstream-app")
+
     def test_limit_bounds_the_scan(self) -> None:
         self.row("msg_a", subject="fix /home/user/projects/agents/x.py")
         self.row("msg_b", subject="fix /home/user/projects/upstream-app/y.py")
         report = attribution.run(self.conn, self.settings, self.org, limit=1)
         self.assertEqual(report.scanned, 1)
+
+
+class RetagTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.org = Org(
+            agents={"main": AgentConfig(name="main", role="Chief of Staff")},
+            projects={
+                "agents": ProjectConfig(
+                    slug="agents", repo="Qwarkster/agents", path="/home/user/projects/agents"
+                ),
+                "raspberry": ProjectConfig(
+                    slug="raspberry", repo="Qwarkster/raspberry", path="/home/user/projects/raspberry"
+                ),
+            },
+            schedules=[],
+            defaults={},
+            source=self.home / "org.json",
+        )
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def row(self, message_id: str, *, project=None, refs=None) -> None:
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject, body,"
+            " project, refs_json, created_at, updated_at)"
+            " VALUES (?, ?, 'main', 'main', 'task', 'Track 4 soak ruling', 'body', ?, ?, ?, ?)",
+            (message_id, message_id, project, json.dumps(refs or {}), now, now),
+        )
+        self.conn.commit()
+
+    def test_apply_is_audited_backed_up_and_revertable(self) -> None:
+        self.row("msg_a", project="raspberry", refs={"project_source": "inferred"})
+        self.row("msg_b", project="raspberry", refs={"project_source": "inferred"})
+        dry = attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a", "msg_b"], reason="audit correction",
+        )
+        self.assertEqual(dry.mode, "dry-run")
+        self.assertEqual(dry.updated, 0)
+        self.assertEqual(len(dry.updates), 2)
+        self.assertIsNone(dry.backup)
+        applied = attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a", "msg_b"], apply=True, reason="audit correction",
+        )
+        self.assertEqual(applied.updated, 2)
+        self.assertTrue(applied.backup and Path(applied.backup).exists())
+        for message_id in ("msg_a", "msg_b"):
+            row = self.conn.execute(
+                "SELECT project, refs_json FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            self.assertEqual(row["project"], "agents")
+            refs = db.loads(row["refs_json"], {})
+            self.assertEqual(refs[attribution.SOURCE_KEY], attribution.SOURCE_EXPLICIT)
+            audits = self.conn.execute(
+                "SELECT * FROM audit WHERE action = ? AND target = ?",
+                (attribution.AUDIT_RETAG, message_id),
+            ).fetchall()
+            self.assertEqual(len(audits), 1)
+            detail = db.loads(audits[0]["detail_json"], {})
+            self.assertEqual(detail["from"], "raspberry")
+            self.assertEqual(detail["to"], "agents")
+            self.assertEqual(detail["from_source"], "inferred")
+            self.assertEqual(detail["why"], "audit correction")
+        reverted = attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a", "msg_b"], revert=True,
+        )
+        self.assertEqual(reverted.reverted, 2)
+        self.assertTrue(reverted.backup and Path(reverted.backup).exists())
+        for message_id in ("msg_a", "msg_b"):
+            row = self.conn.execute(
+                "SELECT project, refs_json FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            self.assertEqual(row["project"], "raspberry")
+            refs = db.loads(row["refs_json"], {})
+            self.assertEqual(refs[attribution.SOURCE_KEY], attribution.SOURCE_INFERRED)
+        again = attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a"], revert=True,
+        )
+        self.assertEqual(again.reverted, 0)
+        self.assertEqual(again.skipped, 1)
+
+    def test_revert_skips_hand_edits_and_unknown_ids(self) -> None:
+        self.row("msg_a", project="raspberry")
+        attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a"], apply=True,
+        )
+        self.conn.execute("UPDATE messages SET project = 'raspberry' WHERE id = 'msg_a'")
+        self.conn.commit()
+        report = attribution.retag(
+            self.conn, self.settings, project="agents",
+            message_ids=["msg_a", "msg_missing"], revert=True,
+        )
+        self.assertEqual(report.reverted, 0)
+        self.assertEqual(report.skipped, 2)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT project FROM messages WHERE id = 'msg_a'"
+            ).fetchone()["project"],
+            "raspberry",
+        )
+
+    def test_text_and_json_report(self) -> None:
+        self.row("msg_a", project="raspberry")
+        report = attribution.retag(
+            self.conn, self.settings, project="agents", message_ids=["msg_a"]
+        )
+        text_out = attribution.format_retag(report)
+        self.assertIn("project retag: dry-run", text_out)
+        self.assertIn("msg_a", text_out)
+        self.assertEqual(report.as_dict()["pending"], 1)
+
+
+class ActionProjectPropagationTests(unittest.TestCase):
+    """next_actions carry their project into the child message."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.mailbox = Mailbox(self.settings.mail_dir)
+        self.org = _org()
+        self.org = Org(
+            agents={
+                **self.org.agents,
+                "main": AgentConfig(name="main", role="Chief of Staff"),
+                "ops": AgentConfig(name="ops", role="Infra"),
+            },
+            projects=self.org.projects,
+            schedules=[],
+            defaults={},
+            source=self.org.source,
+        )
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject, body,"
+            " project, state, refs_json, created_at, updated_at)"
+            " VALUES ('msg_parent', 'msg_parent', 'human', 'main', 'task',"
+            " 'delegate project work', 'body', NULL, 'running', '{}', ?, ?)",
+            (now, now),
+        )
+        self.conn.commit()
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def dispatch(self, actions: list[dict]) -> list[str]:
+        result = AgentResult.from_dict(
+            {"status": "done", "summary": "delegating", "next_actions": actions}
+        )
+        message = self.conn.execute(
+            "SELECT * FROM messages WHERE id = 'msg_parent'"
+        ).fetchone()
+        return runner._enqueue_actions(
+            self.conn,
+            self.org,
+            self.org.agents["main"],
+            message,
+            result,
+            self.mailbox,
+            run_id="run_prop",
+            failures=[],
+            warnings=[],
+        )
+
+    def child(self, message_id: str):
+        return self.conn.execute(
+            "SELECT project, refs_json FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+
+    def test_next_action_project_propagates_to_child_message(self) -> None:
+        created = self.dispatch(
+            [
+                {
+                    "to": "ops",
+                    "type": "task",
+                    "project": "agents",
+                    "subject": "Track 4 follow-up",
+                    "body": "plain details without a repo signal",
+                }
+            ]
+        )
+        self.assertEqual(len(created), 1)
+        row = self.child(created[0])
+        self.assertEqual(row["project"], "agents")
+        self.assertNotIn(
+            attribution.SOURCE_KEY, db.loads(row["refs_json"], {})
+        )
+
+    def test_inputs_project_fallback_when_top_level_omitted(self) -> None:
+        created = self.dispatch(
+            [
+                {
+                    "to": "ops",
+                    "type": "task",
+                    "subject": "Track 4 follow-up",
+                    "body": "plain details without a repo signal",
+                    "inputs": {"project": "agents", "track": "Track 4"},
+                }
+            ]
+        )
+        self.assertEqual(len(created), 1)
+        row = self.child(created[0])
+        self.assertEqual(row["project"], "agents")
+        refs = db.loads(row["refs_json"], {})
+        self.assertEqual(refs["inputs"]["project"], "agents")
+
+    def test_inputs_project_fallback_beats_parent_project(self) -> None:
+        self.conn.execute(
+            "UPDATE messages SET project = 'upstream-app' WHERE id = 'msg_parent'"
+        )
+        self.conn.commit()
+        created = self.dispatch(
+            [
+                {
+                    "to": "ops",
+                    "type": "task",
+                    "subject": "Track 4 follow-up",
+                    "body": "plain details without a repo signal",
+                    "inputs": {"project": "agents"},
+                }
+            ]
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(self.child(created[0])["project"], "agents")
+
+    def test_empty_inputs_project_inherits_parent_project(self) -> None:
+        self.conn.execute(
+            "UPDATE messages SET project = 'upstream-app' WHERE id = 'msg_parent'"
+        )
+        self.conn.commit()
+        created = self.dispatch(
+            [
+                {
+                    "to": "ops",
+                    "type": "task",
+                    "subject": "Track 4 follow-up",
+                    "body": "plain details without a repo signal",
+                    "inputs": {"project": ""},
+                }
+            ]
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(self.child(created[0])["project"], "upstream-app")
 
 
 class CliAttributionTests(unittest.TestCase):
@@ -428,6 +717,40 @@ class CliAttributionTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["reverted"], 1)
         code, out, _ = self.run_cli(["ls", "--project", "agents", "--json"])
         self.assertEqual(json.loads(out), [])
+
+    def test_retag_cli_dry_run_apply_revert(self) -> None:
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject, body,"
+            " project, refs_json, created_at, updated_at)"
+            " VALUES ('msg_1', 'msg_1', 'main', 'main', 'task', 'Track 4 ruling',"
+            " 'body', 'upstream-app', ?, ?, ?)",
+            (json.dumps({attribution.SOURCE_KEY: attribution.SOURCE_INFERRED}), now, now),
+        )
+        self.conn.commit()
+        code, out, err = self.run_cli(
+            ["project", "retag", "msg_1", "--project", "agents", "--reason", "audit fix", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["pending"], 1)
+        code, out, err = self.run_cli(
+            ["project", "retag", "msg_1", "--project", "agents", "--reason", "audit fix", "--apply", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["updated"], 1)
+        code, out, _ = self.run_cli(["show", "msg_1", "--json"])
+        shown = json.loads(out)
+        self.assertEqual(shown["project"], "agents")
+        self.assertEqual(shown["project_source"], "explicit")
+        code, out, err = self.run_cli(
+            ["project", "retag", "msg_1", "--project", "agents", "--revert", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["reverted"], 1)
+        code, out, _ = self.run_cli(["show", "msg_1", "--json"])
+        shown = json.loads(out)
+        self.assertEqual(shown["project"], "upstream-app")
+        self.assertEqual(shown["project_source"], "inferred")
 
     def test_ls_text_prints_project_and_source(self) -> None:
         now = db.iso()

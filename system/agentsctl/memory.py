@@ -26,6 +26,11 @@ from . import db, mbt
 SCOPES = ("agent", "shared")
 
 FACT_LINE_RE = re.compile(r"^- \[(\d{4}-\d{2}-\d{2})\] (.+?) — (.*?) \(from ([^)]*)\)$")
+STATUS_KEY_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:standup|triage|tick|self[-_]improvement)(?![a-z0-9])"
+)
+STATUS_DATE_RE = re.compile(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{8})(?!\d)")
+STATUS_TTL_DAYS = 90
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 STOPWORDS = frozenset(
     "a an and are as at be by for from has have if in into is it its of on or "
@@ -51,6 +56,21 @@ FACTS_WARN_BYTES = 1024 * 1024
 SHARED_ROWS_WARN = 10_000
 JOURNAL_WARN_BYTES = 2 * 1024 * 1024
 JOURNAL_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
+
+# Memory quality guard: durable facts only. Run-status keys belong in journals
+# or results; an oversized value should be an artifact; a dated transient fact
+# gets a default TTL unless it is a durable decision/policy key.
+STATUS_KEY_PATTERNS = (
+    re.compile(r"^standup", re.IGNORECASE),
+    re.compile(r"^pr[._-]triage", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])tick(?:[._-]|$)", re.IGNORECASE),
+    re.compile(r"^self-improvement", re.IGNORECASE),
+)
+DURABLE_KEY_RE = re.compile(r"^(?:decision|policy)(?:[._-]|$)", re.IGNORECASE)
+DATED_KEY_RE = re.compile(r"(?<!\d)(?:\d{4}-\d{2}-\d{2}|\d{8})(?!\d)")
+FACT_VALUE_MAX_BYTES = 4096
+FACT_DATED_TTL_DAYS = 30
+FACT_INCIDENT_TTL_DAYS = 14
 
 # SI-190: inbound human answers are kept as bounded preference candidates,
 # separate from explicit memories, and ride the end of the next run's prompt
@@ -483,6 +503,74 @@ def expires_after_days(days: int, now: datetime | None = None) -> str:
     return ((now or db.utcnow()) + timedelta(days=int(days))).strftime("%Y-%m-%d")
 
 
+def is_status_key(key: str) -> bool:
+    """True for a run-status/standup/tick key that is not a durable fact."""
+    text = str(key or "").strip()
+    return bool(text) and (
+        bool(STATUS_KEY_RE.search(text))
+        or any(pattern.search(text) for pattern in STATUS_KEY_PATTERNS)
+    )
+
+
+def fact_shape_error(key: str, value: str) -> str | None:
+    """Warn-only shape check reason for a fact write, or None when valid.
+
+    Rejects run-status keys and values over :data:`FACT_VALUE_MAX_BYTES`;
+    callers turn this into a ``ConfigError`` on ``memory write`` or skip the
+    entry with an audit row for ``result.memories``.
+    """
+    key = str(key or "").strip()
+    value = str(value or "").strip()
+    if not key:
+        return "memory key must be non-empty"
+    if is_status_key(key):
+        return (
+            f"key {key!r} is a run-status fact; keep standup/triage/tick/"
+            "self-improvement status in the journal or result, not memory"
+        )
+    size = len(value.encode("utf-8"))
+    if size > FACT_VALUE_MAX_BYTES:
+        return (
+            f"value is {size} bytes; durable facts are capped at "
+            f"{FACT_VALUE_MAX_BYTES} bytes (put long notes in an artifact or journal)"
+        )
+    return None
+
+
+def default_expires_at(
+    key: str,
+    expires_at: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """Resolve a TTL, deriving one for dated facts that did not set it.
+
+    Dated transient facts default to 30 days (14 for incident notes); durable
+    ``decision.*``/``policy.*`` keys keep no TTL unless one was given.
+    """
+    resolved = normalize_expires_at(expires_at)
+    if resolved is not None:
+        return resolved
+    key = str(key or "").strip()
+    if not key or not DATED_KEY_RE.search(key) or DURABLE_KEY_RE.match(key):
+        return None
+    days = FACT_INCIDENT_TTL_DAYS if "incident" in key.casefold() else FACT_DATED_TTL_DAYS
+    return expires_after_days(days, now)
+
+
+def is_status_dated_key(key: str) -> bool:
+    """True for a timestamped status key such as ``standup.2026-12-22``."""
+    text = str(key or "")
+    return bool(STATUS_KEY_RE.search(text) and STATUS_DATE_RE.search(text))
+
+
+def status_default_expires_at(key: str, now: datetime | None = None) -> str | None:
+    """Default 90-day expiry for timestamped status facts; other keys stay durable."""
+    if not is_status_dated_key(key):
+        return None
+    return db.iso((now or db.utcnow()) + timedelta(days=STATUS_TTL_DAYS))
+
+
 def memory_dir(profile_dir: Path) -> Path:
     return Path(profile_dir) / "memory"
 
@@ -532,6 +620,103 @@ def append_fact(
     return True
 
 
+def _forget_markdown_facts(path: Path, key: str) -> int:
+    """Remove fact lines for ``key`` (exact or normalized) from a mirror."""
+    path = Path(path)
+    needle = normalize_key(key)
+    if not needle or not path.is_file():
+        return 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    kept: list[str] = []
+    removed = 0
+    for line in lines:
+        match = FACT_LINE_RE.match(line)
+        if match and (match.group(2).strip() == key or normalize_key(match.group(2)) == needle):
+            removed += 1
+            continue
+        kept.append(line)
+    if removed:
+        try:
+            path.write_text("\n".join(kept).rstrip("\n") + "\n", encoding="utf-8")
+        except OSError:
+            return 0
+    return removed
+
+
+def forget(
+    conn,
+    home: Path,
+    profile_dir: Path,
+    agent: str,
+    key: str,
+    *,
+    scope: str = "auto",
+) -> dict:
+    """Retract a fact from the DB rows and the facts.md mirrors.
+
+    ``scope`` is ``auto`` (this agent plus shared), ``agent`` or ``shared``.
+    Matching is exact or normalized so a wrongly cased/spaced key is still
+    retracted. Returns counts per scope and audits the removal.
+    """
+    key = str(key or "").strip()
+    if not key:
+        raise ValueError("key must be non-empty")
+    value_scope = str(scope or "auto").strip().lower()
+    if value_scope == "auto":
+        scopes = list(SCOPES)
+    elif value_scope in SCOPES:
+        scopes = [value_scope]
+    else:
+        raise ValueError(f"scope must be auto, {' or '.join(SCOPES)}")
+    needle = normalize_key(key)
+    report = {"key": key, "scope": value_scope, "deleted": 0, "removed_lines": 0, "scopes": {}}
+    for current_scope in scopes:
+        if current_scope == "agent":
+            rows = conn.execute(
+                "SELECT id, key FROM memories WHERE scope = 'agent' AND agent = ?",
+                (agent,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, key FROM memories WHERE scope = 'shared'"
+            ).fetchall()
+        ids = [
+            row["id"]
+            for row in rows
+            if row["key"] == key or normalize_key(row["key"]) == needle
+        ]
+        path = facts_path(home, current_scope, profile_dir)
+        removed_lines = _forget_markdown_facts(path, key)
+        if ids:
+            placeholders = ", ".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", ids)
+        report["deleted"] += len(ids)
+        report["removed_lines"] += removed_lines
+        report["scopes"][current_scope] = {
+            "deleted": len(ids),
+            "removed_lines": removed_lines,
+            "path": str(path),
+        }
+        if ids or removed_lines:
+            db.audit(
+                conn,
+                "cli",
+                "memory.forget",
+                None,
+                {
+                    "scope": current_scope,
+                    "key": key,
+                    "deleted": len(ids),
+                    "removed_lines": removed_lines,
+                    "path": str(path),
+                },
+            )
+    return report
+
+
 def upsert(
     conn,
     *,
@@ -543,10 +728,14 @@ def upsert(
     source_message: str | None = None,
     source_run: str | None = None,
     expires_at: str | None = None,
+    default_expiry: bool = True,
 ) -> str:
-    now = db.iso()
+    moment = db.utcnow()
+    now = db.iso(moment)
     memory_id = db.new_id("mem")
     expiry = normalize_expires_at(expires_at)
+    if expiry is None and default_expiry:
+        expiry = status_default_expires_at(key, moment)
     conn.execute(
         """
         INSERT INTO memories(id, scope, agent, key, value, confidence,
@@ -1264,14 +1453,26 @@ def select_context(
     return out
 
 
-# R6: a parsed mirror beside each facts.md. Prompt builds otherwise re-read and
-# re-match the whole file (shared/memory/facts.md is ~586 KB today); the mirror
-# is keyed by mtime_ns+size and only rewritten when the markdown changes.
+# R6: a parsed mirror of each facts.md. Prompt builds otherwise re-read and
+# re-match the whole file (shared/memory/facts.md is ~2 MB today); the mirror
+# is keyed by mtime_ns+size and only rewritten when the markdown changes. It is
+# runtime cache, never stored in the memory dirs themselves.
 FACTS_CACHE_SUFFIX = ".parsed.json"
 FACTS_CACHE_VERSION = 1
 
 
-def _facts_cache_path(path: Path) -> Path:
+def _facts_cache_path(path: Path, home: Path) -> Path:
+    path = Path(path)
+    home_path = Path(home)
+    try:
+        relative = path.resolve().relative_to(home_path.resolve())
+        slug = "__".join(relative.parts)
+    except (OSError, ValueError):
+        slug = path.name
+    return home_path / "runtime" / "cache" / "memory" / (slug + FACTS_CACHE_SUFFIX)
+
+
+def _legacy_facts_cache_path(path: Path) -> Path:
     return Path(path).with_name(Path(path).name + FACTS_CACHE_SUFFIX)
 
 
@@ -1286,6 +1487,10 @@ def _load_facts_cache(path: Path) -> dict:
 
 
 def _write_facts_cache(path: Path, stat, items: list[dict]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     tmp = path.with_name(path.name + ".tmp")
     payload = {
         "version": FACTS_CACHE_VERSION,
@@ -1350,7 +1555,7 @@ def _markdown_facts(
             continue
         counters["files"] += 1
         owner = "shared" if scope == "shared" else profile_dir.name
-        cache_path = _facts_cache_path(path)
+        cache_path = _facts_cache_path(path, home)
         try:
             stat = path.stat()
         except OSError:
@@ -1370,6 +1575,10 @@ def _markdown_facts(
         items.extend(parsed)
         if use_cache:
             _write_facts_cache(cache_path, stat, parsed)
+            try:
+                _legacy_facts_cache_path(path).unlink()
+            except OSError:
+                pass
     if stats is not None:
         for key, value in counters.items():
             stats[key] = stats.get(key, 0) + value
@@ -1443,18 +1652,22 @@ def fact_index(
     rows = ordered_facts(conn, agent, limit * 3)
     db_keys = {(item["scope"], normalize_key(item["key"])) for item in rows}
     markdown_stats: dict = {}
-    markdown = _markdown_facts(home, profile_dir, stats=markdown_stats)
-    rows += [
-        item
-        for item in markdown
-        if (item["scope"], normalize_key(item["key"])) not in db_keys
-    ]
+    markdown: list[dict] = []
+    skipped_markdown = len(_index_entries(rows, limit)) >= limit
+    if not skipped_markdown:
+        markdown = _markdown_facts(home, profile_dir, stats=markdown_stats)
+        rows += [
+            item
+            for item in markdown
+            if (item["scope"], normalize_key(item["key"])) not in db_keys
+        ]
     entries = _index_entries(rows, limit)
     if stats is not None:
         stats["total"] = _visible_key_count(conn, clause, params, markdown)
         stats["markdown_files"] = markdown_stats.get("files", 0)
         stats["markdown_parsed"] = markdown_stats.get("parsed", 0)
         stats["markdown_cached"] = markdown_stats.get("cached", 0)
+        stats["markdown_skipped"] = 1 if skipped_markdown else 0
     return entries
 
 
@@ -1589,15 +1802,23 @@ def normalize_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (value or "").casefold()).strip("-")
 
 
-def compact_facts_file(path: Path, *, dry_run: bool = False) -> int:
-    """Drop superseded fact lines for the same key, keeping the newest.
+def compact_facts_file(
+    path: Path,
+    *,
+    dry_run: bool = False,
+    drop_keys: set[str] | None = None,
+) -> int:
+    """Drop superseded or expired fact lines for the same key, keeping the newest.
 
-    Non-fact lines (headings, hand-written prose) are preserved. Returns the
-    number of lines that were removed (or would be, with ``dry_run``).
+    ``drop_keys`` holds normalized keys whose rows expired in the DB, so their
+    mirror lines go too. Non-fact lines (headings, hand-written prose) are
+    preserved. Returns the number of lines that were removed (or would be, with
+    ``dry_run``).
     """
     path = Path(path)
     if not path.is_file():
         return 0
+    expired = {normalize_key(key) for key in (drop_keys or set()) if key}
     lines = path.read_text(encoding="utf-8").splitlines()
     latest: dict[str, int] = {}
     for index, line in enumerate(lines):
@@ -1608,9 +1829,11 @@ def compact_facts_file(path: Path, *, dry_run: bool = False) -> int:
     removed = 0
     for index, line in enumerate(lines):
         match = FACT_LINE_RE.match(line)
-        if match and latest.get(normalize_key(match.group(2))) != index:
-            removed += 1
-            continue
+        if match:
+            key = normalize_key(match.group(2))
+            if key in expired or latest.get(key) != index:
+                removed += 1
+                continue
         kept.append(line)
     if removed and not dry_run:
         path.write_text("\n".join(kept).rstrip("\n") + "\n", encoding="utf-8")
@@ -1625,8 +1848,12 @@ def size_warnings(conn, home: Path, profiles: dict[str, Path] | None = None) -> 
     """
     profiles = profiles or {}
     warnings: list[dict] = []
-    for profile in sorted(set(profiles.values())):
-        path = facts_path(home, "agent", profile)
+    facts_paths = [
+        ("agent", facts_path(home, "agent", profile))
+        for profile in sorted(set(profiles.values()))
+    ]
+    facts_paths.append(("shared", facts_path(home, "shared", home)))
+    for scope, path in facts_paths:
         try:
             size = Path(path).stat().st_size
         except OSError:
@@ -1635,6 +1862,7 @@ def size_warnings(conn, home: Path, profiles: dict[str, Path] | None = None) -> 
             warnings.append(
                 {
                     "kind": "facts_bytes",
+                    "scope": scope,
                     "path": str(path),
                     "bytes": size,
                     "limit": FACTS_WARN_BYTES,
@@ -1738,6 +1966,7 @@ def _expire_facts(conn, home: Path, now: datetime | None, dry_run: bool, report:
     ).fetchall()
     report["expired"] = 0
     report["expired_keys"] = []
+    report["expired_scopes"] = []
     report["expiry_protected"] = 0
     if not rows:
         return
@@ -1750,6 +1979,10 @@ def _expire_facts(conn, home: Path, now: datetime | None, dry_run: bool, report:
         doomed.append(row)
     report["expired"] = len(doomed)
     report["expired_keys"] = [row["key"] for row in doomed]
+    report["expired_scopes"] = [
+        {"scope": row["scope"], "agent": row["agent"], "key": row["key"]}
+        for row in doomed
+    ]
     if dry_run or not doomed:
         return
     ids = [row["id"] for row in doomed]
@@ -1868,6 +2101,7 @@ def garden(
         "near_deleted": 0,
         "expired": 0,
         "expired_keys": [],
+        "expired_scopes": [],
         "expiry_protected": 0,
         "promoted": [],
         "compacted": 0,
@@ -1964,11 +2198,21 @@ def garden(
         )
         append_fact(home, "shared", home, best["key"], best["value"], source="memory-gardener")
 
-    fact_paths = {facts_path(home, "shared", home)}
-    for profile in profiles.values():
-        fact_paths.add(facts_path(home, "agent", profile))
+    expired_by_owner: dict[tuple[str, str], set[str]] = {}
+    for item in report.get("expired_scopes", []):
+        owner_key = (str(item["scope"]), str(item["agent"]))
+        expired_by_owner.setdefault(owner_key, set()).add(normalize_key(item["key"]))
+    fact_paths: dict[Path, set[str]] = {
+        facts_path(home, "shared", home): expired_by_owner.get(("shared", "shared"), set())
+    }
+    for name, profile in profiles.items():
+        fact_paths[facts_path(home, "agent", profile)] = expired_by_owner.get(
+            ("agent", name), set()
+        )
     for path in sorted(fact_paths):
-        report["compacted"] += compact_facts_file(path, dry_run=dry_run)
+        report["compacted"] += compact_facts_file(
+            path, dry_run=dry_run, drop_keys=fact_paths[path]
+        )
 
     # Additive to fact gardening: journals compact into one derived entry per
     # old agent-day, while durable outcomes still promote through the consensus

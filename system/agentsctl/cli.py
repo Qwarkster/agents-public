@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, body_trim, chain_guard, ctx as ctx_store, branches as branch_store, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, notifier, org_cap, outbox, overlap, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tools as tools_store, trace as trace_store, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
+from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
 from .config import ConfigError, LEAD_ROLE_MARKER, Org, Settings, office_registry_drift, profile_frontmatter_issue, skill_frontmatter_issues, update_json_atomic
 from .inbox import Mailbox
 from .models import MESSAGE_TYPES, PRIORITIES, Envelope, ValidationError
@@ -241,6 +241,79 @@ def _skill_body_check(org: Org, home: Path) -> tuple[bool, str]:
     return False, detail
 
 
+def cmd_config(args) -> int:
+    settings = _settings(args)
+    path = Path(args.file) if getattr(args, "file", None) else settings.org_config_path
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print(f"no org config at {path}", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as exc:
+        print(f"error: {path}: invalid JSON: {exc}", file=sys.stderr)
+        return 2
+    report = backlog_store.org_config_audit(data)
+    report["path"] = str(path)
+    try:
+        freeze_info = freeze_store.read(settings.home)
+    except freeze_store.FreezeError as exc:
+        print(f"error: freeze: {exc}", file=sys.stderr)
+        return 2
+    report["freeze"] = freeze_info["active"]
+    report["freeze_source"] = freeze_info["source"]
+    report["freeze_resume"] = freeze_info["resume"]
+    # Typed loader check: shipped org.json and the effective (host) config.
+    shipped = settings.home / "system" / "config" / "org.json"
+    candidates = [("host", path)]
+    if shipped.resolve() != path.resolve():
+        candidates.insert(0, ("shipped", shipped))
+    loads = []
+    for label, candidate in candidates:
+        try:
+            org = Org.load(candidate)
+        except ConfigError as exc:
+            loads.append(
+                {"label": label, "path": str(candidate), "ok": False, "error": str(exc)}
+            )
+        else:
+            store = schedule_store.store_path(candidate)
+            loads.append(
+                {
+                    "label": label,
+                    "path": str(candidate),
+                    "ok": True,
+                    "agents": len(org.agents),
+                    "projects": len(org.projects),
+                    "schedules": len(org.schedules),
+                    "schedule_store": str(store),
+                }
+            )
+    report["load"] = loads
+    report["load_ok"] = all(item["ok"] for item in loads)
+    report["ok"] = bool(report["ok"]) and report["load_ok"]
+    store_path = schedule_store.store_path(path)
+    report["schedule_store"] = {
+        "path": str(store_path),
+        "exists": store_path.is_file(),
+        "schedules": len(schedule_store.load_raw_schedules(path)),
+    }
+    if getattr(args, "json", False) or getattr(args, "format", None) == "json":
+        _json_out(report)
+    else:
+        print(f"{path}\n")
+        print(backlog_store.render_org_config_audit(report))
+        for item in loads:
+            if item["ok"]:
+                print(
+                    f"load {item['label']}: ok ({item['agents']} agents, "
+                    f"{item['projects']} projects, {item['schedules']} schedules) "
+                    f"{item['schedule_store']}"
+                )
+            else:
+                print(f"load {item['label']}: error: {item['error']}")
+    return 0 if report["ok"] else 1
+
+
 def cmd_doctor(args) -> int:
     settings = Settings.load(Path(args.home) if getattr(args, "home", None) else None)
     checks: list[tuple[str, bool, str, bool]] = []  # name, ok, detail, critical
@@ -438,6 +511,34 @@ def cmd_doctor(args) -> int:
             False,
         )
     )
+
+    try:
+        peer_report = tailscale.describe(settings, conn if conn is not None else None)
+    except Exception as exc:  # read-only probe must never break doctor
+        peer_report = {
+            "configured": False,
+            "enabled": tailscale.enabled(settings),
+            "error": str(exc),
+        }
+    if not peer_report.get("enabled"):
+        checks.append(("peer transport", True, "off (optional)", False))
+    else:
+        peer_ok = bool(peer_report.get("configured")) and not peer_report.get(
+            "missing_secrets"
+        )
+        if peer_report.get("error"):
+            peer_detail = peer_report["error"]
+        else:
+            names = ",".join(item["name"] for item in peer_report.get("peers") or []) or "(none)"
+            peer_detail = (
+                f"{peer_report.get('bind')}:{peer_report.get('port')} peers={names}"
+                + (
+                    f" missing_secrets={','.join(peer_report['missing_secrets'])}"
+                    if peer_report.get("missing_secrets")
+                    else ""
+                )
+            )
+        checks.append(("peer transport", peer_ok, peer_detail, False))
 
     intake = email_intake.describe(settings)
     checks.append(
@@ -728,7 +829,11 @@ def cmd_send(args) -> int:
     if getattr(args, "depends_on", None):
         try:
             refs["depends_on"] = gates.validate_deps(
-                conn, gates.normalize_deps(args.depends_on), subject=args.subject, body=body
+                conn,
+                gates.normalize_deps(args.depends_on),
+                subject=args.subject,
+                body=body,
+                project=project,
             )
         except ValueError as exc:
             conn.close()
@@ -1539,29 +1644,78 @@ def _git_stdout(repo: Path, args: list[str]) -> str | None:
     return completed.stdout.strip() if completed.returncode == 0 else None
 
 
+def _parse_ahead_behind(value: str) -> tuple[int | None, int | None]:
+    parts = value.split()
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]), int(parts[1])
+    return None, None
+
+
 def _agent_branch_refs(repo: Path) -> dict[str, dict]:
-    """Local and origin ``agent/*`` branches with the newest commit timestamp."""
+    """Local and origin ``agent/*`` branches with tip, timestamp and counts.
+
+    The ``ahead-behind`` atom computes divergence for every ref inside the one
+    git process. Spawning ``rev-list`` per branch made ``status`` scale with
+    the branch pile (hundreds of refs) and time out the updater's check.
+    """
     out = _git_stdout(
         repo,
         [
             "for-each-ref",
-            "--format=%(refname:short)%09%(committerdate:unix)",
+            "--format=%(refname:short)%09%(committerdate:unix)%09%(objectname)%09%(ahead-behind:origin/main)",
             "refs/heads/agent",
             "refs/remotes/origin/agent",
         ],
     )
+    rich = out is not None
+    if out is None:
+        # origin/main is missing or git predates the atom: still list the refs
+        # and let the caller fall back to per-branch rev-list for counts.
+        out = _git_stdout(
+            repo,
+            [
+                "for-each-ref",
+                "--format=%(refname:short)%09%(committerdate:unix)",
+                "refs/heads/agent",
+                "refs/remotes/origin/agent",
+            ],
+        )
     if out is None:
         return {}
     refs: dict[str, dict] = {}
     for line in out.splitlines():
-        name, _, stamp = line.partition("\t")
-        name = name.strip()
+        fields = line.split("\t")
+        name = fields[0].strip() if fields else ""
         if not name:
             continue
+        stamp = fields[1] if len(fields) > 1 else ""
+        sha = fields[2].strip() if rich and len(fields) > 2 else ""
         remote = name.startswith("origin/")
         branch = name[len("origin/"):] if remote else name
-        record = refs.setdefault(branch, {"local": False, "remote": False, "timestamp": None})
+        record = refs.setdefault(
+            branch,
+            {
+                "local": False,
+                "remote": False,
+                "timestamp": None,
+                "local_sha": None,
+                "remote_sha": None,
+                "ahead": None,
+                "behind": None,
+                "counts_known": False,
+            },
+        )
         record["remote" if remote else "local"] = True
+        if sha:
+            record["remote_sha" if remote else "local_sha"] = sha
+        if rich and len(fields) > 3:
+            ahead, behind = _parse_ahead_behind(fields[3])
+            if ahead is not None and behind is not None:
+                # The local tip is authoritative; origin lags unpushed commits.
+                if not remote or not record["counts_known"]:
+                    record["ahead"] = ahead
+                    record["behind"] = behind
+                    record["counts_known"] = True
         try:
             timestamp = int(stamp.strip())
         except ValueError:
@@ -1625,25 +1779,40 @@ def _stale_branches_snapshot(
     checked: list[str] = []
     gh_unavailable = False
     census: dict[str, dict] = {}
+    # Projects can share a checkout and a repo (e.g. showcase-local): fetch
+    # each repository's refs, worktrees and PR states once per snapshot.
+    refs_cache: dict[str, dict] = {}
+    worktrees_cache: dict[str, dict[str, str]] = {}
+    pr_cache: dict[str, dict[str, str] | None] = {}
     for slug in sorted(projects):
         project = projects[slug]
         repo = project.repo_path(home)
-        if repo is None or not repo.is_dir() or worktree_store.repo_root(repo) is None:
+        if repo is None or not repo.is_dir():
             continue
-        refs = _agent_branch_refs(repo)
+        root = worktree_store.repo_root(repo)
+        if root is None:
+            continue
+        cache_key = str(root)
+        if cache_key not in refs_cache:
+            refs_cache[cache_key] = _agent_branch_refs(root)
+        refs = refs_cache[cache_key]
         if not refs:
             continue
         checked.append(slug)
         if not include_prs:
             pr_states = None
         elif project.repo:
-            pr_states = _pr_head_states(project)
+            if project.repo not in pr_cache:
+                pr_cache[project.repo] = _pr_head_states(project)
+            pr_states = pr_cache[project.repo]
             if pr_states is None:
                 gh_unavailable = True
                 continue
         else:
             pr_states = {}
-        worktrees = _worktree_map(repo)
+        if cache_key not in worktrees_cache:
+            worktrees_cache[cache_key] = _worktree_map(root)
+        worktrees = worktrees_cache[cache_key]
         totals = {
             "agent_refs": len(refs),
             "local_refs": sum(1 for name in refs if refs[name]["local"]),
@@ -1673,20 +1842,28 @@ def _stale_branches_snapshot(
                 continue
             totals["flagged"] += 1
             local_ref = f"refs/heads/{branch}" if record["local"] else f"refs/remotes/origin/{branch}"
-            ahead = behind = None
-            counts = _git_stdout(
-                repo, ["rev-list", "--left-right", "--count", f"origin/main...{local_ref}"]
-            )
-            if counts:
-                parts = counts.split()
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    behind, ahead = int(parts[0]), int(parts[1])
+            ahead = record["ahead"]
+            behind = record["behind"]
+            if ahead is None or behind is None:
+                counts = _git_stdout(
+                    root, ["rev-list", "--left-right", "--count", f"origin/main...{local_ref}"]
+                )
+                if counts:
+                    parts = counts.split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        behind, ahead = int(parts[0]), int(parts[1])
             unpushed = 0 if record["remote"] else None
             if record["local"]:
-                base = f"refs/remotes/origin/{branch}" if record["remote"] else "origin/main"
-                raw = _git_stdout(repo, ["rev-list", "--count", f"{base}..refs/heads/{branch}"])
-                if raw and raw.isdigit():
-                    unpushed = int(raw)
+                if not record["remote"]:
+                    # Same base as ``ahead`` above: origin/main.
+                    unpushed = ahead if ahead is not None else None
+                elif record["local_sha"] and record["local_sha"] == record["remote_sha"]:
+                    unpushed = 0
+                else:
+                    base = f"refs/remotes/origin/{branch}"
+                    raw = _git_stdout(root, ["rev-list", "--count", f"{base}..refs/heads/{branch}"])
+                    if raw and raw.isdigit():
+                        unpushed = int(raw)
             branches.append(
                 {
                     "branch": branch,
@@ -1815,7 +1992,9 @@ def _dep_message_id(dep: str) -> str | None:
     return None
 
 
-def _chain_plan(conn, org, links: list) -> tuple[list[str], list[dict]]:
+def _chain_plan(
+    conn, org, links: list, default_project: str | None = None
+) -> tuple[list[str], list[dict]]:
     """Validate every link and resolve it without creating a row."""
     errors: list[str] = []
     resolved: list[dict] = []
@@ -1854,11 +2033,16 @@ def _chain_plan(conn, org, links: list) -> tuple[list[str], list[dict]]:
                 f"{where}: depends_on_previous has no preceding link "
                 "(a chain head cannot gate on another link)"
             )
+        link_project = str(item.get("project") or "").strip() or default_project
         try:
             deps = gates.normalize_deps(item.get("depends_on"))
             if deps:
                 gates.validate_deps(
-                    conn, deps, subject=subject, body=str(item.get("body") or "")
+                    conn,
+                    deps,
+                    subject=subject,
+                    body=str(item.get("body") or ""),
+                    project=link_project,
                 )
         except ValueError as exc:
             errors.append(f"{where}: {exc}")
@@ -1936,7 +2120,9 @@ def cmd_chain(args) -> int:
             conn.close()
             print(f"refused: {exc}", file=sys.stderr)
             return 2
-        errors, resolved = _chain_plan(conn, org, links)
+        errors, resolved = _chain_plan(
+            conn, org, links, default_project=getattr(args, "project", None)
+        )
         if errors:
             for error in errors:
                 print(f"error: {error}", file=sys.stderr)
@@ -2052,7 +2238,11 @@ def cmd_chain(args) -> int:
                 deps.insert(0, f"msg:{previous_id}")
             try:
                 gates.validate_deps(
-                    conn, deps, subject=link["subject"], body=str(link.get("body") or "")
+                    conn,
+                    deps,
+                    subject=link["subject"],
+                    body=str(link.get("body") or ""),
+                    project=link["project"] or getattr(args, "project", None),
                 )
             except ValueError as exc:
                 failure = f"link[{index}] not created: {exc}"
@@ -2352,7 +2542,11 @@ def cmd_status(args) -> int:
     ]
 
     loopback_grace = loopback_store.configured_grace(settings)
-    loopback_report = loopback_store.status(conn, grace_minutes=loopback_grace)
+    loopback_report = loopback_store.status(
+        conn,
+        grace_minutes=loopback_grace,
+        configured_peers=loopback_store.configured_peer_addresses(settings),
+    )
     stale_loopback = [item for item in loopback_report["peers"] if item["stale"]]
     if stale_loopback:
         loopback_store.alert_stale(
@@ -2592,7 +2786,9 @@ def _waits_snapshot(settings: Settings, org: Org, conn, *, include_prs: bool = T
     states["running"] += int(counts.get("claimed", 0)) + int(counts.get("waiting", 0))
 
     stale = loopback_store.stale_peers(
-        conn, grace_minutes=loopback_store.configured_grace(settings)
+        conn,
+        grace_minutes=loopback_store.configured_grace(settings),
+        configured_peers=loopback_store.configured_peer_addresses(settings),
     )
     stale_loopbacks = [
         {
@@ -4909,6 +5105,34 @@ def cmd_project_backfill(args) -> int:
     return 0
 
 
+def cmd_project_retag(args) -> int:
+    """Re-tag named messages to one registered project (audited, revertable)."""
+    if args.apply and args.revert:
+        raise ConfigError("pass --apply or --revert, not both")
+    settings, org, conn, _ = _open(args)
+    try:
+        if args.project not in org.projects:
+            raise ConfigError(
+                f"unknown project {args.project!r}; known: {', '.join(sorted(org.projects))}"
+            )
+        report = attribution.retag(
+            conn,
+            settings,
+            project=args.project,
+            message_ids=args.message_ids,
+            apply=args.apply,
+            revert=args.revert,
+            reason=getattr(args, "reason", "") or "",
+        )
+    finally:
+        conn.close()
+    if args.json:
+        _json_out(report.as_dict())
+    else:
+        print(attribution.format_retag(report))
+    return 0
+
+
 def cmd_project(args) -> int:
     settings = _settings(args)
     org = Org.load(settings.org_config_path)
@@ -4916,6 +5140,8 @@ def cmd_project(args) -> int:
         return cmd_project_doctor(args, settings, org)
     if args.project_command == "backfill":
         return cmd_project_backfill(args)
+    if args.project_command == "retag":
+        return cmd_project_retag(args)
     if args.project_command != "new":
         raise ConfigError(f"unknown project command: {args.project_command}")
     plan = project_store.build_plan(
@@ -5066,10 +5292,10 @@ def _gh_json(args: list[str]):
 
 
 def _gh_json_optional(args: list[str]):
-    """Like _gh_json but returns None when the token cannot read the data."""
+    """Like _gh_json but returns None when gh cannot answer (auth, offline, timeout)."""
     try:
         return _gh_json(args)
-    except RuntimeError:
+    except (RuntimeError, OSError, subprocess.SubprocessError):
         return None
 
 
@@ -6138,6 +6364,8 @@ def _record_merge_intent(settings, conn, payload: dict, caller: str) -> dict:
     rather than into another agent's memory. A write failure refuses the merge:
     an unattributable merge is what this record exists to prevent.
     """
+    from . import expansion_profile
+
     run_id = _active_run_id(conn, caller)
     record = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -6148,6 +6376,7 @@ def _record_merge_intent(settings, conn, payload: dict, caller: str) -> dict:
         "pr": payload.get("pr"),
         "head": payload.get("head") or "",
         "base": payload.get("base") or "",
+        "expansion_profile": expansion_profile.label(),
     }
     if run_id:
         path = Path(settings.out_dir) / run_id / MERGE_INTENT_FILENAME
@@ -6572,6 +6801,7 @@ def cmd_work(args) -> int:
             backlog_idle = None
             backlog_in_progress: list[str] = []
             backlog_max = None
+            freeze_info: dict | None = None
             backlog_max_in_progress = getattr(args, "backlog_max_in_progress", None)
             if backlog_max_in_progress is not None and backlog_max_in_progress < 1:
                 raise ConfigError("--backlog-max-in-progress must be at least 1")
@@ -6612,7 +6842,64 @@ def cmd_work(args) -> int:
                     item["id"] for item in items if item["state"] == "in_progress"
                 ]
                 backlog_idle = len(backlog_in_progress) < backlog_max
-                work = work and backlog_idle
+                freeze_error: str | None = None
+                try:
+                    freeze_info = freeze_store.read(_settings_obj.home)
+                except freeze_store.FreezeError as exc:
+                    freeze_error = str(exc)
+                    freeze_info = None
+                if freeze_error is not None:
+                    # A malformed freeze state must fail visibly: a quiet
+                    # inactive read would resume SI feature picking during the
+                    # deliberate rewrite-phase pause.
+                    message = f"freeze: {freeze_error}"
+                    print(f"error: {message}", file=sys.stderr)
+                    if args.json:
+                        _json_out(
+                            {
+                                "work": False,
+                                "error": message,
+                                "freeze_error": freeze_error,
+                            }
+                        )
+                    return 2
+                freeze_active = bool(freeze_info and freeze_info["active"])
+                schedule_problems = schedule_store.self_improvement_cadence_problems(
+                    _settings_obj.org_config_path
+                )
+                if schedule_problems:
+                    # The self-improvement guard must not fire when the tick is
+                    # disabled or off the human-requested 15m cadence. A config
+                    # drift is a hard error (exit 2), not a silent skip.
+                    schedule_error = "; ".join(schedule_problems)
+                    message = f"schedule: {schedule_error}"
+                    print(f"error: {message}", file=sys.stderr)
+                    if args.json:
+                        _json_out(
+                            {
+                                "work": False,
+                                "error": message,
+                                "schedule_error": schedule_error,
+                            }
+                        )
+                    return 2
+                backlog_ready = sum(1 for item in items if item["state"] == "ready")
+                ready_floor_ok = backlog_ready >= backlog_store.READY_FLOOR
+                ready_floor_waived = freeze_active
+                ready_floor_warning: str | None = None
+                if not freeze_active and not ready_floor_ok:
+                    ready_floor_warning = (
+                        f"backlog has {backlog_ready} ready row(s), below the "
+                        f"{backlog_store.READY_FLOOR}-ready floor (org/SELF-IMPROVEMENT.md); "
+                        "the tick must refill via researcher -> ops backlog add"
+                    )
+                uncited_contract = [
+                    item["id"] for item in backlog_store.uncited_contract(items)
+                ]
+                # During the freeze the tick dispatches a rewrite slice, not an
+                # SI feature row: the pipeline depth cap applies to SI picks
+                # only, so 3 finishing rows must not park the rewrite tick.
+                work = work and (backlog_idle or freeze_active)
             if args.json:
                 payload = {
                     "work": work,
@@ -6634,8 +6921,32 @@ def cmd_work(args) -> int:
                             "backlog_idle": backlog_idle,
                             "backlog_in_progress": backlog_in_progress,
                             "backlog_max_in_progress": backlog_max,
+                            "backlog_ready": backlog_ready,
+                            "backlog_ready_floor": backlog_store.READY_FLOOR,
+                            "backlog_ready_floor_ok": ready_floor_ok,
+                            "backlog_ready_floor_waived": ready_floor_waived,
+                            "backlog_uncited_contract": uncited_contract,
+                            "backlog_uncited_contract_count": len(uncited_contract),
                         }
                     )
+                    if ready_floor_warning:
+                        payload["backlog_ready_floor_warning"] = ready_floor_warning
+                if freeze_info is not None:
+                    payload.update(
+                        {
+                            "rewrite_freeze": freeze_active,
+                            "rewrite_freeze_mode": freeze_info["mode"],
+                            "rewrite_freeze_decision": freeze_info["decision"],
+                            "rewrite_freeze_resume": freeze_info["resume"],
+                            "rewrite_freeze_since": freeze_info["since"],
+                            "rewrite_freeze_source": freeze_info["source"],
+                        }
+                    )
+                    if freeze_active:
+                        payload["rewrite_freeze_next"] = (
+                            "dispatch a rewrite slice from the parked pending rows "
+                            "(Track 3) or the Track 3 map instead of a feature row"
+                        )
                 _json_out(payload)
             else:
                 line = "work: " + ", ".join(f"{key}={value}" for key, value in selected.items())
@@ -6655,6 +6966,20 @@ def cmd_work(args) -> int:
                     )
                     if backlog_in_progress:
                         line += f" (in_progress: {', '.join(backlog_in_progress)})"
+                    line += f", backlog_ready={backlog_ready}/{backlog_store.READY_FLOOR}"
+                    if ready_floor_waived:
+                        line += " (floor waived: rewrite freeze)"
+                    elif not ready_floor_ok:
+                        line += " (below_floor)"
+                    line += f", backlog_uncited_contract={len(uncited_contract)}"
+                if freeze_info is not None:
+                    line += f", rewrite_freeze={str(freeze_active).lower()}"
+                    if freeze_active:
+                        line += (
+                            f" (mode={freeze_info['mode']},"
+                            f" decision={freeze_info['decision']},"
+                            f" resume={freeze_info['resume']})"
+                        )
                 print(line)
             return 0 if work else 1
         if args.work_command == "doctor":
@@ -6966,7 +7291,56 @@ def _status_project(org, project, repo: str | None):
 
 
 def cmd_pr(args) -> int:
-    settings, org, conn, _ = _open(args)
+    settings, org, conn, mailbox = _open(args)
+    if args.pr_command in ("event", "submitted"):
+        try:
+            payload = {}
+            payload_file = getattr(args, "payload_file", None)
+            if payload_file:
+                try:
+                    payload = json.loads(Path(payload_file).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ConfigError(f"cannot read --payload-file: {exc}") from exc
+                if not isinstance(payload, dict):
+                    raise ConfigError("--payload-file must contain a JSON object")
+            options = {}
+            for key, attr in (
+                ("event", "github_event"),
+                ("delivery_id", "delivery_id"),
+                ("project", "project"),
+                ("number", "number"),
+                ("action", "action"),
+                ("sha", "sha"),
+                ("repo", "repo"),
+                ("url", "url"),
+                ("title", "title"),
+            ):
+                value = getattr(args, attr, None)
+                if value is not None:
+                    options[key] = value
+            result = pr_events.handle_event(
+                conn, settings, org, payload, mailbox=mailbox, **options
+            )
+        finally:
+            conn.close()
+        if getattr(args, "json", False):
+            _json_out(result)
+        elif result.get("dispatched"):
+            print(
+                f"queued {result['task_id']} -> {result['recipient']} "
+                f"({result['project']}#{result['pr']} {result['action']})"
+            )
+        elif result.get("status") == "deduped":
+            print(
+                f"deduped ({result.get('reason')}): {result.get('duplicate_of')} "
+                f"for {result.get('project')}#{result.get('pr')} {result.get('action')}"
+            )
+        else:
+            print(
+                f"{result.get('status', 'ignored')} ({result.get('reason')}): "
+                f"{result.get('project')}#{result.get('pr')} {result.get('action')}"
+            )
+        return 0
     if args.pr_command == "has-work":
         if args.repo:
             repos = [("repo", args.repo)]
@@ -7008,6 +7382,35 @@ def cmd_pr(args) -> int:
             ]
         else:
             raise ConfigError("has-work needs --project, --lead or --repo")
+        if getattr(args, "skip_queued", False):
+            if not args.lead:
+                raise ConfigError("--skip-queued needs --lead")
+            busy = pr_events.in_flight_triage(
+                conn, args.lead, projects={slug for slug, _ in repos}
+            )
+            if busy is not None:
+                conn.close()
+                if args.json:
+                    _json_out(
+                        {
+                            "work": False,
+                            "repos": [],
+                            "lead": args.lead,
+                            "skipped": "in-flight-triage",
+                            "triage": {
+                                "id": busy["id"],
+                                "state": busy["state"],
+                                "subject": busy["subject"],
+                                "project": busy["project"],
+                            },
+                        }
+                    )
+                else:
+                    print(
+                        f"{args.lead}: {busy['state']} triage task {busy['id']} "
+                        "already in flight; skipping"
+                    )
+                return 1
         results = []
         try:
             for slug, repo in repos:
@@ -7423,6 +7826,60 @@ def cmd_branch(args) -> int:
     return 0
 
 
+def cmd_branch_stale(args) -> int:
+    """Audit remote ``origin`` heads and delete only proven-safe ``agent/*`` refs.
+
+    Read-only by default: lists every remote head with its evidence class and
+    action. ``--apply`` deletes only ``delete-*`` classes with
+    ``git push origin --delete`` (never a force-push, never a history rewrite).
+    """
+    settings = _settings(args)
+    repo = Path(args.repo).expanduser() if getattr(args, "repo", None) else Path(settings.home)
+    try:
+        result = branch_hygiene.hygiene(
+            repo,
+            remote=args.remote,
+            base=args.base,
+            repo_slug=getattr(args, "repo_slug", None),
+            apply=bool(args.apply),
+        )
+    except branch_hygiene.HygieneError as exc:
+        raise ConfigError(str(exc)) from exc
+    if args.json:
+        _json_out(result)
+        return 0
+    verb = "deleted" if args.apply else "would delete"
+    print(
+        f"audited {result['summary']['heads']} remote head(s) on {result['repo']} "
+        f"({result['remote']}/{result['base']} {result['base_sha'][:7]})"
+    )
+    print(f"{verb} {result['summary']['to_delete']}; retained {result['summary']['retained']}")
+    for note in result.get("notes") or []:
+        print(f"note: {note}")
+    rows = result["deleted"] if args.apply else [
+        row for row in result["heads"] if row.get("delete")
+    ]
+    if not rows:
+        print("nothing to delete")
+    else:
+        print()
+        print("deleted:" if args.apply else "plan:")
+        for row in rows:
+            print(f"  {row['ref']}  {row['sha'][:8]}  {row['action']}  {row['detail']}")
+    kept = [row for row in result["heads"] if not row.get("delete")]
+    if kept:
+        print()
+        print("retained:")
+        for row in kept:
+            print(f"  {row['ref']}  {row['sha'][:8]}  {row['action']}  {row['detail']}")
+    if result["refused"]:
+        print()
+        print("refused:")
+        for row in result["refused"][:20]:
+            print(f"  {row['ref']}: {row['reason']}")
+    return 0
+
+
 def cmd_worktree(args) -> int:
     settings, org, conn, _ = _open(args)
     command = args.worktree_command
@@ -7455,6 +7912,55 @@ def cmd_worktree(args) -> int:
                 f"{summary['total']} checkouts: {summary['worktrees']} worktree, "
                 f"{summary['clones']} clone; {summary['dirty']} dirty; "
                 f"{summary['with_matches']} with matches"
+            )
+        conn.close()
+        return 0
+
+    if command == "report":
+        repo = worktree_store.repo_root(
+            Path(args.repo).expanduser() if args.repo else settings.home
+        )
+        if repo is None:
+            raise RuntimeError(f"not a git repository: {args.repo or settings.home}")
+        report = worktree_store.sweep_report(settings, org, repo=repo, conn=conn)
+        if args.json:
+            _json_out(report)
+        else:
+            table = [
+                [
+                    entry["age_bucket"],
+                    entry["agent"],
+                    entry["project"] or "-",
+                    entry["scope"],
+                    str(entry["bytes"]),
+                    "yes" if entry["live"] else "no",
+                    entry["path"],
+                ]
+                for entry in report["entries"]
+            ]
+            print(
+                _table(
+                    table,
+                    ["age", "agent", "project", "scope", "bytes", "live", "path"],
+                )
+            )
+            print()
+            age_rows = [
+                [age, str(row["count"]), str(row["bytes"])]
+                for age, row in report["by_age"].items()
+            ]
+            print(_table(age_rows, ["age", "count", "bytes"]))
+            print()
+            agent_rows = [
+                [agent, str(row["count"]), str(row["bytes"]), str(row["live"])]
+                for agent, row in sorted(report["by_agent"].items())
+            ]
+            print(_table(agent_rows, ["agent", "count", "bytes", "live"]))
+            summary = report["summary"]
+            print()
+            print(
+                f"dry run: {summary['worktrees']} worktrees, {summary['bytes']} bytes; "
+                f"{summary['live']} live; nothing removed"
             )
         conn.close()
         return 0
@@ -7960,6 +8466,9 @@ def cmd_memory(args) -> int:
             print(compact)
 
     elif command == "write":
+        shape_error = memory_store.fact_shape_error(args.key, args.value)
+        if shape_error:
+            raise ConfigError(shape_error)
         scope, owner = memory_store.normalize_scope(args.scope, agent.name)
         try:
             expires_at = memory_store.normalize_expires_at(args.expires_at)
@@ -7971,6 +8480,11 @@ def cmd_memory(args) -> int:
             if args.ttl_days < 1:
                 raise ConfigError("--ttl-days must be at least 1")
             expires_at = memory_store.expires_after_days(args.ttl_days)
+        expiry_supplied = args.expires_at is not None or args.ttl_days is not None
+        if expires_at is None and not expiry_supplied:
+            expires_at = memory_store.default_expires_at(args.key)
+            if expires_at is None:
+                expires_at = memory_store.status_default_expires_at(args.key)
         memory_store.upsert(
             conn,
             scope=scope,
@@ -7980,10 +8494,35 @@ def cmd_memory(args) -> int:
             confidence=args.confidence,
             source_message="cli",
             expires_at=expires_at,
+            default_expiry=not expiry_supplied,
         )
         memory_store.append_fact(settings.home, scope, profile, args.key, args.value, source="cli")
         suffix = f" (expires {expires_at})" if expires_at else ""
         print(f"wrote {scope} memory: {args.key}{suffix}")
+
+    elif command == "forget":
+        try:
+            report = memory_store.forget(
+                conn,
+                settings.home,
+                profile,
+                agent.name,
+                args.key,
+                scope=args.scope,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc))
+        if args.json:
+            _json_out(report)
+        elif not report["deleted"] and not report["removed_lines"]:
+            print(memory_store.unknown_fact(args.key), file=sys.stderr)
+            conn.close()
+            return 1
+        else:
+            print(
+                f"forgot {report['scope']} memory: {report['key']} "
+                f"({report['deleted']} row(s), {report['removed_lines']} markdown line(s))"
+            )
 
     elif command == "note":
         text = " ".join(args.text).strip()
@@ -8215,6 +8754,21 @@ def cmd_prune(args) -> int:
                 f"{snapshot_report['files']} file(s) "
                 f"({snapshot_report['bytes'] / 1024:.1f} KiB)"
             )
+        cli_report = report.get("cli_versions") or {}
+        if cli_report.get("root"):
+            planned = cli_report.get("would_remove") or []
+            changed = cli_report.get("removed") or []
+            count = len(planned) if args.dry_run else len(changed)
+            freed = cli_report.get("would_free_bytes" if args.dry_run else "freed_bytes", 0)
+            print(
+                f"  cli versions: kept {len(cli_report.get('kept') or [])} "
+                f"({', '.join(cli_report.get('kept') or []) or 'none'}); "
+                f"{verb} {count} version(s) ({freed / (1024 * 1024):.1f} MiB)"
+            )
+            for warning in cli_report.get("warnings") or []:
+                print(f"  warning: {warning}")
+            for error in cli_report.get("errors") or []:
+                print(f"  error: {error}", file=sys.stderr)
         artifact_report = report["artifacts"]
         print(
             f"  artifacts: {len(artifact_report['removed'])} removed, "
@@ -8478,10 +9032,20 @@ def cmd_outbox(args) -> int:
                 _json_out([item.__dict__ for item in items])
             else:
                 rows = [
-                    [item.id, item.status, item.kind, item.agent, item.subject[:60], str(item.attempts)]
+                    [
+                        item.id,
+                        item.status,
+                        item.kind,
+                        item.transport,
+                        item.agent,
+                        item.subject[:60],
+                        str(item.attempts),
+                    ]
                     for item in items
                 ]
-                detailed = _table(rows, ["id", "status", "kind", "agent", "subject", "tries"])
+                detailed = _table(
+                    rows, ["id", "status", "kind", "transport", "agent", "subject", "tries"]
+                )
                 if concise.enabled(args):
                     compact_lines = [
                         concise.line(
@@ -8489,6 +9053,7 @@ def cmd_outbox(args) -> int:
                                 item.id,
                                 item.status,
                                 item.kind,
+                                item.transport,
                                 item.agent,
                                 concise.short(item.subject, 60),
                                 str(item.attempts),
@@ -8511,8 +9076,12 @@ def cmd_outbox(args) -> int:
                 body = Path(args.body_file).read_text(encoding="utf-8")
             if not (body or "").strip():
                 raise ConfigError("message body is required (--body or --body-file)")
+            transport = (getattr(args, "transport", None) or "email").strip().lower()
+            if transport not in ("email", "tailscale"):
+                raise ConfigError(f"unknown transport {transport!r}")
             to = [item.strip() for item in (args.to or "").split(",") if item.strip()]
-            to = _resolve_recipients(settings, to)
+            if transport == "email":
+                to = _resolve_recipients(settings, to)
             root_id = None
             in_reply_to = args.in_reply_to
             references = [args.in_reply_to] if args.in_reply_to else None
@@ -8549,10 +9118,13 @@ def cmd_outbox(args) -> int:
                     in_reply_to=in_reply_to,
                     references=references,
                     attachments=attachments,
+                    transport=transport,
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
             if item is None:
+                if transport == "tailscale":
+                    raise ConfigError("could not queue tailscale message (check --to peer)")
                 raise ConfigError("email is not configured (AGENTS_SMTP_HOST / AGENTS_EMAIL_TO)")
             lint = outbox.lint_subject(args.subject)
             if args.json:
@@ -8583,7 +9155,11 @@ def cmd_outbox(args) -> int:
         elif command == "loopback":
             if args.loopback_command == "status":
                 loopback_grace = loopback_store.configured_grace(settings)
-                report = loopback_store.status(conn, grace_minutes=loopback_grace)
+                report = loopback_store.status(
+                    conn,
+                    grace_minutes=loopback_grace,
+                    configured_peers=loopback_store.configured_peer_addresses(settings),
+                )
                 loopback_store.alert_stale(
                     conn,
                     settings,
@@ -8609,7 +9185,7 @@ def cmd_outbox(args) -> int:
                         print("no loopback peers recorded yet")
                 return 0
             if not args.to:
-                raise ConfigError("outbox loopback needs --to <peer address> (or `loopback status`)")
+                raise ConfigError("outbox loopback needs --to <peer name or address> (or `loopback status`)")
             try:
                 result = loopback_store.send_ping(
                     conn,
@@ -8629,13 +9205,45 @@ def cmd_outbox(args) -> int:
                 row["status"]: row["n"]
                 for row in conn.execute("SELECT status, COUNT(*) AS n FROM outbox GROUP BY status")
             }
+            by_transport: dict[str, dict[str, int]] = {}
+            for row in conn.execute(
+                "SELECT transport, status, COUNT(*) AS n FROM outbox GROUP BY transport, status"
+            ):
+                by_transport.setdefault(row["transport"] or "email", {})[row["status"]] = row["n"]
             info["counts"] = counts
+            info["transports"] = by_transport
+            info["tailscale"] = tailscale.describe(settings, conn)
             if args.json:
                 _json_out(info)
             else:
                 print(f"configured: {'yes' if info['configured'] else 'no'}")
                 print(f"default recipients: {', '.join(info['default_recipients']) or '(none)'}")
                 print(f"queue: {counts or '(empty)'}")
+                if by_transport:
+                    print(
+                        "transports: "
+                        + ", ".join(
+                            f"{name}={sum(statuses.values())}"
+                            for name, statuses in sorted(by_transport.items())
+                        )
+                    )
+                peer_info = info["tailscale"]
+                if peer_info.get("enabled"):
+                    peers = ", ".join(
+                        f"{item['name']}={item['address']}:{item['port']}"
+                        for item in peer_info.get("peers") or []
+                    ) or "(none)"
+                    print(f"tailscale: {peer_info.get('bind')}:{peer_info.get('port')} peers={peers}")
+                    queued = (peer_info.get("outbox") or {}).get("queued_tailscale") or []
+                    if queued:
+                        print(f"tailscale queued: {len(queued)} (visible; never silently dropped)")
+                        for item in queued:
+                            print(
+                                f"  {item['id']} -> {item['peer']} attempts={item['attempts']} "
+                                f"next={item['next_attempt_at'] or '-'} error={item['error'] or '-'}"
+                            )
+                else:
+                    print("tailscale: off")
         else:  # pragma: no cover - argparse enforces the choices
             raise ConfigError(f"unknown outbox command: {command}")
     finally:
@@ -8661,11 +9269,11 @@ def cmd_metrics(args) -> int:
             )
             return 2
         metrics.configure_peak_window(getattr(org, "peak_window", None))
-        data = metrics.snapshot(
+        data = metrics_router.snapshot(
             conn,
+            home=settings.home,
             days=args.days,
             schedules=args.schedules,
-            home=settings.home,
             project=selected_project,
         )
         if getattr(args, "reconcile_tool_failures", False):
@@ -9013,6 +9621,48 @@ def cmd_tools(args) -> int:
     return 0
 
 
+def cmd_corpus(args) -> int:
+    """Read-only decision-point corpus extractor for the differential harness."""
+    settings = _settings(args)
+    runtime = getattr(args, "runtime", None) or str(settings.runtime_dir)
+    out = getattr(args, "out", None)
+    try:
+        manifest = corpus_store.extract(
+            runtime,
+            out_dir=out,
+            days=int(getattr(args, "days", corpus_store.DEFAULT_DAYS)),
+        )
+    except corpus_store.CorpusError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        _json_out(manifest)
+    else:
+        print(corpus_store.render(manifest))
+    return 0
+
+
+def cmd_corpus_verify(args) -> int:
+    """Run all three differentials over the fresh corpus; fail, never skip."""
+    settings = _settings(args)
+    runtime = getattr(args, "runtime", None) or str(settings.runtime_dir)
+    try:
+        now = corpus_harness_store.parse_now(getattr(args, "now", None))
+        report = corpus_harness_store.run_harness(
+            runtime,
+            now=now,
+            max_age_days=getattr(args, "max_age_days", None),
+        )
+    except (corpus_store.CorpusError, corpus_harness_store.HarnessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        _json_out(report)
+    else:
+        print(corpus_harness_store.render(report))
+    return 0 if report["ok"] else 1
+
+
 def cmd_skills(args) -> int:
     """Lint the shared on-demand skills catalog and its org/SKILLS.md index."""
     settings = _settings(args)
@@ -9021,6 +9671,32 @@ def cmd_skills(args) -> int:
         _json_out(report)
     else:
         print(skills_store.render(report))
+    return 0 if report["ok"] else 1
+
+
+def cmd_track4(args) -> int:
+    """Verify the Track 4 on-week gate (zero-LLM; exit non-zero on drift/pre-eligibility)."""
+    settings = _settings(args)
+    raw_now = getattr(args, "now", None)
+    if raw_now:
+        try:
+            now = datetime.fromisoformat(str(raw_now).replace("Z", "+00:00"))
+        except ValueError as exc:
+            print(f"error: invalid --now value: {raw_now!r}", file=sys.stderr)
+            return 2
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = db.utcnow()
+    report = track4_onweek.verify(
+        settings.home,
+        now=now,
+        schedules_path=schedule_store.store_path(settings.org_config_path),
+    )
+    if getattr(args, "json", False):
+        _json_out(report)
+    else:
+        print(track4_onweek.render(report))
     return 0 if report["ok"] else 1
 
 
@@ -9129,6 +9805,17 @@ def cmd_backlog_set_status(args) -> int:
 
 def cmd_backlog_add(args) -> int:
     path = _backlog_path(args)
+    settings = _settings(args)
+    try:
+        refusal = freeze_store.backlog_add_refusal(
+            settings.home, allow=bool(getattr(args, "allow_during_freeze", False))
+        )
+    except freeze_store.FreezeError as exc:
+        print(f"error: freeze: {exc}", file=sys.stderr)
+        return 2
+    if refusal:
+        print(f"error: {refusal}", file=sys.stderr)
+        return 1
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -9269,6 +9956,47 @@ def cmd_email(args) -> int:
     else:  # pragma: no cover - argparse enforces the choices
         raise ConfigError(f"unknown email command: {command}")
     return 0
+
+
+def cmd_peer(args) -> int:
+    settings = _settings(args)
+    command = getattr(args, "peer_command", None) or "status"
+    if command == "status":
+        conn = db.connect(settings.db_path)
+        try:
+            db.init_db(conn, fast=True)
+            report = tailscale.describe(settings, conn)
+        finally:
+            conn.close()
+        if getattr(args, "json", False):
+            _json_out(report)
+        else:
+            if not report.get("enabled"):
+                print("peer transport: off")
+            elif report.get("error"):
+                print(f"peer transport: invalid ({report['error']})")
+            else:
+                print(f"bind: {report['bind']}:{report['port']}")
+                for item in report["peers"]:
+                    secret = "set" if item["secret_set"] else f"missing ({item['secret_env']})"
+                    state = "enabled" if item["enabled"] else "disabled"
+                    print(f"peer: {item['name']} {item['address']}:{item['port']} {state} secret={secret}")
+                queued = (report.get("outbox") or {}).get("queued_tailscale") or []
+                for item in queued:
+                    print(
+                        f"queued: {item['id']} -> {item['peer']} attempts={item['attempts']} "
+                        f"error={item['error'] or '-'}"
+                    )
+        return 0
+    if command == "serve":
+        if not tailscale.enabled(settings):
+            raise ConfigError(
+                "tailscale transport is disabled (set AGENTS_TRANSPORT_TAILSCALE=on)"
+            )
+        _, org, conn, _ = _open(args)
+        conn.close()
+        return tailscale.serve(settings, org, host=args.host, port=args.port)
+    raise ConfigError(f"unknown peer command: {command}")
 
 
 def cmd_web(args) -> int:
@@ -9697,7 +10425,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--project", help="only messages tagged with this project slug")
     ls.add_argument("--limit", type=int, default=20)
     ls.add_argument("--json", action="store_true")
-    concise.add_flag(ls)
+    concise.add_flag(ls, verb="ls")
     ls.set_defaults(func=cmd_ls)
 
     show = sub.add_parser(
@@ -9717,7 +10445,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the untouched stored body (default shows the prompt-injected view)",
     )
-    concise.add_flag(show)
+    concise.add_flag(show, verb="show")
     show.set_defaults(func=cmd_show)
 
     result = sub.add_parser(
@@ -9736,7 +10464,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="output format (default: table; concise when AGENTS_CONCISE=1); --format table restores the detailed table",
     )
-    concise.add_flag(status)
+    concise.add_flag(status, verb="status")
     status.set_defaults(func=cmd_status)
 
     ungate = sub.add_parser(
@@ -9879,7 +10607,7 @@ def build_parser() -> argparse.ArgumentParser:
     runs.add_argument("--agent")
     runs.add_argument("--limit", type=int, default=20)
     runs.add_argument("--json", action="store_true")
-    concise.add_flag(runs)
+    concise.add_flag(runs, verb="runs")
     runs.set_defaults(func=cmd_runs)
     runs_sub = runs.add_subparsers(dest="runs_command")
     runs_answer = runs_sub.add_parser(
@@ -9996,7 +10724,7 @@ def build_parser() -> argparse.ArgumentParser:
     brief_get.add_argument("key")
     brief_get.add_argument("--max-bytes", type=int, default=None)
     brief_get.add_argument("--json", action="store_true")
-    concise.add_flag(brief_get, help_text="accepted for symmetry; a brief is returned whole")
+    concise.add_flag(brief_get, verb="brief get", help_text="accepted for symmetry; a brief is returned whole")
     brief_get.set_defaults(func=cmd_brief)
 
     schedules = sub.add_parser("schedules", help="list schedules")
@@ -10134,6 +10862,14 @@ def build_parser() -> argparse.ArgumentParser:
     restart.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the old daemon to exit")
     restart.set_defaults(func=cmd_restart, restart_command=None)
 
+    config_parser = sub.add_parser("config", help="inspect org.json usage (read-only audit)")
+    config_parser.add_argument("--file", help="org.json path (default: configured org config)")
+    config_parser.add_argument(
+        "--format", choices=["table", "json"], default="table", help="output format"
+    )
+    config_parser.add_argument("--json", action="store_true", help="shorthand for --format json")
+    config_parser.set_defaults(func=cmd_config)
+
     health = sub.add_parser(
         "health",
         aliases=["selfcheck"],
@@ -10225,6 +10961,16 @@ def build_parser() -> argparse.ArgumentParser:
     deploy_render = deploy_sub.add_parser("render", help="render the panel unit with the reviewed bind")
     deploy_render.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     deploy.set_defaults(func=cmd_deploy, deploy_command="check")
+
+    peer = sub.add_parser("peer", help="tailscale peer transport (status/serve)")
+    peer_sub = peer.add_subparsers(dest="peer_command", required=True)
+    peer_status = peer_sub.add_parser("status", help="show peer transport config and queued rows")
+    peer_status.add_argument("--json", action="store_true")
+    peer_status.set_defaults(func=cmd_peer)
+    peer_serve = peer_sub.add_parser("serve", help="listen on the tailscale peer endpoint")
+    peer_serve.add_argument("--host", help="bind host (tailscale IP or loopback)")
+    peer_serve.add_argument("--port", type=int, help="bind port (default: AGENTS_TAILSCALE_PORT)")
+    peer_serve.set_defaults(func=cmd_peer)
 
     web = sub.add_parser("web", help="serve the dashboard, JSON API and event stream")
     web.add_argument("--host", default="127.0.0.1")
@@ -10382,14 +11128,14 @@ def build_parser() -> argparse.ArgumentParser:
     outbox_parser = sub.add_parser("outbox", help="queue, inspect and deliver outbound email")
     outbox_sub = outbox_parser.add_subparsers(dest="outbox_command", required=True)
     outbox_status = outbox_sub.add_parser("status", help="show outbox configuration and queue counts")
-    concise.add_flag(outbox_status)
+    concise.add_flag(outbox_status, verb="outbox status")
     outbox_status.add_argument("--json", action="store_true")
     outbox_status.set_defaults(func=cmd_outbox)
     outbox_list = outbox_sub.add_parser("list", help="list queued and sent mail")
     outbox_list.add_argument("--status", help="comma-separated: queued,sending,sent,failed,cancelled")
     outbox_list.add_argument("--limit", type=int, default=50)
     outbox_list.add_argument("--json", action="store_true")
-    concise.add_flag(outbox_list)
+    concise.add_flag(outbox_list, verb="outbox list")
     outbox_list.set_defaults(func=cmd_outbox)
     outbox_send = outbox_sub.add_parser("send", help="queue an email (agents have no SMTP egress)")
     outbox_send.add_argument("--agent", help="sending agent (default: AGENTS_AGENT or main)")
@@ -10408,6 +11154,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="file to attach (repeatable); copied into the outbox at queue time",
     )
+    outbox_send.add_argument(
+        "--transport",
+        choices=["email", "tailscale"],
+        default="email",
+        help="delivery transport (default: email)",
+    )
     outbox_send.add_argument("--json", action="store_true")
     outbox_send.set_defaults(func=cmd_outbox)
     outbox_retry = outbox_sub.add_parser("retry", help="requeue a failed item")
@@ -10425,7 +11177,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["status"],
         help="status: report last-sent/last-received per peer",
     )
-    outbox_loopback.add_argument("--to", help="peer email address to ping")
+    outbox_loopback.add_argument("--to", help="configured peer location name or email address to ping")
     outbox_loopback.add_argument("--agent", help="sending agent (default: AGENTS_AGENT or ops)")
     outbox_loopback.add_argument("--json", action="store_true")
     outbox_loopback.set_defaults(func=cmd_outbox)
@@ -10457,7 +11209,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-query merged org-tooling PRs instead of reusing the cached list",
     )
-    concise.add_flag(metric)
+    concise.add_flag(metric, verb="metrics")
     metric.add_argument("--schedules", action="store_true", help="include per-schedule run cost (JSON output only)")
     metric.add_argument(
         "--reconcile-tool-failures",
@@ -10739,6 +11491,56 @@ def build_parser() -> argparse.ArgumentParser:
     tools_repeats.set_defaults(func=cmd_tools, tools_command="repeats")
     tools_parser.set_defaults(func=cmd_tools, tools_command="index", json=False, area=None, catalog=None)
 
+    corpus_parser = sub.add_parser(
+        "corpus", help="read-only decision-point corpus extractor for the differential harness"
+    )
+    corpus_sub = corpus_parser.add_subparsers(dest="corpus_command", required=True)
+    corpus_extract = corpus_sub.add_parser(
+        "extract", help="write per-decision-point JSONL corpora and manifest"
+    )
+    corpus_extract.add_argument(
+        "--days", type=int, default=corpus_store.DEFAULT_DAYS,
+        help=f"window in days, at least {corpus_store.MIN_DAYS} (default {corpus_store.DEFAULT_DAYS})",
+    )
+    corpus_extract.add_argument("--runtime", help="alternate runtime dir (default: configured)")
+    corpus_extract.add_argument(
+        "--out", help="corpus output dir (default: <runtime>/corpus)"
+    )
+    corpus_extract.add_argument("--json", action="store_true", help="print the manifest as JSON")
+    corpus_extract.set_defaults(func=cmd_corpus)
+    corpus_verify = corpus_sub.add_parser(
+        "verify",
+        help="run all three differentials over the fresh corpus; fail on any difference or stale/missing manifest",
+    )
+    corpus_verify.add_argument("--runtime", help="alternate runtime dir (default: configured)")
+    corpus_verify.add_argument(
+        "--max-age-days",
+        type=int,
+        default=None,
+        help="fail when the newest corpus window end is older than this many days (default: window_days + 1)",
+    )
+    corpus_verify.add_argument(
+        "--now", help="override the current UTC time (ISO-8601) for the freshness check"
+    )
+    corpus_verify.add_argument("--json", action="store_true", help="print the harness report as JSON")
+    corpus_verify.set_defaults(func=cmd_corpus_verify)
+    corpus_parser.set_defaults(func=cmd_corpus)
+
+    track4_parser = sub.add_parser(
+        "track4", help="Track 4 on-week gate checks (read-only, zero-LLM)"
+    )
+    track4_sub = track4_parser.add_subparsers(dest="track4_command", required=True)
+    track4_onweek = track4_sub.add_parser(
+        "onweek",
+        help="verify the five v2 flags, post-flip canaries, shadow-log stasis and expansion dependency",
+    )
+    track4_onweek.add_argument(
+        "--now", help="override the current UTC time (ISO-8601) for eligibility checks"
+    )
+    track4_onweek.add_argument("--json", action="store_true", help="print the report as JSON")
+    track4_onweek.set_defaults(func=cmd_track4)
+    track4_parser.set_defaults(func=cmd_track4, track4_command="onweek", json=False)
+
     skills_parser = sub.add_parser(
         "skills", help="lint the shared on-demand skills catalog against org/SKILLS.md"
     )
@@ -10752,7 +11554,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     backlog_parser = sub.add_parser("backlog", help="show or update the self-improvement backlog")
     _add_backlog_options(backlog_parser)
-    concise.add_flag(backlog_parser)
+    concise.add_flag(backlog_parser, verb="backlog")
     backlog_parser.set_defaults(func=cmd_backlog)
     backlog_sub = backlog_parser.add_subparsers(dest="backlog_command")
 
@@ -10789,6 +11591,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--gate", metavar="YYYY-MM-DD", help="write 'gated DATE' instead of 'ready'"
     )
     backlog_add.add_argument("--note", help="Notes cell (default: empty)")
+    backlog_add.add_argument(
+        "--allow-during-freeze",
+        dest="allow_during_freeze",
+        action="store_true",
+        help="append a row while the rewrite-phase freeze is active (explicit human Track 3 slice)",
+    )
     backlog_add.add_argument(
         "--json", action="store_true", default=argparse.SUPPRESS, help="print the new row as JSON"
     )
@@ -11109,6 +11917,17 @@ def build_parser() -> argparse.ArgumentParser:
     wt_sweep.add_argument("--json", action="store_true")
     wt_sweep.set_defaults(func=cmd_worktree)
 
+    wt_report = worktree_sub.add_parser(
+        "report",
+        help="dry-run sweep report: worktree counts and bytes by age and per agent",
+    )
+    wt_report.add_argument(
+        "--repo",
+        help="repository to report worktrees for (default: the org root)",
+    )
+    wt_report.add_argument("--json", action="store_true")
+    wt_report.set_defaults(func=cmd_worktree)
+
     wt_prune = worktree_sub.add_parser("prune", help="remove worktrees for finished, old messages")
     wt_prune.add_argument("--days", type=int, default=7)
     wt_prune.add_argument("--branch", action="store_true", help="also delete local branches")
@@ -11166,6 +11985,17 @@ def build_parser() -> argparse.ArgumentParser:
     branch_prune.add_argument(
         "--apply", action="store_true", help="delete instead of listing the plan"
     )
+    branch_stale = branch_sub.add_parser(
+        "stale",
+        help="audit remote origin heads and delete only proven-safe agent/* refs",
+    )
+    branch_stale.add_argument("--repo", help="repository path (default: the org root)")
+    branch_stale.add_argument("--remote", default=branch_hygiene.DEFAULT_REMOTE)
+    branch_stale.add_argument("--base", default=branch_hygiene.DEFAULT_BASE)
+    branch_stale.add_argument("--repo-slug", help="owner/name for the GitHub API (default: from origin)")
+    branch_stale.add_argument("--apply", action="store_true", help="delete instead of listing the plan")
+    branch_stale.add_argument("--json", action="store_true")
+    branch_stale.set_defaults(func=cmd_branch_stale)
 
     project = sub.add_parser("project", help="bootstrap a new project from a stack template")
     project_sub = project.add_subparsers(dest="project_command", required=True)
@@ -11213,6 +12043,28 @@ def build_parser() -> argparse.ArgumentParser:
     project_backfill.add_argument("--json", action="store_true")
     project_backfill.set_defaults(func=cmd_project)
 
+    project_retag = project_sub.add_parser(
+        "retag",
+        help="audited re-tag of named messages to one project (dry run unless --apply)",
+        description=(
+            "Move specific messages to one registered project, recording an audit "
+            "row per change and a DB snapshot before writing. Dry run by default; "
+            "--revert undoes the latest retag toward that project while the row "
+            "still carries it, and a hand edit after the retag wins."
+        ),
+    )
+    project_retag.add_argument("message_ids", nargs="+", help="message ids to re-tag")
+    project_retag.add_argument("--project", required=True, help="target project slug")
+    project_retag.add_argument(
+        "--reason", default="", help="why the rows are moved (recorded in the audit detail)"
+    )
+    project_retag.add_argument("--apply", action="store_true", help="write the new tags")
+    project_retag.add_argument(
+        "--revert", action="store_true", help="undo the latest retag toward this project"
+    )
+    project_retag.add_argument("--json", action="store_true")
+    project_retag.set_defaults(func=cmd_project)
+
     memory = sub.add_parser("memory", help="search and write agent memory")
     memory_sub = memory.add_subparsers(dest="memory_command", required=True)
 
@@ -11222,7 +12074,7 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--scope", default="auto", choices=["auto", "agent", "shared"])
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--json", action="store_true")
-    concise.add_flag(search)
+    concise.add_flag(search, verb="memory search")
     search.set_defaults(func=cmd_memory)
 
     write = memory_sub.add_parser("write", help="write a durable fact")
@@ -11242,6 +12094,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     write.set_defaults(func=cmd_memory)
 
+    forget = memory_sub.add_parser(
+        "forget", help="retract a fact from the DB and facts.md mirrors"
+    )
+    forget.add_argument("--key", required=True)
+    forget.add_argument("--agent", default=os.environ.get("AGENTS_AGENT", "main"))
+    forget.add_argument("--scope", default="auto", choices=["auto", "agent", "shared"])
+    forget.add_argument("--json", action="store_true")
+    forget.set_defaults(func=cmd_memory)
+
     note = memory_sub.add_parser("note", help="append to today's journal")
     note.add_argument("text", nargs="+")
     note.add_argument("--agent", default=os.environ.get("AGENTS_AGENT", "main"))
@@ -11256,7 +12117,7 @@ def build_parser() -> argparse.ArgumentParser:
     keys.add_argument("--agent", default=os.environ.get("AGENTS_AGENT", "main"))
     keys.add_argument("--limit", type=int, default=60)
     keys.add_argument("--json", action="store_true")
-    concise.add_flag(keys)
+    concise.add_flag(keys, verb="memory keys")
     keys.set_defaults(func=cmd_memory)
 
     page = memory_sub.add_parser("page", help="print one full fact by key")
@@ -11295,8 +12156,49 @@ def build_parser() -> argparse.ArgumentParser:
     pr_has.add_argument("--project")
     pr_has.add_argument("--lead")
     pr_has.add_argument("--repo", help="owner/name")
+    pr_has.add_argument(
+        "--skip-queued",
+        action="store_true",
+        help=(
+            "with --lead, exit 1 while that lead already has a queued, claimed "
+            "or running PR triage task (tick or PR-event) for this site"
+        ),
+    )
     pr_has.add_argument("--json", action="store_true")
     pr_has.set_defaults(func=cmd_pr)
+    pr_event = pr_sub.add_parser(
+        "event",
+        aliases=["submitted"],
+        help=(
+            "handle a PR submission event (opened/reopened/synchronize/"
+            "ready_for_review) and enqueue pm triage promptly"
+        ),
+        description=(
+            "Start the next merge-process step promptly instead of waiting "
+            "up to 20m for the sched_pr_triage tick. Dedupes against an "
+            "in-flight or recent triage task for the same PR/project. Merge "
+            "policy is unchanged: pm still evaluates readiness with "
+            "'agentsctl pr status --project <slug> --json' and merges only "
+            "what policy allows."
+        ),
+    )
+    pr_event.add_argument(
+        "--payload-file",
+        help="GitHub pull_request webhook JSON, or {project, pr, action, sha, repo, url, title}",
+    )
+    pr_event.add_argument("--project")
+    pr_event.add_argument("--pr", "--number", dest="number", type=int)
+    pr_event.add_argument(
+        "--action", help="opened, reopened, synchronize or ready_for_review"
+    )
+    pr_event.add_argument("--sha", help="PR head commit sha")
+    pr_event.add_argument("--repo", help="owner/name")
+    pr_event.add_argument("--url", help="PR html URL")
+    pr_event.add_argument("--title")
+    pr_event.add_argument("--event", dest="github_event", help="GitHub event name (default pull_request)")
+    pr_event.add_argument("--delivery-id", help="X-GitHub-Delivery id for idempotent replays")
+    pr_event.add_argument("--json", action="store_true")
+    pr_event.set_defaults(func=cmd_pr)
     pr_status = pr_sub.add_parser(
         "status",
         help="list PRs and evaluate merge readiness",
@@ -11321,7 +12223,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="re-query merged org-tooling PRs instead of reusing the cached list",
     )
-    concise.add_flag(pr_status)
+    concise.add_flag(pr_status, verb="pr status")
     pr_status.set_defaults(func=cmd_pr)
     pr_overlap = pr_sub.add_parser(
         "overlap",

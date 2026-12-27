@@ -1,12 +1,13 @@
 """Delivered run limits: the caps that can stop a run are stated in the prompt.
 
 A job-mode child reads its prompt once on stdin and the runner closes the pipe
-immediately, so the ``session.warning`` notices for the turn budget and the loop
-guard never reach the model's context (``test_guard_notice_delivery`` pins that
-they are marked ``trace_only``). Stating both caps in the prompt is therefore
-the only notice a run actually receives. It is gated by
-``stop_policy.notice_in_prompt`` (default off) and stays in the volatile tail so
-the cache-stable prefix is unchanged (SI-052).
+immediately, so without in-band delivery the ``session.warning`` notices for the
+turn budget and the loop guard never reach the model's context
+(``test_guard_notice_delivery`` pins that default as ``trace_only``; with
+``stop_policy.in_band_notices`` the CLI postToolUse hook delivers them). Stating
+both caps in the prompt is still the earliest notice a run receives. It is
+gated by ``stop_policy.notice_in_prompt`` (default off) and stays in the
+volatile tail so the cache-stable prefix is unchanged (SI-052).
 
 Offline: no network, no model call.
 
@@ -82,6 +83,25 @@ class PromptsLimitsTests(unittest.TestCase):
             cwd=self.home,
             settings=settings,
             meta=meta,
+        )
+
+    def test_needs_input_contract_states_structured_recommendation(self) -> None:
+        prompt = self.build(self.settings())
+        flat = " ".join(prompt.split())
+        self.assertIn('"recommendation": "optional: advised answer when asking a human; omit if none"', flat)
+        self.assertIn(
+            "put one clearly identifiable question sentence per decision in `questions[]`",
+            flat,
+        )
+        self.assertIn("Put your advised answer in the optional `recommendation` string", flat)
+        self.assertIn("give alternatives only when they are genuinely different choices", flat)
+        self.assertIn(
+            "do not restate the same proposal across `questions`, `summary` and the body",
+            flat,
+        )
+        self.assertNotIn(
+            "State the decision, the options, and your recommendation in one line each",
+            flat,
         )
 
     def test_turn_budget_and_repeat_rule_are_stated(self) -> None:

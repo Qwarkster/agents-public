@@ -524,12 +524,15 @@ class UntaggedVerifyCwdTests(_RunHarness):
         self.assertTrue((declared / "verify-ran").is_file())
         self.assertFalse((self.home / "verify-ran").exists())
 
-    def test_untagged_project_repo_without_checkout_fails_before_agent(self) -> None:
+    def test_tagged_project_repo_without_checkout_fails_before_agent(self) -> None:
         self._write_org({"mode": "enforce"})
         self._with_project(path=str(self.home / "missing-checkout"))
         outcome, run, audits, prompts, _ = self._run(
             [done_result(verify="true")],
-            overrides={"body": "Fix example-org/UpstreamApp#212 in UpstreamApp"},
+            overrides={
+                "body": "Fix example-org/UpstreamApp#212 in UpstreamApp",
+                "project": "upstream-app",
+            },
         )
         self.assertEqual(outcome.status, "failed")
         self.assertEqual(prompts, [])

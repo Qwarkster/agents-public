@@ -132,6 +132,88 @@ class OutboxLoopbackTests(unittest.TestCase):
         with self.assertRaises(cli.ConfigError):
             self.cli(to=None)
 
+    def test_ping_resolves_configured_peer_name(self) -> None:
+        code, output = self.cli(to="office")
+        self.assertEqual(code, 0)
+        self.assertIn("queued loopback ping", output)
+        ping = self.conn.execute(
+            "SELECT * FROM outbox WHERE kind = 'loopback'"
+        ).fetchone()
+        self.assertEqual(ping["recipients"], PEER)
+        row = self.conn.execute(
+            "SELECT * FROM audit WHERE action = ?", (loopback.SENT_ACTION,)
+        ).fetchone()
+        detail = json.loads(row["detail_json"])
+        self.assertEqual(row["target"], PEER)
+        self.assertEqual(detail["peer"], PEER)
+
+    def test_ping_rejects_unknown_peer_name(self) -> None:
+        with self.assertRaises(cli.ConfigError):
+            self.cli(to="nowhere")
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0
+        )
+
+    def test_shipped_loopback_schedule_resolves_configured_peer(self) -> None:
+        shipped = Path(__file__).resolve().parents[2] / "system" / "config" / "schedules.json"
+        schedules = json.loads(shipped.read_text(encoding="utf-8"))
+        spec = next(
+            item
+            for item in schedules
+            if item.get("id") == "sched_ops_loopback_weekly"
+        )
+        self.assertIn("--to office", spec["body"])
+        self.assertNotIn("office@example.com", spec["body"])
+        code, _ = self.cli(to="office")
+        self.assertEqual(code, 0)
+        ping = self.conn.execute(
+            "SELECT * FROM outbox WHERE kind = 'loopback'"
+        ).fetchone()
+        self.assertEqual(ping["recipients"], PEER)
+
+    def test_stale_reporting_ignores_unconfigured_peer(self) -> None:
+        bogus = "office@example.com"
+        sent_at = db.iso_shift(-3 * 3600)
+        with db.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO audit(ts, actor, action, target, detail_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    sent_at,
+                    "outbox",
+                    loopback.SENT_ACTION,
+                    bogus,
+                    json.dumps(
+                        {"peer": bogus, "message_id": "<bogus@x>", "sent_at": sent_at}
+                    ),
+                ),
+            )
+        loopback.record_receipt(
+            self.conn,
+            peer=PEER,
+            message_id="<real-receipt@x>",
+            subject="[loopback] office ping ping_real",
+            received_at=db.iso(),
+        )
+        code, output = self.cli(loopback_command="status", json=True)
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertEqual([item["peer"] for item in payload["peers"]], [PEER])
+        self.assertTrue(payload["peers"][0]["healthy"])
+        raw = loopback.status(self.conn)["peers"]
+        self.assertEqual([item["peer"] for item in raw], [bogus, PEER])
+        self.assertTrue(raw[0]["stale"])
+        self.assertTrue(raw[1]["healthy"])
+        self.assertEqual(self.reports_to_main(), [])
+
+        code, output = self.status_cmd(json=True)
+        self.assertEqual(code, 0)
+        status = json.loads(output)
+        self.assertEqual(status["stale_loopback"], [])
+        self.assertEqual(
+            [item["peer"] for item in status["loopback"]["peers"]], [PEER]
+        )
+
     def test_receipt_recorded_only_for_ping_subject(self) -> None:
         self.assertIsNone(
             loopback.record_receipt(

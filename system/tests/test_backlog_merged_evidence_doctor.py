@@ -14,12 +14,12 @@ HEADER = "## Backlog\n\n| ID | Area | Item | Size | Status | Notes |\n|---|---|-
 
 EVIDENCE = HEADER + (
     "| SI-301 | tooling | pending merged claim | S | pending | PR #935 (branch agent/x, "
-    "head abc1234) squash-merged to main as 1c14d62 |\n"
-    "| SI-302 | tooling | ready merged claim | S | ready | PR #44 already landed |\n"
-    "| SI-303 | tooling | unmerged PR | S | pending | #15 under review |\n"
-    "| SI-304 | tooling | unrelated merged PR | S | pending | wave gating (pm sprint-2, PR #228) |\n"
-    "| SI-305 | tooling | unmerged unrelated PR | S | ready | wave gating (PR #229) |\n"
-    "| SI-306 | tooling | in progress still open | S | in_progress | PR #15 open |\n"
+    "head abc1234) squash-merged to main as 1c14d62; docs/behaviour-contract.md §6 |\n"
+    "| SI-302 | tooling | ready merged claim | S | ready | PR #44 already landed; docs/behaviour-contract.md §6 |\n"
+    "| SI-303 | tooling | unmerged PR | S | pending | #15 under review; docs/behaviour-contract.md §6 |\n"
+    "| SI-304 | tooling | unrelated merged PR | S | pending | wave gating (pm sprint-2, PR #228); docs/behaviour-contract.md §6 |\n"
+    "| SI-305 | tooling | unmerged unrelated PR | S | ready | wave gating (PR #229); docs/behaviour-contract.md §6 |\n"
+    "| SI-306 | tooling | in progress still open | S | in_progress | PR #15 open; docs/behaviour-contract.md §6 |\n"
 )
 
 

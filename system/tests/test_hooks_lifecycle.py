@@ -109,6 +109,47 @@ class RunStartHookTests(unittest.TestCase):
             self.assertEqual(row["schedule_headroom"]["remaining"], 1000)
             self.assertIn("headroom=", proc.stdout)
 
+    def test_schedule_store_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, out = Path(tmp) / "home", Path(tmp) / "out"
+            config = home / "system" / "config"
+            config.mkdir(parents=True)
+            (config / "org.json").write_text(
+                json.dumps({"schedules": []}), encoding="utf-8"
+            )
+            (config / "schedules.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "sched_tick",
+                            "guard": "./agentsctl metrics budget --schedule sched_tick "
+                            "--max-tokens 1000 --days 7",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (home / "runtime" / "db").mkdir(parents=True)
+            conn = db.connect(home / "runtime" / "db" / "agents.sqlite")
+            db.init_db(conn)
+            conn.execute(
+                "INSERT INTO schedules(id, agent, spec_json, enabled, updated_at)"
+                " VALUES ('sched_tick', 'main', '{}', 1, '2026-11-29T00:00:00Z')"
+            )
+            conn.commit()
+            conn.close()
+            proc = _run_hook(
+                RUN_START,
+                {"agent": "main", "run_id": "run_s", "schedule_id": "sched_tick"},
+                home,
+                out,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            row = _rows(out)[0]
+            self.assertEqual(row["schedule_headroom"]["schedule"], "sched_tick")
+            self.assertEqual(row["schedule_headroom"]["cap"], 1000)
+            self.assertEqual(row["schedule_headroom"]["remaining"], 1000)
+
     def test_unscheduled_run_records_no_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home, out = Path(tmp) / "home", Path(tmp) / "out"

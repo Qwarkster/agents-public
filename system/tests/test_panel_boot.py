@@ -7,6 +7,7 @@ on "loading…" while the 401 banner (which needs a fetch to happen) never
 appeared. This test boots the whole inline script in a DOM shim and requires
 the first panel requests to actually fire.
 """
+import json
 import shutil
 import subprocess
 import unittest
@@ -29,6 +30,29 @@ class PanelBootTests(unittest.TestCase):
         self.assertEqual(
             proc.returncode, 0,
             "panel boot failed:\n" + (proc.stderr or proc.stdout),
+        )
+        self.assertIn("BOOT OK", proc.stdout)
+
+    def test_seeded_project_dashboard_boots_and_fetches_project_scoped_data(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        seed = json.dumps({
+            "rev": 8, "workspace": "w1",
+            "order": ["projects", "project-dash:agents"],
+            "placement": {"projects": "w1", "project-dash:agents": "w1"},
+            "boxes": ["box1"],
+            "boxPlacement": {"box1": "w1"},
+            "boxParent": {"projects": "box1", "project-dash:agents": "box1"},
+            "hiddenWs": {"w1": {}, "w2": {}, "w3": {}, "w4": {}},
+        })
+        proc = subprocess.run(
+            [node, str(HARNESS), str(INDEX), seed],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            "seeded panel boot failed:\n" + (proc.stderr or proc.stdout),
         )
         self.assertIn("BOOT OK", proc.stdout)
 

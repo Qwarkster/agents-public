@@ -7,6 +7,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/user/projects/agents
+# Pin the org root: the tick script's fallback is a scrubbed placeholder path.
+Environment=AGENTS_HOME=%h/projects/agents
 ExecStart=%h/.local/bin/agents-update-tick
 # The tick is a host-side check: no agent run, no worker slot. It logs to
 # ~/.local/state/agents-update/tick.log (bounded, rotated at 256 KiB).

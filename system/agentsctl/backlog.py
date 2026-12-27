@@ -27,6 +27,14 @@ from . import concise
 
 BACKLOG_RELPATH = Path("org") / "SELF-IMPROVEMENT.md"
 STATES = ("ready", "pending", "in_progress", "gated", "blocked", "done", "dropped")
+# Human directive 2026-12-20 (msg_17978021467096c23b5): keep at least 25
+# designed (ready) rows; the guard audits the floor while the freeze is lifted.
+READY_FLOOR = 25
+CONTRACT_DOC = "docs/behaviour-contract.md"
+_CONTRACT_CITATION = re.compile(
+    r"(?:docs/)?behaviour-contract\.md\s*\(?\s*(?:§\s*|section\s+|sec\.?\s*|#\s*)(\d+(?:\.\d+)*)",
+    re.IGNORECASE,
+)
 WRITABLE_STATES = ("pending", "in_progress", "done", "blocked")
 SECTION = "## Backlog"
 _SEPARATOR = re.compile(r"^\|[\s:|-]+\|$")
@@ -208,6 +216,33 @@ def next_ready(items: list[dict]) -> dict | None:
         if item["state"] == "ready":
             return item
     return None
+
+
+def contract_citation(item: dict) -> str | None:
+    """The ``docs/behaviour-contract.md`` section an SI row cites, if any.
+
+    The section reference must appear in the Item or Notes cell, e.g.
+    ``docs/behaviour-contract.md §6`` or ``behaviour-contract.md section 8``.
+    A bare filename with no section number does not count.
+    """
+    for key in ("item", "notes"):
+        match = _CONTRACT_CITATION.search(str(item.get(key) or ""))
+        if match:
+            return f"{CONTRACT_DOC} §{match.group(1)}"
+    return None
+
+
+def has_contract_citation(item: dict) -> bool:
+    return contract_citation(item) is not None
+
+
+def uncited_contract(items: list[dict]) -> list[dict]:
+    """Open rows (not done/dropped) that do not cite a contract section."""
+    return [
+        item
+        for item in items
+        if item["state"] not in ("done", "dropped") and not has_contract_citation(item)
+    ]
 
 
 _PR_REF = re.compile(r"(?:PR\s*#?\s*|#)(\d+)\b", re.IGNORECASE)
@@ -511,6 +546,25 @@ def _verify_findings(items: list[dict], home: Path) -> list[dict]:
     return findings
 
 
+def _contract_findings(items: list[dict]) -> list[dict]:
+    findings: list[dict] = []
+    for item in uncited_contract(items):
+        findings.append(
+            {
+                "kind": "missing_contract_citation",
+                "id": item["id"],
+                "state": item["state"],
+                "item": item["item"],
+                "notes": item["notes"],
+                "message": (
+                    f"{item['id']} does not cite a {CONTRACT_DOC} section in Item or "
+                    f"Notes - add e.g. '{CONTRACT_DOC} §6'"
+                ),
+            }
+        )
+    return findings
+
+
 def doctor(items: list[dict], resolve, today=None, home: Path | None = None) -> dict:
     """Report backlog drift without writing anything.
 
@@ -539,6 +593,10 @@ def doctor(items: list[dict], resolve, today=None, home: Path | None = None) -> 
     root; cwd when omitted) is reported, so a row cannot be scheduled with a
     test that does not exist yet. Rows without a unittest Verify command are
     not checked.
+
+    Every open row (not ``done``/``dropped``) must cite a
+    ``docs/behaviour-contract.md`` section in its Item or Notes cell; an
+    uncited row is reported as ``missing_contract_citation``.
     """
     cutoff = _as_date(today)
     findings: list[dict] = []
@@ -586,6 +644,7 @@ def doctor(items: list[dict], resolve, today=None, home: Path | None = None) -> 
         )
     findings.extend(_duplicate_findings(items))
     findings.extend(_verify_findings(items, Path(home) if home is not None else Path.cwd()))
+    findings.extend(_contract_findings(items))
     return {"findings": findings, "unchecked": unchecked}
 
 
@@ -767,6 +826,11 @@ def add_item(
     missing = [column for column in values if column not in names]
     if missing:
         raise BacklogError(f"backlog table has no {', '.join(missing)} column(s)")
+    if not has_contract_citation({"item": values["item"], "notes": values["notes"]}):
+        raise BacklogError(
+            f"{item_id} must cite a {CONTRACT_DOC} section in the Item or Notes cell "
+            f"(e.g. '{CONTRACT_DOC} §6')"
+        )
 
     last = lines[last_table_at]
     if last.endswith("\r\n"):
@@ -778,6 +842,124 @@ def add_item(
     row = "| " + " | ".join(values.get(name, "") for name in names) + " |"
     lines.insert(last_table_at + 1, row + ending)
     return "".join(lines)
+
+
+# Track 0 org.json usage audit (option C, msg_17979008016207e7298):
+# every top-level key of system/config/org.json is classified as ``read`` (a
+# code path consumes it, with the files that name it), ``unread`` (no consumer:
+# delete in Track 1) or ``local_override`` (a host-local AGENTS_ORG_CONFIG
+# value replaces or disables it; documented, not deleted). The audit is static
+# and read-only: it never edits org.json.
+ORG_CONFIG_CALLERS = {
+    "web": "agentsctl web (deploy.web_bind, Systemd unit template) + restart against the panel",
+    "outbox": "outbox.web_ui_recipients (outbox.py:121) — recipients for `--to web`",
+    "workspace": "workspace.extra_dirs grants (runner.resolve_extra_dirs, checkout_guard.py:274)",
+    "disk": "diskmon.load_config (diskmon.py:105) + `agentsctl disk` thresholds",
+    "hooks": "agentsctl hook runner (hooks.py:984 HookRunner fires message.start/tool.pre/tool.post/tool.fail/run.end)",
+    "tool_guards": "system/hooks/guard-tool.py:392 `_load_rules` (every tool.pre decision)",
+    "stop_policy": "stop_policy.config_for (stop_policy.py:111, supervisor.py:115, turn_budget_preflight.py:128)",
+    "deviation": "config.py:1823-1840 + deviation.py:2215 (deviation workflow max_reopens)",
+    "limits": "context budget, per-verb caps, WIP checkpoints, prompt limits (prompts.py, runner.py, selfcheck.py, task_budget.py)",
+    "spend": "metrics.configure_peak_window / peak-window deferral (cli.py:8742, cli.py:8969, metrics.py:222) + cache_hit_warn_delta_pp",
+    "provider_lanes": "Org.load consent allowlist (config.py:1438-1467); providers.py names it",
+    "agents": "Org.load AgentConfig map (config.py:1339-1388) — every run, prompt, guard uses agents.<name>",
+    "projects": "Org.load ProjectConfig map + project-scoped inbox/dispatch (config.py:1600-1625, project.py)",
+    "locations": "location.load + scheduler site windows (scheduler.py:224, routing.py, supervisor.py:472, config.py:1911)",
+    "schedules": "schedule_store.load_schedules (system/config/schedules.json, legacy inline fallback) + scheduler.seed/fire_due (scheduler.py:295, 417) + `agentsctl schedules` + web backlog",
+    "prompt": "prompts.build_prompt memory/journal/notes/skills/repo-map budgets (prompts.py:114-280)",
+    "memory": "memory.py human_answers/journals + prompts.py:3067 + supervisor.py:709 (journal_digest_days)",
+    "retention": "gc.load_policy (gc.py:66-85)",
+    "policies": "result_guard.verify_policy (result_guard.py:112), delegation_budget.py:54, chain_guard.py:65",
+    "external_callers": "ingress.validate_registry (ingress.py:129) + external ingress auth",
+    "sendwork": "preflight.review_claim/review_trigger (preflight.py:305,323) + low_power (low_power.py:51)",
+    "pr_events": "pr_events.is_enabled/dedupe_seconds/handle_event (pr_events.py:65,84) + Org.pr_events (config.py:1355,1958,2082) + web webhook dispatch (web.py:736,1646-1672)",
+}
+
+ORG_CONFIG_CONSUMERS = dict(ORG_CONFIG_CALLERS)
+
+# Keys whose values a host-local ``AGENTS_ORG_CONFIG`` file replaces or turns
+# off instead of using the shipped value (system/config/README.md "Site registry
+# override"); the audit reports them as ``local_override`` so the rewrite does
+# not delete a shipped default that a site overrides.
+ORG_CONFIG_LOCAL_OVERRIDES = {
+    "schedules": "the schedule store (system/config/schedules.json or the sibling of AGENTS_ORG_CONFIG, or AGENTS_SCHEDULES_CONFIG) replaces the whole schedules list; office disables sched_self_improvement there (legacy inline overlay still loads)",
+    "projects": "office replaces the project list in ~/.config/agents/org.office.json (agents-local, upstream-app, showcase-local), no merge",
+    "agents": "office overlay replaces the agents block (org/ROSTER.md:36)",
+}
+
+# Top-level keys the loader reads with no fallback default: a missing (or
+# wrong-typed) key refuses to load instead of defaulting. The audit lists them
+# as ``read_with_no_default``; defaults in the config with no reader are the
+# ``unread`` rows and are listed as ``defaults_with_no_reader``.
+ORG_CONFIG_READ_WITHOUT_DEFAULT = {
+    "agents": "Org.load requires a non-empty object; missing raises ConfigError",
+}
+
+
+def org_config_audit(config: dict, *, consumers: dict | None = None, overrides: dict | None = None) -> dict:
+    """Classify every top-level ``org.json`` key as read / unread / local_override.
+
+    Zero unclassified keys is the Track 0 acceptance measure. Unknown keys are
+    reported as ``unread`` (no consumer) so a new key added during the rewrite
+    fails the audit visibly instead of slipping through: the audit is a guard on
+    the freeze, not a report of intent. ``read_with_no_default`` names the keys
+    the loader reads without a fallback default and ``defaults_with_no_reader``
+    lists shipped defaults with no reader.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("org.json must be a JSON object")
+    consumers = ORG_CONFIG_CONSUMERS if consumers is None else consumers
+    overrides = ORG_CONFIG_LOCAL_OVERRIDES if overrides is None else overrides
+    rows: list[dict] = []
+    for key in config:
+        if key in overrides:
+            rows.append(
+                {
+                    "key": key,
+                    "class": "local_override",
+                    "caller": overrides[key],
+                }
+            )
+        elif key in consumers:
+            rows.append(
+                {
+                    "key": key,
+                    "class": "read",
+                    "caller": consumers[key],
+                }
+            )
+        else:
+            rows.append({"key": key, "class": "unread", "caller": "no consumer: delete in Track 1"})
+    counts = {"read": 0, "unread": 0, "local_override": 0}
+    for row in rows:
+        counts[row["class"]] += 1
+    return {
+        "ok": counts["unread"] == 0,
+        "counts": counts,
+        "unread": counts["unread"],
+        "read_with_no_default": sorted(ORG_CONFIG_READ_WITHOUT_DEFAULT),
+        "defaults_with_no_reader": [
+            row["key"] for row in rows if row["class"] == "unread"
+        ],
+        "keys": rows,
+        "total": len(rows),
+    }
+
+
+def render_org_config_audit(report: dict) -> str:
+    lines = []
+    for row in report["keys"]:
+        lines.append(f"{row['key']:18} {row['class']:14} {row['caller']}")
+    lines.append("")
+    lines.append(
+        f"read={report['counts']['read']} unread={report['counts']['unread']} "
+        f"local_override={report['counts']['local_override']}"
+    )
+    no_default = report.get("read_with_no_default") or []
+    no_reader = report.get("defaults_with_no_reader") or []
+    lines.append("read with no default: " + (", ".join(no_default) or "(none)"))
+    lines.append("defaults with no reader: " + (", ".join(no_reader) or "(none)"))
+    return "\n".join(lines)
 
 
 def _concise_notes(notes: str, limit: int = 40) -> str:

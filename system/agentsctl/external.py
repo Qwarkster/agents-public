@@ -786,7 +786,8 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
 
     Deterministic for a given database state: every timestamp comes from a
     stored row, never from "now", so a poll and a callback serialize to the same
-    bytes. Run ``result_json`` supplies status/summary/artifacts/questions.
+    bytes. Run ``result_json`` supplies status/summary/artifacts/questions and
+    the optional recommendation.
     """
     row = conn.execute("SELECT * FROM messages WHERE id = ?", (task_id,)).fetchone()
     if row is None:
@@ -802,6 +803,7 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
     summary = str(run_payload.get("summary") or "").strip()
     artifacts = _artifact_list(run_payload.get("artifacts"))
     questions = _question_list(run_payload.get("questions"))
+    recommendation = str(run_payload.get("recommendation") or "").strip()
     detail = str(row["last_error"] or "").strip()
     if row["state"] == "cancelled":
         detail = detail or str(row["cancel_reason"] or "")
@@ -830,6 +832,8 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
             "branch": row["branch"] or run_payload.get("branch"),
             "pr": _pr_number(run_payload, artifacts),
         }
+        if recommendation:
+            result_block["recommendation"] = recommendation
 
     failure = _failure_block(state, refs, detail)
     question = None
@@ -854,6 +858,7 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
         "summary": summary,
         "artifacts": artifacts,
         "questions": questions,
+        **({"recommendation": recommendation} if recommendation else {}),
         "result": result_block,
         "failure": failure,
         "question": question,

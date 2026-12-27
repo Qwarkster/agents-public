@@ -248,7 +248,7 @@ class DockBandResolutionTests(unittest.TestCase):
             "  reloaded: dock.order.slice(0, 6),\n"
             "}));\n"
         )
-        out = subprocess.run([NODE, "-e", js], capture_output=True, text=True,
+        out = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True,
                              timeout=30)
         if out.returncode != 0:
             raise AssertionError(out.stderr)

@@ -20,7 +20,7 @@ DOC = """# Self-improvement loop
 
 | Piece | Where | Cadence |
 |---|---|---|
-| Tick | `system/config/org.json` → `sched_self_improvement` (`agent: main`, `every: {every}`) | every {hours} hours (home only) |
+| Tick | `system/config/org.json` → `sched_self_improvement` (`agent: main`, `every: {every}`) | every {minutes} minutes (home only) |
 | Guard | `./agentsctl work has-work --agent main && ./agentsctl metrics budget --schedule sched_self_improvement --max-tokens {cap} --days 7 --warn-at 0.8 --override-tokens {override} --escalate` | tick is skipped while `main` is busy |
 """
 
@@ -42,14 +42,14 @@ class DocDriftTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _doc(self, every: str = "2h", hours: int = 2, cap: int = 250_000_000,
+    def _doc(self, every: str = "15m", minutes: int = 15, cap: int = 250_000_000,
              override: int = 250_000_000) -> None:
         (self.home / "org" / "SELF-IMPROVEMENT.md").write_text(
-            DOC.format(every=every, hours=hours, cap=cap, override=override),
+            DOC.format(every=every, minutes=minutes, cap=cap, override=override),
             encoding="utf-8",
         )
 
-    def _config(self, *, every: str = "2h", cap: int = 250_000_000,
+    def _config(self, *, every: str = "15m", cap: int = 250_000_000,
                 override: int = 250_000_000, guard: bool = True,
                 enabled: bool = True) -> None:
         schedule: dict = {"id": "sched_self_improvement", "agent": "main", "enabled": enabled}
@@ -66,7 +66,7 @@ class DocDriftTests(unittest.TestCase):
         self._config()
         check = selfcheck._check_doc_drift(self.settings)
         self.assertTrue(check["ok"])
-        self.assertIn("every 2h", check["detail"])
+        self.assertIn("every 15m", check["detail"])
         self.assertIn("--max-tokens 250000000", check["detail"])
 
     def test_cap_mismatch_names_line_and_both_values(self) -> None:
@@ -79,20 +79,27 @@ class DocDriftTests(unittest.TestCase):
         self.assertIn("registry 250000000", check["detail"])
 
     def test_cadence_mismatch_fails(self) -> None:
-        self._doc(every="4h", hours=4)
-        self._config(every="2h")
+        self._doc(every="30m", minutes=30)
+        self._config(every="15m")
         check = selfcheck._check_doc_drift(self.settings)
         self.assertIs(check["ok"], False)
         self.assertIn("line 5", check["detail"])
-        self.assertIn("4h", check["detail"])
-        self.assertIn("registry every 2h", check["detail"])
+        self.assertIn("30m", check["detail"])
+        self.assertIn("registry every 15m", check["detail"])
+
+    def test_non_15m_cadence_fails_even_when_doc_matches(self) -> None:
+        self._doc(every="2h", minutes=120)
+        self._config(every="2h")
+        check = selfcheck._check_doc_drift(self.settings)
+        self.assertIs(check["ok"], False)
+        self.assertIn("registry every 2h != required every 15m", check["detail"])
 
     def test_missing_optional_guard_key_does_not_crash(self) -> None:
         self._doc()
         self._config(guard=False)
         check = selfcheck._check_doc_drift(self.settings)
         self.assertTrue(check["ok"])
-        self.assertIn("every 2h", check["detail"])
+        self.assertIn("every 15m", check["detail"])
 
     def test_missing_every_key_does_not_crash(self) -> None:
         self._doc()
@@ -104,8 +111,8 @@ class DocDriftTests(unittest.TestCase):
     def test_disabled_schedule_skips_instead_of_failing(self) -> None:
         # Office disables the home-owned tick but keeps every: 4h in its registry;
         # the doc documents the enabled site's 2h, which must not be called drift.
-        self._doc(every="2h", hours=2)
-        self._config(every="4h", enabled=False)
+        self._doc(every="15m", minutes=15)
+        self._config(every="1h", enabled=False)
         check = selfcheck._check_doc_drift(self.settings)
         self.assertIsNone(check["ok"])
         self.assertIn("disabled", check["detail"])
@@ -124,6 +131,26 @@ class DocDriftTests(unittest.TestCase):
         check = selfcheck._check_doc_drift(self.settings)
         self.assertIsNone(check["ok"])
         self.assertIn("skipped", check["detail"])
+
+    def test_schedule_store_is_read_for_doc_drift(self) -> None:
+        self._doc()
+        schedule = {
+            "id": "sched_self_improvement",
+            "agent": "main",
+            "enabled": True,
+            "every": "15m",
+            "guard": GUARD.format(cap=250_000_000, override=250_000_000),
+        }
+        (self.home / "system" / "config" / "org.json").write_text(
+            json.dumps({"schedules": []}), encoding="utf-8"
+        )
+        (self.home / "system" / "config" / "schedules.json").write_text(
+            json.dumps([schedule]), encoding="utf-8"
+        )
+        check = selfcheck._check_doc_drift(self.settings)
+        self.assertTrue(check["ok"])
+        self.assertIn("every 15m", check["detail"])
+        self.assertIn("--max-tokens 250000000", check["detail"])
 
 
 if __name__ == "__main__":

@@ -167,6 +167,32 @@ class WiringTests(unittest.TestCase):
         steps = [entry["step"] for entry in trace.read_trace(self.root / "runtime", "run_lint")]
         self.assertIn("hook.tool.post.lint", steps)
 
+    def test_in_band_lint_feedback_queues_notice_file(self) -> None:
+        lint = self._lint("print('diag one')\n")
+        hook_runner = hooks.HookRunner({}, self.trace, post_edit_lint=lint)
+        pending: dict[str, dict] = {}
+        hooks.remember_edit_target(_start(path="pkg/mod.py"), {}, pending)
+        notice_dir = self.root / "out" / "notices"
+        feedback = runner._post_edit_feedback(
+            hook_runner,
+            _complete(),
+            {},
+            None,
+            pending,
+            cwd=str(self.root),
+            db_path=None,
+            run_id="run_lint",
+            notice_dir=notice_dir,
+            delivery="steer",
+        )
+        self.assertIsNotNone(feedback)
+        self.assertEqual(feedback["data"]["delivery"], "steer")
+        files = list(notice_dir.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        doc = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(doc["actor"], "post_edit_lint")
+        self.assertIn("pkg/mod.py", doc["text"])
+
     def test_read_only_tool_spawns_nothing(self) -> None:
         lint = self._lint("print('never')\n")
         with mock.patch.object(hooks.subprocess, "Popen") as popen:

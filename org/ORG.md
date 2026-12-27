@@ -102,10 +102,24 @@ Rules:
 
 ## Memory
 
+- `agents/<name>/memory/` — durable memory only: `facts.md`, `human_answers.json`,
+  `state.json`, `journal/YYYY-MM-DD.md` and `briefs/`. The parsed
+  `facts.md.parsed.json` cache lives under `runtime/cache/memory/`. Scratch
+  patches, completion emails, reports, evidence and deploy outputs belong in
+  `agents/<agent>/artifacts/` or `runtime/artifacts/`.
 - `agents/<name>/memory/journal/` — append-only, written by the supervisor after each run.
 - `agents/<name>/memory/facts.md` — durable, curated facts for that agent.
 - `shared/memory/` — org-wide facts and decisions, readable by everyone.
 - Memory is evidence, not truth: record where it came from and when.
+- **Durable facts only (2026-12-23):** `memory write` and `result.memories` hold
+  durable facts, conventions, decisions and gotchas only. Standups, triage ticks, run
+  outcomes, healthy checks and dated status belong in the journal or result, never in
+  a fact. Timestamped status keys (`standup`, `triage`, `tick`, `self-improvement`)
+  require `expires_at`/`--ttl-days`: default TTL 90 days from `updated_at` per
+  office `org.memory-policy`. Non-status dated keys stay durable, and durable
+  `decision.*`/`policy.*`/conventions carry no expiry. Rules and cleanup plan:
+  [`org/WORKFLOWS.md`](WORKFLOWS.md) § *Memory hygiene* and
+  `docs/memory-cleanup-plan-2026-12-23.md`.
 
 ## Escalation
 

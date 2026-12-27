@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import db
+from . import db, stop_policy
 from .runlog import StdoutMirror
 
 
@@ -28,8 +28,25 @@ class AcpTimeout(AcpError):
     """The agent did not answer in time."""
 
 
-def map_update(update: dict) -> dict | None:
-    """Normalize an ACP session/update into our event vocabulary."""
+MAX_REMEMBERED_TOOL_NAMES = 512
+
+
+def _remember_tool_name(tool_names: dict[str, str], call_id, name: str) -> None:
+    key = str(call_id)
+    tool_names.pop(key, None)
+    tool_names[key] = str(name)
+    while len(tool_names) > MAX_REMEMBERED_TOOL_NAMES:
+        tool_names.pop(next(iter(tool_names)), None)
+
+
+def map_update(update: dict, tool_names: dict[str, str] | None = None) -> dict | None:
+    """Normalize an ACP session/update into our event vocabulary.
+
+    ``tool_names`` is the session's ``toolCallId -> toolName`` map: starts
+    record their name there and completions inherit it when the completion
+    update itself carries no title/kind (e.g. resumed mid-call). Completions
+    omit ``toolName`` when no name was ever seen.
+    """
     kind = update.get("sessionUpdate")
     if kind == "agent_message_chunk":
         content = update.get("content")
@@ -40,12 +57,16 @@ def map_update(update: dict) -> dict | None:
         text = content.get("text", "") if isinstance(content, dict) else ""
         return {"type": "assistant.thought_delta", "data": {"content": text}} if text else None
     if kind == "tool_call":
+        call_id = update.get("toolCallId")
+        name = update.get("title") or update.get("kind") or "tool"
+        if tool_names is not None and call_id is not None:
+            _remember_tool_name(tool_names, call_id, name)
         return {
             "type": "tool.execution_start",
             "data": {
-                "toolName": update.get("title") or update.get("kind") or "tool",
+                "toolName": name,
                 "arguments": update.get("rawInput") or {},
-                "toolCallId": update.get("toolCallId"),
+                "toolCallId": call_id,
             },
         }
     if kind == "tool_call_update":
@@ -59,19 +80,57 @@ def map_update(update: dict) -> dict | None:
             block = part.get("content")
             if isinstance(block, dict) and isinstance(block.get("text"), str):
                 text += block["text"]
-        return {
-            "type": "tool.execution_complete",
-            "data": {
-                "success": status == "completed",
-                "result": {"content": text[:8000]},
-                "toolCallId": update.get("toolCallId"),
-            },
+        call_id = update.get("toolCallId")
+        name = None
+        if tool_names is not None and call_id is not None:
+            name = tool_names.get(str(call_id))
+        if not name:
+            name = update.get("title") or update.get("kind")
+        data = {
+            "success": status == "completed",
+            "result": {"content": text[:8000]},
+            "toolCallId": call_id,
         }
+        if name:
+            data["toolName"] = str(name)
+        return {"type": "tool.execution_complete", "data": data}
     if kind == "plan":
         return {"type": "session.plan", "data": {"entries": update.get("entries") or []}}
     if kind == "available_commands_update":
         return None
     return {"type": "session.update", "data": update}
+
+
+class ThoughtAggregator:
+    """Coalesce consecutive ``assistant.thought_delta`` events into one.
+
+    The client already renders consecutive chunks as one thinking block; doing
+    it here keeps the transcript from paying one JSON line per streamed chunk.
+    Event order is preserved: any non-thought event flushes buffered text
+    first, and the session flushes when a request response (turn end) arrives.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+
+    def push(self, event: dict) -> list[dict]:
+        if event.get("type") == "assistant.thought_delta":
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+            text = str(data.get("content") or "")
+            if text:
+                self._parts.append(text)
+            return []
+        return [*self.flush(), event]
+
+    def flush(self) -> list[dict]:
+        if not self._parts:
+            return []
+        content = "".join(self._parts)
+        self._parts.clear()
+        return [{"type": "assistant.thought_delta", "data": {"content": content}}]
+
+    def clear(self) -> None:
+        self._parts.clear()
 
 
 class AcpSession:
@@ -108,6 +167,9 @@ class AcpSession:
         self._reader: threading.Thread | None = None
         self._closed = False
         self._buffer: list[str] = []
+        self._tool_names: dict[str, str] = {}
+        self._thoughts = ThoughtAggregator()
+        self._event_lock = threading.RLock()
 
     # -- lifecycle -------------------------------------------------------
     def start(self) -> None:
@@ -189,6 +251,7 @@ class AcpSession:
                     pass
         if self._stderr_reader is not None:
             self._stderr_reader.join(timeout=5)
+        self.flush_pending_events()
         if self._log is not None:
             # A capped mirror would otherwise leave the run log ending at the
             # cap point instead of the run's last event (see runlog.StdoutMirror).
@@ -228,31 +291,60 @@ class AcpSession:
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
-                self.on_event({"type": "raw", "data": {"text": line[:2000]}})
+                self._dispatch({"type": "raw", "data": {"text": line[:2000]}})
                 continue
             if "method" in message:
                 try:
                     self._handle_method(message)
                 except Exception as exc:  # never kill the reader
-                    self.on_event({"type": "session.warning", "data": {"message": f"acp handler: {exc}"}})
+                    self._dispatch(
+                        {"type": "session.warning", "data": {"message": f"acp handler: {exc}"}}
+                    )
             elif "id" in message:
-                with self._lock:
-                    slot = self._pending.pop(message["id"], None)
-                if slot is not None:
-                    slot["response"] = message
-                    slot["event"].set()
+                self._handle_response(message)
+
+    def _dispatch(self, event: dict) -> None:
+        with self._event_lock:
+            for item in self._thoughts.push(event):
+                self.on_event(item)
+
+    def _dispatch_update(self, update: dict) -> None:
+        with self._event_lock:
+            event = map_update(update, self._tool_names)
+            if event is not None:
+                for item in self._thoughts.push(event):
+                    self.on_event(item)
+
+    def flush_pending_events(self) -> None:
+        """Emit buffered thought text now (turn end, close)."""
+        with self._event_lock:
+            for item in self._thoughts.flush():
+                self.on_event(item)
+
+    def discard_pending_events(self) -> None:
+        """Drop buffered thought text when a pooled session changes hands."""
+        with self._event_lock:
+            self._thoughts.clear()
+
+    def _handle_response(self, message: dict) -> None:
+        # A response closes the request/turn; flush thought before releasing
+        # the caller so no chunk is left buffered past a turn boundary.
+        self.flush_pending_events()
+        with self._lock:
+            slot = self._pending.pop(message["id"], None)
+        if slot is not None:
+            slot["response"] = message
+            slot["event"].set()
 
     def _handle_method(self, message: dict) -> None:
         method = message.get("method")
         params = message.get("params") or {}
         if method == "session/update":
             update = params.get("update") or {}
-            event = map_update(update)
-            if event is not None:
-                self.on_event(event)
+            self._dispatch_update(update)
             return
         if method == "github.com/copilot/sessionEvent":
-            self.on_event({"type": "session.event", "data": params})
+            self._dispatch({"type": "session.event", "data": params})
             return
         request_id = message.get("id")
         if request_id is None:
@@ -279,7 +371,7 @@ class AcpSession:
                         break
                 if selected:
                     break
-        self.on_event(
+        self._dispatch(
             {
                 "type": "session.permission",
                 "data": {
@@ -333,6 +425,8 @@ class AcpSession:
         )
 
     def new_session(self, cwd: Path, timeout: float = 120.0) -> str:
+        with self._event_lock:
+            self._tool_names.clear()
         result = self.request("session/new", {"cwd": str(cwd), "mcpServers": []}, timeout=timeout)
         session_id = result.get("sessionId")
         if not session_id:
@@ -340,6 +434,10 @@ class AcpSession:
         return session_id
 
     def load_session(self, session_id: str, cwd: Path, timeout: float = 120.0) -> str:
+        # Clear before the request: a replayed session may re-announce its
+        # in-flight tool starts and populate the map again.
+        with self._event_lock:
+            self._tool_names.clear()
         result = self.request(
             "session/load", {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []}, timeout=timeout
         )
@@ -409,14 +507,13 @@ class EventSink:
             if db.is_ephemeral_event(event):
                 continue
             payload = db.event_payload(event)
-            data = event.get("data") if isinstance(event.get("data"), dict) else {}
             rows.append(
                 (
                     self.run_id,
                     seq,
                     str(event.get("ts") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
                     str(event.get("type") or "unknown"),
-                    data.get("agentId"),
+                    stop_policy.event_agent_id(event),
                     payload,
                 )
             )

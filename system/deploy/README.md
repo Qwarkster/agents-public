@@ -35,17 +35,23 @@ notification would be noise. Each host pulls on a timer instead: a
 
 Behaviour per tick:
 
-1. **Up to date** — one log line (`idle head=… branch=… origin/main=…`) and exit 0. No
+1. **Restart pending** — `runtime/restart.request` already exists: the tick logs
+   `idle restart-pending` and exits 0 without fetching, building, activating
+   another release or queueing a second restart. The supervisor has stopped new
+   dispatch and drains in-flight runs; a second activation would only move the
+   release under it.
+2. **Up to date** — one log line (`idle head=… branch=… origin/main=…`) and exit 0. No
    agent run, no mail, no memory write. If the activated release or the running
    build is behind HEAD, the tick repairs it (release + activation) before going idle.
-2. **Behind, fast-forward possible** — applies the merge, runs `init`/`doctor`/
+3. **Behind, fast-forward possible** — applies the merge, runs `init`/`doctor`/
    `status`/`metrics`, exports the merged commit into a release
    (`deploy release`), activates it (`deploy activate`), and queues a supervisor
-   restart plus the panel restart. The supervisor performs both between runs, so
-   no in-flight agent is killed. A fast-forward alone only moves the checkout;
-   the release step is what makes the supervisor import the new code. Hosts
-   without the Stage 2 release unit keep the old behaviour (systemd runs the
-   checkout) and log `release: skipped`.
+   restart plus the panel restart. The supervisor stops new dispatch immediately,
+   lets in-flight runs finish normally (or reach their handoff point), and consumes
+   the restart once none are active; it never SIGTERMs them to satisfy a time cap.
+   A fast-forward alone only moves the checkout; the release step is what makes
+   the supervisor import the new code. Hosts without the Stage 2 release unit keep
+   the old behaviour (systemd runs the checkout) and log `release: skipped`.
 3. **Cannot apply** — divergence, non-fast-forward, dirty tracked file outside
    agent memory, failed `init`/`doctor`, or no remote access: a task is enqueued
    to `ops` from `scheduler` with subject `[UPDATE] <host> agents-update failed:
@@ -53,7 +59,11 @@ Behaviour per tick:
    after a successful enqueue, so an alert that cannot be delivered retries on
    the next tick instead of silencing the failure. The same failure stays quiet
    until the fingerprint changes, a tick succeeds, or `AGENTS_TICK_REALERT_S`
-   (default 21600s / 6h) elapses. A `queued restart not observed` variant covers
+   (default 21600s / 6h) elapses. Each alert uses `update-fail-<fp>-<epoch>` as
+   its idempotency key: `agentsctl send` dedupes a repeated key even when the
+   earlier message was cancelled or already done, so the epoch suffix is what
+   lets a recurring failure re-alert as a new task instead of matching the old
+   message. A `queued restart not observed` variant covers
    "checkout moved but the running build did not" after a 90-minute grace window.
 4. **Panel false negative** — `agentsctl update` can report `agentsctl-web.service
    restart left pid …` although the panel is healthy. The tick verifies the unit
@@ -75,6 +85,36 @@ Pause it with `systemctl --user disable --now agentsctl-update.timer` (manual
 updates still work: `./agentsctl update`), and run one tick by hand with
 `systemctl --user start agentsctl-update.service` or `agents-update-tick` — both
 write the same log.
+
+### Restoring host GitHub credentials (fetch failure)
+
+Symptom: `~/.local/state/agents-update/tick.log` shows
+`update: git fetch --prune origin main failed: fatal: could not read Username for
+'https://github.com': No such device or address`, and the tick queues an
+`[UPDATE] <host> agents-update failed` task. The timer runs without a tty, so
+`./agentsctl update`'s HTTPS fetch needs a stored credential for the host user
+(`gh auth setup-git` writes the helper into `~/.gitconfig`). Setting `GH_TOKEN`
+only in a shell or in `copilot.env` does not reach
+`agentsctl-update.service`, which has no `EnvironmentFile`.
+
+This is a host/operator step, not an agent step: agent runs cannot open a
+browser or paste tokens, and tokens must never be committed, messaged or
+pasted into logs. On the host, as the user that owns the checkout:
+
+```bash
+gh auth status                         # confirm login; if logged out:
+gh auth login --web                    # or: gh auth login --with-token < token-file
+gh auth setup-git                      # configure credential.helper for https://github.com
+git -C /home/user/projects/agents fetch --prune origin main   # must not prompt
+systemctl --user start agentsctl-update.service               # optional: retry now
+tail -n 5 ~/.local/state/agents-update/tick.log               # expect idle/applied
+```
+
+Do not run the tick as an interactive `git` session with embedded credentials in
+the remote URL or `~/.git-credentials`; keep the credential in `gh` and let
+`gh auth setup-git` supply it. A successful tick logs `idle`/`applied` and
+removes `failure.fingerprint`, so the next real failure alerts fresh; the alert
+key's epoch suffix means a previously cancelled alert does not swallow it.
 
 ## Crash-loop watchdog (bounded rollback)
 
@@ -177,6 +217,13 @@ Run this **before** merging the config change: a lane whose binary is absent
 fails every run with `copilot binary not found`. Rollback is removing the
 `cli_version` key (config-only); the version directory is inert afterwards and
 can be deleted.
+
+Install prefixes under `runtime/cli` are pruned automatically by
+`./agentsctl prune` and the supervisor's daily retention cycle: the pinned
+version plus the newest `retention.cli_versions.keep_previous` installs (default
+3) stay, while agent-pinned versions are always kept (a warning is reported when
+one is older than the window). Check what would go with
+`./agentsctl prune --dry-run --json` (see the `cli_versions` block).
 
 ## Auditing a host that already exposes the panel
 
