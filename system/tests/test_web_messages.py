@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -652,6 +653,67 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(frame["run_id"], "run_stream")
         self.assertEqual(frame["turns"], 1)
         self.assertEqual(frame["usage"]["running_total"], 120)
+        self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
+
+    def test_event_stream_forwards_live_model_call_start(self) -> None:
+        # The Following panel's in-flight model-call spinner depends on
+        # model.call_start reaching the live follow SSE, not only the stored
+        # event history. Publish it after the stream is already open.
+        self.add("msg_call_live", state="running")
+        self._run("run_call_live", "msg_call_live", status="running", mode="job")
+        self._event("run_call_live", 1, "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+
+        def publish() -> None:
+            time.sleep(0.25)
+            writer = db.connect(self.settings.db_path)
+            try:
+                writer.execute(
+                    "INSERT INTO events (run_id, seq, ts, type, payload)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    ("run_call_live", 2, "2026-01-05T00:00:02Z", "model.call_start",
+                     json.dumps({"type": "model.call_start",
+                                 "data": {"turnId": "0", "model": "m"}})),
+                )
+                writer.execute(
+                    "INSERT INTO events (run_id, seq, ts, type, payload)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    ("run_call_live", 3, "2026-01-05T00:00:04Z", "model.call_finished",
+                     json.dumps({"type": "model.call_finished",
+                                 "data": {"turnId": "0", "outcome": "success"}})),
+                )
+                writer.commit()
+                time.sleep(0.4)
+                writer.execute(
+                    "UPDATE runs SET status = 'completed', ended_at = ? WHERE id = ?",
+                    ("2026-01-05T00:00:05Z", "run_call_live"),
+                )
+                writer.commit()
+            finally:
+                writer.close()
+
+        worker = threading.Thread(target=publish, daemon=True)
+        worker.start()
+        request = Request(
+            self.base + "/api/runs/run_call_live/stream?after=0",
+            headers={"X-Agents-Token": "panel-token"},
+        )
+        with self._opener.open(request, timeout=10) as response:
+            payload = response.read().decode("utf-8")
+        worker.join(timeout=5)
+        batches = [
+            json.loads(line.removeprefix("data: "))
+            for line in payload.splitlines()
+            if line.startswith("data: [")
+        ]
+        forwarded = [event for batch in batches for event in batch]
+        types = [event["type"] for event in forwarded]
+        self.assertIn("model.call_start", types)
+        start = next(event for event in forwarded
+                     if event["type"] == "model.call_start")
+        self.assertEqual(start["seq"], 2)
+        self.assertEqual(start["data"]["turnId"], "0")
+        self.assertIn("model.call_finished", types)
         self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
 
     def test_run_timing_exposes_api_wait_phases_and_tool_stats(self) -> None:

@@ -10349,6 +10349,244 @@ function allText(el) {
             self.assertIn(token, activity_css)
         self.assertIn("@media (max-width: 600px)", activity_css)
         self.assertNotRegex(activity_css, r"#[0-9a-fA-F]{3,6}")
+    def test_follow_model_call_placeholder_wiring_and_styles(self):
+        node = self._block("function eventNode", "function appendEvents")
+        self.assertIn('if (t === "model.call_start") {', node)
+        self.assertIn("return followModelCallStartNode(ev);", node)
+        self.assertIn("followNoteModelCall(ev);", self.html)
+        self.assertIn('row.setAttribute("role", "status")', self.html)
+        self.assertIn('row.setAttribute("aria-live", "polite")', self.html)
+        self.assertIn('row.setAttribute("aria-label", "Waiting for model response")', self.html)
+        self.assertIn('"ev-model-spinner"', self.html)
+        self.assertIn('"Waiting for model…"', self.html)
+        self.assertIn("function followSyncModelCalls()", self.html)
+        self.assertIn("followSyncModelCalls();", self._block("function paintRunProgress", "function setFollowSubject"))
+        activity_css = self._block("/* Following panel run progress:",
+                                   "  .composer { display: flex;")
+        for token in (".ev.model-call {", ".ev-model-spinner {",
+                      "@keyframes follow-model-spin",
+                      "@media (prefers-reduced-motion: reduce)"):
+            self.assertIn(token, activity_css)
+        for theme in ("var(--fg)", "var(--dim)", "var(--accent)", "var(--line)"):
+            self.assertIn(theme, activity_css)
+        self.assertNotRegex(activity_css, r"#[0-9a-fA-F]{3,6}")
+        self.assertIn(".ev.model-call { padding-left: 6px; }", activity_css)
+        model_dom = self._block("// --8<-- follow-model-call:dom",
+                                "// --8<-- end follow-model-call:dom")
+        self.assertNotIn("innerHTML", model_dom)
+        self.assertIn("function followNoteModelCall(ev)", model_dom)
+        self.assertIn("function followModelCallStartNode(ev)", model_dom)
+
+    @unittest.skipUnless(NODE, "node is required to exercise model-call placeholders")
+    def test_follow_model_call_spinner_lifecycle_and_replay(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tag = tag; this.className = ""; this.textContent = ""; this.hidden = false;
+    this.children = []; this.attrs = {}; this.listeners = {}; this.parentNode = null;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) {
+    if (child.parentNode && child.parentNode.removeChild) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) this.children.splice(i, 1);
+    child.parentNode = null;
+    return child;
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  get textContent() { return this._text || ""; }
+  set textContent(v) { this._text = String(v == null ? "" : v); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "", overview: null, lastSeq: 0, follow: true };
+const transcriptBox = new El("div");
+const progressEls = { "#run-progress": new El("div") };
+const $ = (sel) => sel === "#transcript" ? transcriptBox : (progressEls[sel] || null);
+function setInterval() { return 1; }
+function clearInterval() {}
+'''
+        body = r'''
+const hostile = '<img src=x onerror="boom()"> & <script>alert(1)</script>';
+const snap = () => transcriptBox.children.map((n) => ({
+  cls: n.className,
+  role: n.attrs.role || null,
+  live: n.attrs["aria-live"] || null,
+  ariaLabel: n.attrs["aria-label"] || null,
+  childClasses: n.children.map((c) => c.className),
+  childText: n.children.map((c) => c.textContent),
+  childTags: n.children.map((c) => c.tag),
+  hidden: n.children.map((c) => !!c.attrs["aria-hidden"]),
+  text: n._text || "",
+}));
+const reset = (status) => {
+  transcriptBox.children.slice().forEach((c) => transcriptBox.removeChild(c));
+  followActivity.runId = "";
+  followModelCalls.runId = "";
+  followModelCalls.active = [];
+  followModelCalls.pending = null;
+  beginFollowRun({ id: "run_1", status: status || "running" });
+};
+const ev = (type, seq, data) => ({
+  type, seq, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+});
+
+reset("running");
+appendEvents([ev("assistant.turn_start", 1, { turnId: "0" })]);
+const beforeStart = snap().length;
+appendEvents([ev("model.call_start", 2, { turnId: "0", model: "m" })]);
+const onStart = snap();
+
+appendEvents([ev("assistant.thought_delta", 3, { content: "first thought" })]);
+const afterDelta = snap();
+const thinkingNode = transcriptBox.children[0];
+appendEvents([ev("assistant.thought_delta", 4, { content: " more" })]);
+const deltaReuse = transcriptBox.children[0] === thinkingNode;
+const deltaText = thinkingNode.children[1].textContent;
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("assistant.reasoning", 3, { content: hostile })]);
+const durableReplace = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("model.call_finished", 3, { turnId: "0" })]);
+const afterFinish = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("model.call_failure", 3, {})]);
+const afterFailure = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("assistant.message_start", 3, {})]);
+const afterNextAssistant = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("tool.execution_start", 3, {
+  toolCallId: "c1", toolName: "bash", arguments: { command: "pytest -q" },
+})]);
+const afterTool = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+appendEvents([ev("model.call_final_result", 3, {})]);
+const afterFinal = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+const duplicateOld = transcriptBox.children[0];
+appendEvents([ev("model.call_start", 3, { turnId: "0" })]);
+const afterDup = { len: snap().length, detached: transcriptBox.children.indexOf(duplicateOld) < 0 };
+appendEvents([ev("model.call_start", 4, { turnId: "1" })]);
+const concurrent = snap().length;
+appendEvents([ev("model.call_finished", 5, { turnId: "0" })]);
+const afterOneFinish = snap().length;
+appendEvents([ev("model.call_finished", 6, { turnId: "1" })]);
+const afterBothFinish = snap().length;
+
+reset("completed");
+appendEvents([
+  ev("assistant.turn_start", 1, { turnId: "0" }),
+  ev("model.call_start", 2, { turnId: "0", model: "m" }),
+  ev("model.call_finished", 3, { turnId: "0" }),
+  ev("assistant.reasoning", 4, { content: "why", turnId: "0" }),
+  ev("model.call_final_result", 5, {}),
+  ev("result", 6, { exitCode: 0 }),
+]);
+const replay = snap();
+reset("completed");
+appendEvents([ev("model.call_start", 1, { turnId: "0" }), ev("result", 2, { exitCode: 0 })]);
+const replayUnpaired = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+const liveBeforeTerminal = snap().length;
+applyFollowTelemetry({ run_id: "run_1", status: "completed" });
+const afterTerminal = snap();
+
+reset("running");
+appendEvents([ev("model.call_start", 2, { turnId: "0" })]);
+finishFollowStream();
+const afterStreamEnd = snap();
+
+console.log(JSON.stringify({
+  beforeStart, onStart, afterDelta, deltaReuse, deltaText, durableReplace,
+  afterFinish, afterFailure, afterNextAssistant, afterTool, afterFinal,
+  afterDup, concurrent, afterOneFinish, afterBothFinish,
+  replay, replayUnpaired, liveBeforeTerminal, afterTerminal, afterStreamEnd,
+}));
+'''
+        pure = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        model_dom = self._block("// --8<-- follow-model-call:dom",
+                                "// --8<-- end follow-model-call:dom")
+        views = self._block("function eventNode", "// --8<-- log-follower:pure")
+        js = (prelude + "\n" + pure + "\n" + dom + "\n" + model_dom + "\n"
+              + views + "\n" + body)
+        out = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        report = json.loads(out.stdout)
+
+        self.assertEqual(report["beforeStart"], 0)
+        on_start = report["onStart"]
+        self.assertEqual(len(on_start), 1)
+        spinner = on_start[0]
+        self.assertEqual(spinner["cls"], "ev model-call running")
+        self.assertEqual(spinner["role"], "status")
+        self.assertEqual(spinner["live"], "polite")
+        self.assertEqual(spinner["ariaLabel"], "Waiting for model response")
+        self.assertEqual(spinner["childClasses"], ["ev-model-spinner", "ev-model-label"])
+        self.assertEqual(spinner["childTags"], ["span", "span"])
+        self.assertEqual(spinner["hidden"], [True, False])
+        self.assertEqual(spinner["childText"], ["", "Waiting for model…"])
+
+        after_delta = report["afterDelta"]
+        self.assertEqual(len(after_delta), 1)
+        self.assertEqual(after_delta[0]["cls"], "ev thinking")
+        self.assertEqual(after_delta[0]["childClasses"], ["ev-thinking-head", "ev-thinking-text"])
+        self.assertNotIn("ev model-call running", [n["cls"] for n in after_delta])
+        self.assertTrue(report["deltaReuse"])
+        self.assertEqual(report["deltaText"], "first thoughtmore")
+
+        durable = report["durableReplace"]
+        self.assertEqual(len(durable), 1)
+        self.assertEqual(durable[0]["cls"], "ev thinking")
+        self.assertIn("<img src=x", durable[0]["childText"][1])
+        self.assertIn("<script>", durable[0]["childText"][1])
+        self.assertEqual(set(durable[0]["childTags"]), {"button", "div"})
+
+        self.assertEqual(report["afterFinish"], [])
+        self.assertEqual(report["afterFailure"], [])
+        self.assertEqual(report["afterNextAssistant"], [])
+        self.assertEqual(report["afterFinal"], [])
+        after_tool = report["afterTool"]
+        self.assertEqual(len(after_tool), 1)
+        self.assertEqual(after_tool[0]["cls"], "ev tool running")
+        self.assertEqual(report["afterDup"], {"len": 1, "detached": True})
+        self.assertEqual(report["concurrent"], 2)
+        self.assertEqual(report["afterOneFinish"], 1)
+        self.assertEqual(report["afterBothFinish"], 0)
+
+        replay = report["replay"]
+        self.assertEqual([n["cls"] for n in replay], ["ev thinking", "ev result dim"])
+        self.assertNotIn("ev model-call running", [n["cls"] for n in replay])
+        replay_unpaired = report["replayUnpaired"]
+        self.assertEqual([n["cls"] for n in replay_unpaired], ["ev result dim"])
+        self.assertEqual(report["liveBeforeTerminal"], 1)
+        self.assertEqual(report["afterTerminal"], [])
+        self.assertEqual(report["afterStreamEnd"], [])
 
 
 class TestLogFollowerPanel(unittest.TestCase):
