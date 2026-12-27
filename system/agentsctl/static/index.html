@@ -2222,12 +2222,7 @@
     overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch; scroll-snap-type: none; }
   #mapp .ms-screen { padding: 12px 14px 28px; min-width: 0; }
-  #mapp .ms-screen h1 {
-    margin: 4px 0 2px; font-size: 22px; line-height: 1.2;
-    letter-spacing: -.01em; color: var(--ms-fg-strong); }
-  #mapp .ms-screen h1:focus { outline: none; }
-  #mapp .ms-lead { margin: 0 0 10px; color: var(--ms-dim); font-size: 13px;
-    line-height: 1.45; }
+  #mapp .ms-screen:focus { outline: none; }
 
   #mapp .ms-tabbar {
     flex: 0 0 auto; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2288,10 +2283,6 @@
   #mapp .ms-badge.high { color: var(--ms-warn); border-color: var(--ms-warn-line);
     background: var(--ms-warn-bg); }
   #mapp .ms-badge.low { color: var(--ms-dim); border-style: dashed; }
-  #mapp .ms-legend { display: flex; flex-wrap: wrap; align-items: center;
-    gap: 6px 8px; margin-top: 10px; color: var(--ms-dim); font-size: 12px; }
-  #mapp .ms-legend-title { font-size: 11px; font-weight: 800; letter-spacing: .06em;
-    text-transform: uppercase; }
   #mapp .ms-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
     flex: 0 0 auto; }
   #mapp .ms-dot.ok { background: var(--ms-ok); }
@@ -2398,11 +2389,12 @@
     color: var(--ms-dim); }
   #mapp .ms-home-foot { margin: 20px 0 0; font-size: 12px; color: var(--ms-dim);
     line-height: 1.5; }
-  #mapp .ms-foot-note { margin: 14px 2px 0; font-size: 12px; color: var(--ms-dim);
-    line-height: 1.45; }
   #mapp .ms-empty-row { padding: 12px; border: 1px dashed var(--ms-line-strong);
     border-radius: 12px; font-size: 13px; color: var(--ms-dim); text-align: center; }
   #mapp .ms-stat-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  #mapp .ms-agent-summary { display: flex; flex-wrap: wrap; gap: 4px 12px;
+    margin: -4px 0 12px; font-size: 12px; color: var(--ms-dim); }
+  #mapp .ms-agent-summary-item { white-space: nowrap; }
   #mapp .ms-stat { display: inline-flex; align-items: baseline; gap: 5px; padding: 5px 10px;
     border-radius: 10px; background: var(--ms-panel); border: 1px solid var(--ms-line);
     font-size: 12px; color: var(--ms-dim); }
@@ -2446,18 +2438,8 @@
   #mapp .ms-field { margin-top: 14px; }
   #mapp .ms-field-label { display: block; font-size: 13px; font-weight: 700;
     color: var(--ms-fg); margin-bottom: 6px; }
-  #mapp .ms-field-hint { font-size: 12px; color: var(--ms-dim); margin-top: 6px;
-    line-height: 1.4; }
   #mapp .ms-field-error { font-size: 12px; font-weight: 650; color: var(--ms-bad);
     margin: 6px 0 0; }
-  #mapp .ms-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
-  #mapp .ms-chip {
-    min-height: 44px; padding: 0 14px; border-radius: 999px;
-    border: 1px solid var(--ms-line-strong); background: var(--ms-panel);
-    color: var(--ms-fg); font-size: 14px; font-weight: 600; cursor: pointer; }
-  #mapp .ms-chip[aria-pressed="true"] {
-    border-color: var(--ms-accent); background: var(--ms-accent-bg);
-    color: var(--ms-accent); }
   #mapp .ms-seg {
     display: flex; border: 1px solid var(--ms-line-strong); border-radius: 12px;
     overflow: hidden; background: var(--ms-panel); }
@@ -3015,43 +2997,30 @@
   </header>
   <div id="ms-banner" class="ms-banner" role="status" aria-live="polite" hidden></div>
   <main id="ms-main" class="ms-main" tabindex="-1">
-    <section id="ms-home" class="ms-screen ms-active" aria-labelledby="ms-home-title">
-      <h1 id="ms-home-title" tabindex="-1">Home</h1>
-      <p class="ms-lead">What is running, what needs you, and the controls to drive it.</p>
+    <section id="ms-home" class="ms-screen ms-active" aria-label="Home" tabindex="-1">
       <div id="ms-home-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-queue" class="ms-screen" aria-labelledby="ms-queue-title" hidden>
-      <h1 id="ms-queue-title" tabindex="-1">Queue</h1>
-      <p class="ms-lead">Running, failed and queued work. Cancel, retry, dismiss or defer.</p>
+    <section id="ms-queue" class="ms-screen" aria-label="Queue" tabindex="-1" hidden>
       <div id="ms-queue-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-waiting" class="ms-screen" aria-labelledby="ms-waiting-title" hidden>
-      <h1 id="ms-waiting-title" tabindex="-1">Waiting on you</h1>
-      <p class="ms-lead">Runs waiting on your answer. Answering resumes the task.</p>
+    <section id="ms-waiting" class="ms-screen" aria-label="Waiting on you" tabindex="-1" hidden>
       <div id="ms-waiting-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-send" class="ms-screen" aria-labelledby="ms-send-title" hidden>
-      <h1 id="ms-send-title" tabindex="-1">Send work</h1>
-      <p class="ms-lead">Pick a project and an agent, say what you need, send.</p>
+    <section id="ms-send" class="ms-screen" aria-label="Send work" tabindex="-1" hidden>
       <form id="ms-send-form" novalidate>
         <div class="ms-field">
-          <span class="ms-field-label" id="ms-project-label">Project</span>
-          <div class="ms-chip-row" id="ms-project-chips" role="group"
-               aria-labelledby="ms-project-label"></div>
-          <p class="ms-field-hint">Optional — ties the task to a project.</p>
+          <label class="ms-field-label" for="ms-project">Project</label>
+          <select id="ms-project" name="project" class="select-ctl"></select>
         </div>
         <div class="ms-field">
           <label class="ms-field-label" for="ms-agent">Send to</label>
-          <select id="ms-agent" name="to" class="select-ctl" aria-describedby="ms-agent-hint"></select>
-          <p class="ms-field-hint" id="ms-agent-hint"></p>
+          <select id="ms-agent" name="to" class="select-ctl"></select>
         </div>
         <div class="ms-field">
           <label class="ms-field-label" for="ms-task">Task</label>
           <textarea id="ms-task" name="task" rows="4"
                     placeholder="What do you need? One or two sentences is enough."
-                    aria-describedby="ms-task-hint ms-task-error"></textarea>
-          <p class="ms-field-hint" id="ms-task-hint">First line becomes the subject;
-            the rest becomes the body.</p>
+                    aria-describedby="ms-task-error"></textarea>
           <p class="ms-field-error" id="ms-task-error" role="alert" hidden>Add a task before sending.</p>
         </div>
         <div class="ms-field">
@@ -18941,7 +18910,7 @@ initPanelRefresh();
 // same mobile gate as before. Every control calls a real backend route; the
 // controls whose backend primitive does not exist (pause/resume of a run,
 // cancel/move-up of a queued message) are intentionally absent and named in
-// the Queue screen's footnote. Escaping: every interpolated value passes
+// the Home screen's footnote. Escaping: every interpolated value passes
 // through msEsc before it reaches innerHTML.
 const MS_MQ = "(max-width: 900px), (pointer: coarse) and (max-width: 1024px)";
 const MS_THEME_KEY = "agents.mobile.drive.theme.v1";
@@ -19209,16 +19178,41 @@ function msProjectSlugs(raw) {
   });
   return out.sort();
 }
-function msProjectChipsHTML(slugs, selected) {
+function msProjectOptionsHTML(slugs, selected) {
   const list = Array.isArray(slugs) ? slugs : [];
   const pick = list.indexOf(selected) >= 0 ? selected : "";
-  const chips = list.map((slug) =>
-    '<button type="button" class="ms-chip" data-ms-act="pick-project" data-ms-value="'
-    + msEsc(slug) + '" aria-pressed="' + (slug === pick ? "true" : "false") + '">'
-    + msEsc(slug) + '</button>');
-  chips.push('<button type="button" class="ms-chip" data-ms-act="pick-project" data-ms-value="" aria-pressed="'
-    + (pick === "" ? "true" : "false") + '">No project</button>');
-  return chips.join("");
+  const options = ['<option value="">No project</option>'];
+  list.forEach((slug) => {
+    options.push('<option value="' + msEsc(slug) + '"'
+      + (slug === pick ? " selected" : "") + '>' + msEsc(slug) + '</option>');
+  });
+  return options.join("");
+}
+// Per-agent task counts for the Queue summary: running, queued and failed
+// rows from the live view, plain text rather than badges.
+function msAgentTaskCounts(view) {
+  const v = view && typeof view === "object" ? view : {};
+  const counts = {};
+  const add = (rows) => {
+    (Array.isArray(rows) ? rows : []).forEach((row) => {
+      const agent = String(row && row.agent != null ? row.agent : "").trim();
+      if (!agent) return;
+      counts[agent] = (counts[agent] || 0) + 1;
+    });
+  };
+  add(v.running);
+  add(v.queued);
+  add(v.failed);
+  return Object.keys(counts).map((agent) => ({ agent: agent, count: counts[agent] }))
+    .sort((a, b) => b.count - a.count || a.agent.localeCompare(b.agent));
+}
+function msAgentSummaryHTML(view) {
+  const rows = msAgentTaskCounts(view);
+  if (!rows.length) return "";
+  return '<div class="ms-agent-summary" role="group" aria-label="Tasks by agent">'
+    + rows.map((r) => '<span class="ms-agent-summary-item">'
+      + msEsc(r.agent) + ': ' + msEsc(r.count) + '</span>').join("")
+    + '</div>';
 }
 // One task box becomes the real /api/messages payload: first line is the
 // subject, the remaining lines are the body. Validation is client-side only
@@ -19511,12 +19505,7 @@ function msQueueHTML(view) {
     + ((counts.failed || 0) ? '<span class="ms-stat"><strong class="ms-bad">'
       + msEsc(counts.failed) + '</strong> failed</span>' : '')
     + '</div>'
-    + '<div class="ms-legend" role="note" aria-label="Priority legend">'
-    + '<span class="ms-legend-title">Priority</span>'
-    + '<span class="ms-badge urgent">Urgent</span>'
-    + '<span class="ms-badge high">High</span>'
-    + '<span class="ms-badge low">Low</span>'
-    + '<span>no badge = Normal</span></div>';
+    + msAgentSummaryHTML(v);
   if (running.length) {
     html += '<div class="ms-section"><div class="ms-section-head"><h2>Running</h2></div>'
       + running.map(msRunCardHTML).join("") + '</div>';
@@ -19534,10 +19523,6 @@ function msQueueHTML(view) {
       + '<h2>Queue is empty</h2><p>Nothing running, queued or failed.</p>'
       + '<button type="button" class="ms-btn ms-btn-primary" data-ms-act="nav" data-ms-value="send">'
       + msIcon("plus") + 'Send work</button></div>';
-  }
-  if (queued.length) {
-    html += '<p class="ms-foot-note">Defer holds a queued task until the next off-peak window. '
-      + 'Cancelling or moving up a queued task needs a backend endpoint that does not exist yet.</p>';
   }
   return html;
 }
@@ -19645,19 +19630,11 @@ function msSyncPriority() {
     btn.classList.toggle("on", on);
   });
 }
-function msSyncAgentHint() {
-  const sel = $("#ms-agent");
-  const hint = $("#ms-agent-hint");
-  if (!sel || !hint) return;
-  const view = msDrive.view || {};
-  const agent = (view.agents || []).find((a) => a.name === sel.value);
-  hint.textContent = agent && agent.role ? agent.role + "." : "";
-}
 function msSyncSend(view) {
   const agents = (view && Array.isArray(view.agents)) ? view.agents : [];
   const sel = $("#ms-agent");
   if (sel && agents.length) {
-    const sig = agents.map((a) => a.name + "|" + a.role).join("\u0000");
+    const sig = agents.map((a) => a.name).join("\u0000");
     if (sig !== msDrive.agentSig) {
       msDrive.agentSig = sig;
       const current = sel.value;
@@ -19665,21 +19642,21 @@ function msSyncSend(view) {
       agents.forEach((a) => {
         const opt = document.createElement("option");
         opt.value = a.name;
-        opt.textContent = a.name + (a.role ? " — " + a.role : "");
+        opt.textContent = a.name;
         sel.appendChild(opt);
       });
       const names = agents.map((a) => a.name);
       sel.value = names.indexOf(current) >= 0 ? current : names[0];
     }
-    msSyncAgentHint();
   }
   const slugs = msProjectSlugs(msDrive.projects);
   if (msDrive.sendProject && slugs.indexOf(msDrive.sendProject) < 0) msDrive.sendProject = "";
-  const chips = $("#ms-project-chips");
+  const projectSel = $("#ms-project");
   const projectSig = slugs.join("\u0000") + "\u0000" + msDrive.sendProject;
-  if (chips && projectSig !== msDrive.projectSig) {
+  if (projectSel && projectSig !== msDrive.projectSig) {
     msDrive.projectSig = projectSig;
-    chips.innerHTML = msProjectChipsHTML(slugs, msDrive.sendProject);
+    projectSel.innerHTML = msProjectOptionsHTML(slugs, msDrive.sendProject);
+    projectSel.value = msDrive.sendProject;
   }
 }
 function msRestoreReplyDrafts() {
@@ -19712,8 +19689,8 @@ function msGo(tab, opts) {
     if (main) main.scrollTop = 0;
   }
   if (!(opts && opts.focus === false)) {
-    const heading = document.getElementById("ms-" + target + "-title");
-    if (heading && typeof heading.focus === "function") heading.focus({ preventScroll: true });
+    const screen = document.getElementById("ms-" + target);
+    if (screen && typeof screen.focus === "function") screen.focus({ preventScroll: true });
   }
   if (msDrive.on && Date.now() - msDrive.lastFetch > 1500) msRefresh();
 }
@@ -19756,7 +19733,7 @@ function msRender(force) {
   }));
   const queueView = Object.assign({}, view, { queued: queued });
   const queueSig = JSON.stringify([queueView.counts, queueView.running, queueView.failed,
-    queued.map((q) => q.id + "|" + q.priority + "|" + (q.deferred ? 1 : 0)
+    queued.map((q) => q.id + "|" + q.agent + "|" + q.priority + "|" + (q.deferred ? 1 : 0)
       + "|" + (q.fresh ? 1 : 0) + "|" + (q.deferSupported ? 1 : 0) + "|" + (q.deferrable ? 1 : 0))]);
   if (force || queueSig !== msDrive.sig.queue) {
     msDrive.sig.queue = queueSig;
@@ -20107,13 +20084,6 @@ function msBindEvents() {
     if (!target || !target.closest) return;
     const tabBtn = target.closest("[data-ms-tab]");
     if (tabBtn) { msGo(tabBtn.getAttribute("data-ms-tab")); return; }
-    const projBtn = target.closest("[data-ms-act='pick-project']");
-    if (projBtn) {
-      msDrive.sendProject = projBtn.getAttribute("data-ms-value") || "";
-      msDrive.projectSig = "";
-      msRender();
-      return;
-    }
     const prioBtn = target.closest("[data-ms-priority]");
     if (prioBtn) {
       msDrive.sendPriority = prioBtn.getAttribute("data-ms-priority") || "normal";
@@ -20171,8 +20141,12 @@ function msBindEvents() {
   if (backBtn) backBtn.addEventListener("click", () => setPanelView(false));
   const form = $("#ms-send-form");
   if (form) form.addEventListener("submit", msSubmitSend);
-  const agentEl = $("#ms-agent");
-  if (agentEl) agentEl.addEventListener("change", msSyncAgentHint);
+  const projectEl = $("#ms-project");
+  if (projectEl) {
+    projectEl.addEventListener("change", () => {
+      msDrive.sendProject = String(projectEl.value || "");
+    });
+  }
   const modal = $("#ms-modal");
   if (modal) modal.addEventListener("keydown", msModalKeydown);
   const backdrop = $("#ms-modal-backdrop");

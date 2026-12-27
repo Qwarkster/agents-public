@@ -44,6 +44,10 @@ const send = msSendBody({ task: "Fix the thing\nDetails line 1\nDetails line 2",
                           to: "main", priority: "high", project: " agents " });
 out.send = send;
 out.sendBadPriority = msSendBody({ task: "x", to: "ops", priority: "bogus" }).body.priority;
+// Project dropdown options: blank None option plus escaped slugs, no chips.
+out.projectOptions = msProjectOptionsHTML(["agents", "ops"], "ops");
+out.projectOptionsNone = msProjectOptionsHTML(["agents"], "missing");
+out.projectOptionsEsc = msProjectOptionsHTML(["a\"b<c>"], "a\"b<c>");
 
 // Projected claim order: priority DESC, created ASC, deferred rows last.
 const now = Date.parse("2026-12-25T12:00:00Z");
@@ -101,6 +105,8 @@ out.staleFlags = view.running.map((r) => [r.id, r.stale]);
 
 out.homeHTML = msHomeHTML(view);
 out.queueHTML = msQueueHTML(view);
+out.agentCounts = msAgentTaskCounts(view);
+out.agentSummaryEmpty = msAgentSummaryHTML({});
 out.waitingHTML = msWaitingHTML(view.needs);
 out.failedHTML = msFailedCardHTML(view.failed[0]);
 out.queuedHTML = msQueuedCardHTML(queued[0], 0);
@@ -219,7 +225,40 @@ class MobileDriveStructureTests(unittest.TestCase):
             self.assertNotIn(absent, block, absent)
         # The gap is named in the UI, not silently dropped.
         self.assertIn("Pause and resume of a running task need a backend endpoint", block)
-        self.assertIn("Cancelling or moving up a queued task needs a backend endpoint", block)
+
+    def test_mobile_screens_have_no_intro_header_or_lead(self) -> None:
+        for text in (self.shell, self.html):
+            for screen, label in (("ms-home", "Home"), ("ms-queue", "Queue"),
+                                  ("ms-waiting", "Waiting on you"),
+                                  ("ms-send", "Send work")):
+                self.assertIn('id="%s" class="ms-screen' % screen, text)
+                self.assertIn('aria-label="%s" tabindex="-1"' % label, text)
+            body_start = text.index('id="mapp"')
+            body_end = text.index('class="ms-tabbar"', body_start)
+            mobile = text[body_start:body_end]
+            self.assertNotIn("<h1", mobile)
+            self.assertNotIn("ms-lead", mobile)
+            for title in ("ms-home-title", "ms-queue-title", "ms-waiting-title",
+                          "ms-send-title"):
+                self.assertNotIn(title, mobile)
+
+    def test_send_work_has_dropdowns_with_names_only(self) -> None:
+        for text in (self.shell, self.html):
+            form_start = text.index('id="ms-send-form"')
+            form_end = text.index("</form>", form_start)
+            form = text[form_start:form_end]
+            self.assertIn('<label class="ms-field-label" for="ms-project">Project</label>', form)
+            self.assertIn('<select id="ms-project" name="project" class="select-ctl"></select>', form)
+            self.assertIn('<select id="ms-agent" name="to" class="select-ctl"></select>', form)
+            self.assertNotIn("ms-project-chips", form)
+            self.assertNotIn("ms-chip-row", form)
+            self.assertNotIn("ms-agent-hint", form)
+            self.assertNotIn("aria-describedby=\"ms-agent-hint", form)
+            self.assertNotIn("ms-task-hint", form)
+            self.assertNotIn("First line becomes the subject", form)
+            self.assertIn('aria-describedby="ms-task-error"', form)
+        self.assertNotIn("msProjectChipsHTML", self.js)
+        self.assertNotIn("msSyncAgentHint", self.js)
 
     def test_mobile_css_contract_touch_targets_theme_and_overflow(self) -> None:
         gate = ('@media (max-width: 900px), (pointer: coarse) and (max-width: 1024px)')
@@ -242,7 +281,7 @@ class MobileDriveStructureTests(unittest.TestCase):
         # Desktop gate must not leak: the base rule keeps #mapp hidden.
         self.assertIn("#mapp { display: none; }", self.css)
 
-    def test_mobile_priority_legend_and_send_tones_use_theme_tokens(self) -> None:
+    def test_mobile_priority_tones_and_summary_use_theme_tokens(self) -> None:
         for rule in (
             "#mapp .ms-badge.urgent { color: var(--ms-bad);",
             "#mapp .ms-badge.high { color: var(--ms-warn);",
@@ -333,10 +372,15 @@ class MobileDrivePureTests(unittest.TestCase):
         self.assertIn('data-ms-act="defer" data-ms-id="qurgent"', queue)
         self.assertIn('data-ms-value="0"', queue)  # Clear defer on held row
         self.assertNotIn('data-ms-act="defer" data-ms-id="runitem"', queue)
-        self.assertIn("Cancelling or moving up a queued task", queue)
-        # Priority key is plain text and matches the card badges.
-        self.assertIn('class="ms-legend"', queue)
-        self.assertIn("no badge = Normal", queue)
+        self.assertNotIn('class="ms-legend"', queue)
+        self.assertNotIn("no badge = Normal", queue)
+        self.assertNotIn("ms-foot-note", queue)
+        # Per-agent task summary: live running/queued/failed rows, plain text.
+        self.assertIn('class="ms-agent-summary" role="group" aria-label="Tasks by agent"', queue)
+        self.assertIn("ops: 5", queue)  # 1 running + 3 queued + 1 failed
+        self.assertIn("main: 1", queue)
+        self.assertNotIn('class="ms-badge', queue[queue.index("ms-agent-summary"):
+                                                     queue.index("ms-agent-summary") + 400])
         self.assertIn('ms-badge urgent">Urgent', queue)
         waiting = self.out["waitingHTML"]
         self.assertIn('data-ms-act="answer-reply" data-ms-id="m_need"', waiting)
@@ -348,6 +392,28 @@ class MobileDrivePureTests(unittest.TestCase):
 
     def test_queue_without_defer_support_omits_defer_button(self) -> None:
         self.assertNotIn('data-ms-act="defer"', self.out["queueNoDeferHTML"])
+
+    def test_project_dropdown_and_agent_summary_helpers(self) -> None:
+        self.assertEqual(
+            self.out["projectOptions"],
+            '<option value="">No project</option>'
+            '<option value="agents">agents</option>'
+            '<option value="ops" selected>ops</option>')
+        self.assertEqual(
+            self.out["projectOptionsNone"],
+            '<option value="">No project</option>'
+            '<option value="agents">agents</option>')
+        self.assertEqual(
+            self.out["projectOptionsEsc"],
+            '<option value="">No project</option>'
+            '<option value="a&quot;b&lt;c&gt;" selected>a&quot;b&lt;c&gt;</option>')
+        self.assertEqual(self.out["agentCounts"],
+                         [{"agent": "ops", "count": 5}, {"agent": "main", "count": 1}])
+        self.assertEqual(self.out["agentSummaryEmpty"], "")
+        summary = self.out["queueHTML"]
+        self.assertNotIn("ms-chip", summary)
+        self.assertNotIn("ms-legend", summary)
+        self.assertNotIn("ms-foot-note", summary)
 
     def test_structured_options_render_one_tap_answers(self) -> None:
         opt = self.out["optModel"]
