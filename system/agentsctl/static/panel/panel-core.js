@@ -1824,11 +1824,56 @@ function followStatusInfo(status) {
   return { label: followCollapseSpace(key || "unknown"), cls: "" };
 }
 
+function followEventSubagentKey(ev) {
+  if (!ev || typeof ev !== "object") return "";
+  const d = ev.data && typeof ev.data === "object" ? ev.data : {};
+  const type = String(ev.type || "");
+  const values = [ev.agentId, ev.subagent, d.agentId];
+  for (let i = 0; i < values.length; i++) {
+    const key = followCollapseSpace(values[i]);
+    if (key) return key;
+  }
+  const parent = followCollapseSpace(d.parentToolCallId || d.parent_tool_call_id);
+  if (parent) return "parent:" + parent;
+  if (/^subagent\.(started|completed|failed|cancelled|stopped)$/.test(type)) {
+    const call = followCollapseSpace(d.toolCallId || d.tool_call_id);
+    return call ? "call:" + call : "subagent";
+  }
+  return "";
+}
+
+function followEventIsSubagent(ev) {
+  return !!followEventSubagentKey(ev);
+}
+
+function followTurnBudgetNotice(ev) {
+  if (!ev || typeof ev !== "object") return false;
+  const type = String(ev.type || "");
+  const d = ev.data && typeof ev.data === "object" ? ev.data : {};
+  if (d.turn_budget && typeof d.turn_budget === "object") return true;
+  if (type === "session.warning") return /turn budget/i.test(String(d.message || ""));
+  if (type === "session.steer") return String(d.kind || d.actor || "") === "turn_budget";
+  if (type === "notice" || type === "run.notice" || type === "session.notice") {
+    return String(d.kind || d.notice_kind || d.stop_cause || "") === "turn_budget" ||
+      /turn budget (?:reached|exceeded)/i.test(String(d.message || d.text || ""));
+  }
+  return false;
+}
+
+function followTerminalStatus(status) {
+  const raw = String(status == null ? "" : status).trim().toLowerCase();
+  if (!raw) return false;
+  if (["failed", "completed", "cancelled", "canceled", "ended", "done", "error", "stopped"].indexOf(raw) >= 0) return true;
+  const cls = followStatusInfo(raw).cls;
+  return cls === "completed" || cls === "failed" || cls === "cancelled" || cls === "ended";
+}
+
 function followTelemetryInit() {
   return {
     turnId: "",
     turnStarts: 0,
     turns: null,
+    subagentTurns: 0,
     totalTokens: null,
     lastCallTokens: null,
     lastCallInputTokens: null,
@@ -1992,16 +2037,21 @@ function followTelemetryEvent(prev, ev) {
   const type = ev && ev.type ? String(ev.type) : "";
   const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
   const turnId = d.turnId == null ? "" : followCollapseSpace(d.turnId);
+  const subagent = followEventIsSubagent(ev);
   if (type === "assistant.turn_start") {
-    base.turnStarts = (followCountValue(base.turnStarts) || 0) + 1;
+    if (subagent) {
+      base.subagentTurns = (followCountValue(base.subagentTurns) || 0) + 1;
+    } else {
+      base.turnStarts = (followCountValue(base.turnStarts) || 0) + 1;
+    }
   }
-  if (turnId) base.turnId = turnId;
+  if (turnId && !subagent) base.turnId = turnId;
   const toolTelemetry = d.toolTelemetry && typeof d.toolTelemetry === "object"
     ? d.toolTelemetry : null;
   const metrics = toolTelemetry && toolTelemetry.metrics &&
     typeof toolTelemetry.metrics === "object" ? toolTelemetry.metrics : null;
   const contextTokens = metrics ? followCountValue(metrics.context_current_tokens) : null;
-  if (contextTokens !== null) base.contextTokens = contextTokens;
+  if (contextTokens !== null && !subagent) base.contextTokens = contextTokens;
   if (type === "assistant.message") {
     const outputTokens = followCountValue(d.outputTokens);
     const explicitInput = followCountValue(
@@ -2101,6 +2151,9 @@ function followTelemetryRun(prev, run) {
   if (!run || typeof run !== "object") return base;
   const turns = followCountValue(run.turns);
   if (turns !== null && turns > 0) base.turns = turns;
+  const subTurns = followCountValue(
+    run.subagent_turns != null ? run.subagent_turns : run.subagentTurns);
+  if (subTurns !== null) base.subagentTurns = subTurns;
   const turnId = run.turn_id == null ? "" : followCollapseSpace(run.turn_id);
   if (turnId) base.turnId = turnId;
   if (run.usage && typeof run.usage === "object") {
@@ -2160,6 +2213,18 @@ function progressHeaderModel(info) {
   if (lastAction) action = (actionActive ? "now: " : "last: ") + middleEllipsis(lastAction, FOLLOW_SUMMARY_MAX);
   else if (active) action = "waiting for activity…";
   const turnNumber = followCountValue(data.turn);
+  const subagentTurns = followCountValue(data.subagentTurns) || 0;
+  const mainTurns = turnNumber === null ? 0 : turnNumber;
+  const totalTurns = mainTurns + subagentTurns;
+  const hasTurns = turnNumber !== null || subagentTurns > 0;
+  let turnLabel = "";
+  if (subagentTurns > 0) {
+    turnLabel = "turn " + mainTurns + " main · " + subagentTurns +
+      " subagent turn" + (subagentTurns === 1 ? "" : "s") + " · " +
+      totalTurns + " total turn" + (totalTurns === 1 ? "" : "s");
+  } else if (turnNumber !== null) {
+    turnLabel = "turn " + turnNumber;
+  }
   const tokensTotal = followCountValue(data.tokensTotal);
   const lastCallTokens = followCountValue(data.lastCallTokens);
   const subject = followSubjectText(data.subject || "");
@@ -2169,8 +2234,11 @@ function progressHeaderModel(info) {
     status: statusMeta.label,
     statusClass: statusMeta.cls,
     elapsed: elapsed,
-    turn: turnNumber === null ? "" : "turn " + turnNumber,
+    turn: turnLabel,
     turnNumber: turnNumber,
+    mainTurns: hasTurns ? mainTurns : null,
+    subagentTurns: subagentTurns,
+    totalTurns: hasTurns ? totalTurns : null,
     tokens: tokensTotal === null ? "" : "tokens " + tokensTotal + " total",
     tokensTotal: tokensTotal,
     lastCall: lastCallTokens === null ? "" : "last call " + lastCallTokens,
@@ -2204,6 +2272,7 @@ function progressHeaderText(model) {
 const followActivity = {
   runId: "", subject: "", agent: "", status: "", startedMs: 0, endedMs: 0,
   completed: 0, running: 0, failed: 0, lastAction: "", activeAction: false,
+  terminal: false, terminalReason: "", subagents: {},
   telemetry: followTelemetryInit(),
   timing: followTimingInit(),
   toolLabels: {}, progressAnonSeq: 0, progressAnonOpen: [],
@@ -2229,6 +2298,80 @@ function followSetField(el, text) {
   el.hidden = !value;
 }
 
+function followSubagentKeys(ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const keys = [];
+  [ev && ev.agentId, ev && ev.subagent, d.agentId, d.parentToolCallId,
+   d.parent_tool_call_id, d.toolCallId, d.tool_call_id].forEach((value) => {
+    const key = followCollapseSpace(value);
+    if (key && keys.indexOf(key) < 0) keys.push(key);
+  });
+  return keys;
+}
+
+function followSubagentLookup(ev) {
+  if (!followEventIsSubagent(ev)) return null;
+  const map = followActivity.subagents || {};
+  const keys = followSubagentKeys(ev);
+  for (let i = 0; i < keys.length; i++) {
+    if (map[keys[i]]) return map[keys[i]];
+  }
+  return null;
+}
+
+function followSubagentContext(ev) {
+  if (!followEventIsSubagent(ev)) return null;
+  const existing = followSubagentLookup(ev);
+  if (existing) return noteFollowSubagentState(existing, ev);
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const entry = {
+    id: followCollapseSpace((ev && ev.agentId) || d.agentId || (ev && ev.subagent) || ""),
+    display: "subagent", description: "", state: "running",
+  };
+  if (!followActivity.subagents) followActivity.subagents = {};
+  const keys = followSubagentKeys(ev);
+  keys.forEach((key) => { followActivity.subagents[key] = entry; });
+  return noteFollowSubagentState(entry, ev);
+}
+
+function noteFollowSubagentState(entry, ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const type = String(ev && ev.type || "");
+  const display = followCollapseSpace(d.agentDisplayName || d.name || "");
+  const name = followCollapseSpace(d.agentName || d.agentType || "");
+  if (display || name) entry.display = middleEllipsis(display || name, 48);
+  else if (!entry.display || entry.display === "subagent") {
+    entry.display = middleEllipsis(entry.id || "subagent", 48);
+  }
+  const desc = followCollapseSpace(d.agentDescription || d.description || "");
+  if (desc) entry.description = middleEllipsis(desc, 80);
+  if (type === "subagent.started") entry.state = "running";
+  else if (type === "subagent.completed") entry.state = "completed";
+  else if (type === "subagent.failed") entry.state = "failed";
+  else if (type === "subagent.cancelled" || type === "subagent.stopped") entry.state = "stopped";
+  return entry;
+}
+
+function followSubagentBadge(entry) {
+  if (!entry) return null;
+  return followElement("span", "ev-subagent", "subagent " + entry.display);
+}
+
+function followSubagentLifecycleNode(ev, entry) {
+  if (!entry) return null;
+  const type = String(ev && ev.type || "");
+  const state = type.indexOf("subagent.") === 0 ? type.slice("subagent.".length) : "";
+  if (["started", "completed", "failed", "cancelled", "stopped"].indexOf(state) < 0) return null;
+  const label = state === "cancelled" ? "stopped" : state;
+  const el = followElement("div", "ev subagent " + label);
+  el.appendChild(followElement("span", "k", "subagent " + label));
+  el.appendChild(followElement("span", "ev-subagent-name", entry.display));
+  if (entry.description && label === "started") {
+    el.appendChild(followElement("span", "ev-subagent-desc", entry.description));
+  }
+  return el;
+}
+
 function clearFollowActivity() {
   followActivity.runId = "";
   followActivity.subject = "";
@@ -2241,6 +2384,9 @@ function clearFollowActivity() {
   followActivity.failed = 0;
   followActivity.lastAction = "";
   followActivity.activeAction = false;
+  followActivity.terminal = false;
+  followActivity.terminalReason = "";
+  followActivity.subagents = {};
   followActivity.telemetry = followTelemetryInit();
   followActivity.timing = followTimingInit();
   followActivity.toolLabels = {};
@@ -2278,6 +2424,9 @@ function beginFollowRun(run) {
   followActivity.failed = 0;
   followActivity.lastAction = "";
   followActivity.activeAction = false;
+  followActivity.terminal = false;
+  followActivity.terminalReason = "";
+  followActivity.subagents = {};
   followActivity.telemetry = followTelemetryInit();
   const seedTiming = info.timing && typeof info.timing === "object"
     ? info.timing : (info.duration_ms != null ? { duration_ms: info.duration_ms } : null);
@@ -2303,13 +2452,48 @@ function beginFollowRun(run) {
 
 function syncFollowClock() {
   const running = followStatusInfo(followActivity.status).cls === "running";
-  const need = !!followActivity.runId && running && !followActivity.endedMs;
+  const need = !!followActivity.runId && running && !followActivity.endedMs &&
+    !followActivity.terminal;
   if (need && followActivity.timer == null) {
     followActivity.timer = setInterval(paintRunProgress, 1000);
   } else if (!need && followActivity.timer != null) {
     clearInterval(followActivity.timer);
     followActivity.timer = null;
   }
+}
+
+function closeFollowRunningToolRows() {
+  const rows = followActivity.toolRows || {};
+  const text = "Stopped before tool finished";
+  Object.keys(rows).forEach((key) => {
+    const handle = rows[key];
+    if (!handle || handle.done) return;
+    handle.stopped = true;
+    if (handle.row) handle.row.className = "ev tool stopped";
+    if (handle.statusEl) {
+      handle.statusEl.textContent = "•";
+      handle.statusEl.className = "ev-status stopped";
+    }
+    if (handle.head && handle.head.setAttribute) {
+      handle.head.setAttribute("aria-label", "Stopped before finishing: " + handle.label);
+    }
+    if (handle.preview) handle.preview.hidden = false;
+    if (handle.previewLine) handle.previewLine.textContent = text;
+    if (handle.moreEl) { handle.moreEl.hidden = true; handle.moreEl.textContent = ""; }
+    if (handle.resultPre) handle.resultPre.textContent = text;
+  });
+}
+
+function finalizeFollowTerminal(reason, endedAtMs) {
+  followActivity.terminal = true;
+  if (!followActivity.endedMs) followActivity.endedMs = followTimestampMs(endedAtMs) || Date.now();
+  if (reason && !followActivity.terminalReason) followActivity.terminalReason = reason;
+  if (followStatusInfo(followActivity.status).cls === "running") followActivity.status = "ended";
+  followActivity.activeAction = false;
+  followActivity.running = 0;
+  closeFollowRunningToolRows();
+  syncFollowClock();
+  paintRunProgress();
 }
 
 function paintRunProgress() {
@@ -2345,6 +2529,7 @@ function paintRunProgress() {
     lastAction: followActivity.lastAction,
     activeAction: followActivity.activeAction,
     turn: followTurnNumber(telemetry),
+    subagentTurns: telemetry.subagentTurns,
     tokensTotal: telemetry.totalTokens,
     lastCallTokens: telemetry.lastCallTokens,
     durationMs: timing.durationMs,
@@ -2416,7 +2601,11 @@ function applyFollowTelemetry(snapshot) {
     followActivity.timing = followTimingSnapshot(followActivity.timing, timingSource);
   }
   const status = data.status == null ? "" : String(data.status).trim().toLowerCase();
-  if (status && status !== followActivity.status) {
+  if (status && followTerminalStatus(status)) {
+    followActivity.status = status;
+    finalizeFollowTerminal("Run " + followStatusInfo(status).label,
+      data.ended_at || data.endedAt || Date.now());
+  } else if (status && !followActivity.terminal && status !== followActivity.status) {
     followActivity.status = status;
     if (followStatusInfo(status).cls !== "running" && !followActivity.endedMs) {
       followActivity.endedMs = Date.now();
@@ -2427,11 +2616,7 @@ function applyFollowTelemetry(snapshot) {
 }
 
 function finishFollowStream() {
-  if (followStatusInfo(followActivity.status).cls !== "running") return;
-  followActivity.status = "ended";
-  if (!followActivity.endedMs) followActivity.endedMs = Date.now();
-  paintRunProgress();
-  syncFollowClock();
+  finalizeFollowTerminal("Run ended", Date.now());
 }
 
 function followExplicitKey(data) {
@@ -2450,8 +2635,8 @@ function noteFollowToolStart(data) {
   const info = describeToolCall(followToolName(data), followArgsObject(data));
   followActivity.toolLabels[key] = info.action;
   followActivity.lastAction = info.action;
-  followActivity.activeAction = true;
-  followActivity.running += 1;
+  followActivity.activeAction = !followActivity.terminal;
+  if (!followActivity.terminal) followActivity.running += 1;
 }
 
 function matchFollowToolComplete(data) {
@@ -2472,6 +2657,8 @@ function noteFollowEvent(ev) {
   if (!ev || !ev.type) return;
   const t = ev.type;
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
+  const budgetNotice = followTurnBudgetNotice(ev);
+  followSubagentContext(ev);
   if (t !== "assistant.thought_delta") {
     followActivity.thinkingNode = null;
     followActivity.thinkingBody = null;
@@ -2485,44 +2672,63 @@ function noteFollowEvent(ev) {
     followActivity.lastAction = "Prompt received";
     followActivity.activeAction = false;
   } else if (t === "session.steer") {
-    followActivity.lastAction = "Steer received";
-    followActivity.activeAction = false;
+    if (budgetNotice) {
+      followActivity.lastAction = "Stopped: turn budget reached";
+      followActivity.activeAction = false;
+      if (!followActivity.terminal) {
+        finalizeFollowTerminal("Stopped: turn budget reached",
+          followTimestampMs(ev.ts) || Date.now());
+      }
+    } else {
+      followActivity.lastAction = "Steer received";
+      followActivity.activeAction = false;
+    }
   } else if (t === "assistant.message_start") {
     followActivity.lastAction = "Writing response";
-    followActivity.activeAction = true;
+    followActivity.activeAction = !followActivity.terminal;
   } else if (t === "assistant.message" || t === "assistant.message_delta") {
     const text = typeof d.content === "string" ? d.content.trim() : "";
     followActivity.lastAction = t === "assistant.message" && text ? "Wrote response" : "Writing response";
-    followActivity.activeAction = !(t === "assistant.message" && text);
+    followActivity.activeAction = !followActivity.terminal && !(t === "assistant.message" && text);
   } else if (t === "assistant.reasoning" || t === "assistant.thought_delta" ||
              t === "assistant.reasoning_delta") {
     followActivity.lastAction = "Thinking";
-    followActivity.activeAction = true;
+    followActivity.activeAction = !followActivity.terminal;
   } else if (t === "tool.execution_start") {
     noteFollowToolStart(d);
   } else if (t === "tool.execution_complete") {
     const ok = d.success !== false;
     const key = matchFollowToolComplete(d);
-    const label = (key && followActivity.toolLabels[key]) ||
+    const matched = !!key &&
+      Object.prototype.hasOwnProperty.call(followActivity.toolLabels, key);
+    const label = (matched && followActivity.toolLabels[key]) ||
       describeToolCall(followToolName(d), followArgsObject(d)).action;
-    if (key) delete followActivity.toolLabels[key];
+    if (matched) delete followActivity.toolLabels[key];
     followActivity.completed += 1;
     if (!ok) followActivity.failed += 1;
-    if (followActivity.running > 0) followActivity.running -= 1;
+    if (matched && followActivity.running > 0) followActivity.running -= 1;
     followActivity.lastAction = (ok ? "Completed: " : "Failed: ") + label;
     followActivity.activeAction = false;
   } else if (t === "tool.denied" || t === "tool.fail") {
     followActivity.lastAction = "Tool failed";
     followActivity.activeAction = false;
   } else if (t === "session.warning") {
-    followActivity.lastAction = "Warning: " + followCollapseSpace(d.message || "warning");
-    followActivity.activeAction = false;
+    if (budgetNotice) {
+      followActivity.lastAction = "Stopped: turn budget reached";
+      followActivity.activeAction = false;
+      if (!followActivity.terminal) {
+        finalizeFollowTerminal("Stopped: turn budget reached",
+          followTimestampMs(ev.ts) || Date.now());
+      }
+    } else {
+      followActivity.lastAction = "Warning: " + followCollapseSpace(d.message || "warning");
+      followActivity.activeAction = false;
+    }
   } else if (t === "session.error") {
     followActivity.lastAction = "Error: " + followCollapseSpace(d.message || "session error");
     followActivity.activeAction = false;
   } else if (t === "result") {
     const exit = d.exitCode != null ? d.exitCode : d.exit_code;
-    followActivity.endedMs = followTimestampMs(ev.ts) || Date.now();
     followActivity.activeAction = false;
     if (exit == null) {
       if (followStatusInfo(followActivity.status).cls === "running") followActivity.status = "ended";
@@ -2532,6 +2738,21 @@ function noteFollowEvent(ev) {
       followActivity.status = ok ? "completed" : "failed";
       followActivity.lastAction = (ok ? "Run completed" : "Run failed") + " (exit " + exit + ")";
     }
+    finalizeFollowTerminal(followActivity.lastAction, followTimestampMs(ev.ts) || Date.now());
+  } else if (budgetNotice) {
+    followActivity.lastAction = "Stopped: turn budget reached";
+    followActivity.activeAction = false;
+    if (!followActivity.terminal) {
+      finalizeFollowTerminal("Stopped: turn budget reached",
+        followTimestampMs(ev.ts) || Date.now());
+    }
+  }
+  const stopCause = String(d.stop_cause || ev.stop_cause || "").trim().toLowerCase();
+  if (stopCause && t !== "result" && !followActivity.terminal) {
+    followActivity.lastAction = "Stopped: " + stopCause;
+    followActivity.activeAction = false;
+    finalizeFollowTerminal("Stopped: " + stopCause,
+      followTimestampMs(ev.ts) || Date.now());
   }
   followActivity.telemetry = followTelemetryEvent(followActivity.telemetry, ev);
   paintRunProgress();
@@ -2580,6 +2801,8 @@ function buildToolRow(info, argsText, ev, opts) {
   head.appendChild(actionEl);
   head.appendChild(toggleLabel);
   head.appendChild(durationEl);
+  const subagentBadge = opts && opts.subagent ? followSubagentBadge(opts.subagent) : null;
+  if (subagentBadge) head.appendChild(subagentBadge);
   const preview = followElement("div", "ev-preview");
   preview.hidden = true;
   const previewLine = followElement("span", "ev-preview-line", "");
@@ -2647,7 +2870,10 @@ function followToolStartNode(ev) {
   const args = followArgsObject(d);
   const info = describeToolCall(followToolName(d), args);
   const key = allocateToolRowKey(d);
-  const handle = buildToolRow(info, followArgsText(args), ev, { running: true });
+  const handle = buildToolRow(info, followArgsText(args), ev, {
+    running: !followActivity.terminal,
+    subagent: followSubagentContext(ev),
+  });
   followActivity.toolRows[key] = handle;
   return handle.row;
 }
@@ -2662,7 +2888,10 @@ function followToolCompleteNode(ev) {
   }
   const args = followArgsObject(d);
   const info = describeToolCall(followToolName(d), args);
-  const fresh = buildToolRow(info, followArgsText(args), ev, { running: false });
+  const fresh = buildToolRow(info, followArgsText(args), ev, {
+    running: false,
+    subagent: followSubagentContext(ev),
+  });
   updateToolRowResult(fresh, ev);
   return fresh.row;
 }
@@ -2671,7 +2900,7 @@ function followThinkingPreview(text) {
   return middleEllipsis(text, FOLLOW_SUMMARY_MAX);
 }
 
-function buildThinkingNode(text) {
+function buildThinkingNode(text, subagent) {
   const el = document.createElement("div");
   el.className = "ev thinking";
   const head = document.createElement("button");
@@ -2686,6 +2915,8 @@ function buildThinkingNode(text) {
   head.appendChild(label);
   head.appendChild(preview);
   head.appendChild(toggle);
+  const subagentBadge = followSubagentBadge(subagent);
+  if (subagentBadge) head.appendChild(subagentBadge);
   const body = followElement("div", "ev-thinking-text", text);
   body.hidden = true;
   if (body.setAttribute) {
@@ -2718,7 +2949,7 @@ function followThinkingNode(ev) {
     }
     return followActivity.thinkingNode;
   }
-  const handle = buildThinkingNode(text);
+  const handle = buildThinkingNode(text, followSubagentContext(ev));
   if (ev.type === "assistant.thought_delta") {
     followActivity.thinkingNode = handle.el;
     followActivity.thinkingBody = handle.body;
@@ -2736,6 +2967,7 @@ function followTimingEventNode(ev) {
   const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
   const durationMs = followDurationValue(ev && ev.duration_ms);
   if (durationMs === null) return null;
+  const subagent = followSubagentContext(ev);
   let label = "";
   let text = "";
   if (ev.type === "model.call_finished" || ev.type === "model.call_failure") {
@@ -2743,9 +2975,9 @@ function followTimingEventNode(ev) {
     text = followFormatMs(durationMs);
   } else if (ev.type === "assistant.turn_end") {
     const turnId = d.turnId == null ? "" : followCollapseSpace(d.turnId);
-    label = "turn" + (/^\d+$/.test(turnId)
+    label = (subagent ? "subagent turn" : "turn") + (/^\d+$/.test(turnId)
       ? " " + (parseInt(turnId, 10) + 1) : "");
-    const rollup = turnId
+    const rollup = turnId && !subagent
       ? followTurnTiming(followActivity.timing, { turnId: turnId, turns: 0 })
       : null;
     text = [followFormatMs(durationMs)]
@@ -2758,6 +2990,8 @@ function followTimingEventNode(ev) {
   el.className = "ev timing";
   el.appendChild(followElement("span", "k", label));
   el.appendChild(followElement("span", "ev-text", text));
+  const badge = followSubagentBadge(subagent);
+  if (badge) el.appendChild(badge);
   return el;
 }
 // --8<-- end follow-activity:dom
