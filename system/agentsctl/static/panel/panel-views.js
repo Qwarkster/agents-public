@@ -2276,6 +2276,27 @@ function providersFormHtml() {
     "</div>" +
     "</form>";
 }
+// One restart state for the Providers panel, derived from /api/providers so
+// every surface agrees with the header #restart-indicator (which reads
+// /api/state.restart_pending.queued):
+//   queued: a restart is actually queued (pending_restart); show the queued
+//     wording and never a contradiction.
+//   appliedWaiting (apply_pending): copilot.env was rewritten by an apply
+//     and no restart is queued, so the service is not active yet; the wording
+//     says that instead of implying a restart is pending.
+//   envDiffers (restart_required / !matches_active without apply_pending):
+//     copilot.env was edited by hand and differs; informational only.
+// Returns { queued, appliedWaiting, envDiffers } (also exercised by tests).
+function providersRestartModel(data) {
+  const d = data && typeof data === "object" ? data : {};
+  const pending = d.restart_pending && typeof d.restart_pending === "object"
+    ? d.restart_pending : {};
+  const queued = pending.queued === true || d.state === "pending_restart";
+  const appliedWaiting = !queued && d.state === "apply_pending";
+  const envDiffers = !queued && !appliedWaiting &&
+    (d.restart_required === true || d.matches_active === false);
+  return { queued, appliedWaiting, envDiffers };
+}
 function providersRender() {
   const box = $("#providers");
   if (!box) return;
@@ -2289,14 +2310,21 @@ function providersRender() {
   const eff = data.effective || {};
   const active = data.active;
   const pending = data.restart_pending || {};
+  const rec = providersRestartModel(data);
   let stateText = "healthy";
   let stateClass = "ok";
-  if (data.state === "pending_restart") {
-    stateText = "restart pending" + (pending.reason ? ": " + pending.reason : "");
+  if (rec.queued) {
+    stateText = "restart queued" + (pending.reason ? ": " + pending.reason : "");
     stateClass = "warn";
-  } else if (data.state === "apply_pending") {
-    stateText = "copilot.env differs from the active service";
+  } else if (rec.appliedWaiting) {
+    // copilot.env was changed by an apply (a provider switch or rollback)
+    // but no restart is queued: say so plainly and never paint a pending
+    // badge beside a hidden header chip.
+    stateText = "applied to copilot.env; not active until the next supervisor restart";
     stateClass = "warn";
+  } else if (rec.envDiffers) {
+    stateText = "edited copilot.env differs from the active service; not a queued restart";
+    stateClass = "dim";
   } else if (active && !active.has_key) {
     stateText = "active service has no key";
     stateClass = "bad";
@@ -2418,6 +2446,18 @@ async function providersSubmit(ev) {
     if (keyEl) keyEl.value = "";
   }
 }
+// A provider apply/rollback message that matches the real state: "restart
+// queued" only when the server says a restart is actually queued, so the
+// message never lingers after the restart completed.
+function providersActionMessage(prefix, result) {
+  const rec = providersRestartModel(result);
+  if (rec.queued) return prefix + "; restart queued.";
+  if (rec.appliedWaiting) {
+    return prefix + "; applied to copilot.env. Activation waits for the next supervisor restart.";
+  }
+  if (rec.envDiffers) return prefix + "; copilot.env differs from the active service.";
+  return prefix + "; active now.";
+}
 async function providersActivate() {
   const view = state.providers;
   if (view.busy) return;
@@ -2433,7 +2473,7 @@ async function providersActivate() {
     const result = await post("/api/providers/activate", { service_id: serviceId, model: model });
     view.busy = false;
     view.data = result;
-    view.message = "Switched active provider; supervisor restart queued.";
+    view.message = providersActionMessage("Switched active provider", result);
     providersRender();
   } catch (err) {
     view.busy = false;
@@ -2461,7 +2501,7 @@ async function providersRollback() {
     const result = await post("/api/providers/rollback", {});
     view.busy = false;
     view.data = result;
-    view.message = "Restored previous copilot.env backup; supervisor restart queued.";
+    view.message = providersActionMessage("Restored previous copilot.env backup", result);
     providersRender();
   } catch (err) {
     view.busy = false;
