@@ -570,59 +570,115 @@ def row_to_dict(row: sqlite3.Row) -> dict:
     return {key: row[key] for key in row.keys()}
 
 
+_AGENT_UPSERT = """
+    INSERT INTO agents(name, role, profile_path, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+        role = excluded.role,
+        profile_path = excluded.profile_path,
+        updated_at = excluded.updated_at
+    WHERE agents.role IS NOT excluded.role
+       OR agents.profile_path IS NOT excluded.profile_path
+"""
+
+_PROJECT_UPSERT = """
+    INSERT INTO projects(slug, repo, path, lead, contributors_json, policy_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(slug) DO UPDATE SET
+        repo = excluded.repo,
+        path = excluded.path,
+        lead = excluded.lead,
+        contributors_json = excluded.contributors_json,
+        policy_json = excluded.policy_json,
+        updated_at = excluded.updated_at
+    WHERE projects.repo IS NOT excluded.repo
+       OR projects.path IS NOT excluded.path
+       OR projects.lead IS NOT excluded.lead
+       OR projects.contributors_json IS NOT excluded.contributors_json
+       OR projects.policy_json IS NOT excluded.policy_json
+"""
+
+
+def _apply_registry_upserts(conn: sqlite3.Connection, changes: list[tuple[str, tuple]]) -> None:
+    """Apply registry changes in one transaction: one write-lock wait, not N."""
+    if not changes:
+        return
+    if conn.in_transaction:
+        for sql, params in changes:
+            conn.execute(sql, params)
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for sql, params in changes:
+            conn.execute(sql, params)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+
+
 def register_agents(conn: sqlite3.Connection, org, home: Path) -> None:
+    """Register the roster, writing only when a row actually differs.
+
+    Every CLI invocation opens the DB through this. Running an upsert per agent
+    unconditionally took the write lock even when nothing changed, so a smoke
+    check such as ``update``'s ``status --no-prs`` stalled behind the
+    supervisor's writes on the multi-GB runtime DB (and timed out at 300s).
+    """
+    existing = {
+        row["name"]: (row["role"], row["profile_path"])
+        for row in conn.execute("SELECT name, role, profile_path FROM agents")
+    }
     now = iso()
+    changes: list[tuple[str, tuple]] = []
     for agent in org.agents.values():
-        conn.execute(
-            """
-            INSERT INTO agents(name, role, profile_path, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET
-                role = excluded.role,
-                profile_path = excluded.profile_path,
-                updated_at = excluded.updated_at
-            WHERE agents.role IS NOT excluded.role
-               OR agents.profile_path IS NOT excluded.profile_path
-            """,
-            (agent.name, agent.role, str(agent.profile_dir(home)), now),
-        )
+        profile_path = str(agent.profile_dir(home))
+        if existing.get(agent.name) == (agent.role, profile_path):
+            continue
+        changes.append((_AGENT_UPSERT, (agent.name, agent.role, profile_path, now)))
+    _apply_registry_upserts(conn, changes)
 
 
 def register_projects(conn: sqlite3.Connection, org) -> None:
-    now = iso()
-    for project in org.projects.values():
-        conn.execute(
-            """
-            INSERT INTO projects(slug, repo, path, lead, contributors_json, policy_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                repo = excluded.repo,
-                path = excluded.path,
-                lead = excluded.lead,
-                contributors_json = excluded.contributors_json,
-                policy_json = excluded.policy_json,
-                updated_at = excluded.updated_at
-            WHERE projects.repo IS NOT excluded.repo
-               OR projects.path IS NOT excluded.path
-               OR projects.lead IS NOT excluded.lead
-               OR projects.contributors_json IS NOT excluded.contributors_json
-               OR projects.policy_json IS NOT excluded.policy_json
-            """,
-            (
-                project.slug,
-                project.repo,
-                project.path,
-                project.lead,
-                dumps(project.contributors),
-                dumps(
-                    {
-                        "merge_policy": project.merge_policy,
-                        "allow": project.allow,
-                        "deny": project.deny,
-                        "max_credits": project.max_credits,
-                        "sandbox": project.sandbox,
-                    }
-                ),
-                now,
-            ),
+    existing = {
+        row["slug"]: (
+            row["repo"],
+            row["path"],
+            row["lead"],
+            row["contributors_json"],
+            row["policy_json"],
         )
+        for row in conn.execute(
+            "SELECT slug, repo, path, lead, contributors_json, policy_json FROM projects"
+        )
+    }
+    now = iso()
+    changes: list[tuple[str, tuple]] = []
+    for project in org.projects.values():
+        contributors_json = dumps(project.contributors)
+        policy_json = dumps(
+            {
+                "merge_policy": project.merge_policy,
+                "allow": project.allow,
+                "deny": project.deny,
+                "max_credits": project.max_credits,
+                "sandbox": project.sandbox,
+            }
+        )
+        desired = (
+            project.repo,
+            project.path,
+            project.lead,
+            contributors_json,
+            policy_json,
+        )
+        if existing.get(project.slug) == desired:
+            continue
+        changes.append(
+            (_PROJECT_UPSERT, (project.slug, *desired, now))
+        )
+    _apply_registry_upserts(conn, changes)
