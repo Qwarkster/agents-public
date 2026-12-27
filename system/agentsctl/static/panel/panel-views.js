@@ -60,20 +60,26 @@ function initPanelRefresh() {
 function eventNode(ev) {
   const t = ev.type;
   const d = ev.data || {};
+  const subagent = followSubagentContext(ev);
+  const lifecycle = followSubagentLifecycleNode(ev, subagent);
+  if (lifecycle) return lifecycle;
   const el = document.createElement("div");
   el.className = "ev";
+  const badge = followSubagentBadge(subagent);
 
   if (t === "user.message") {
     el.className += " user";
     el.appendChild(followElement("span", "k", "→ prompt"));
     el.appendChild(followElement("span", "txt",
       String(d.content || d.text || "").slice(0, 4000)));
+    if (badge) el.appendChild(badge);
     return el;
   }
   if (t === "session.steer") {
     el.className += " user";
     el.appendChild(followElement("span", "k", "⚡ steer"));
     el.appendChild(followElement("span", "txt", d.text || ""));
+    if (badge) el.appendChild(badge);
     return el;
   }
   if (t === "assistant.message") {
@@ -82,6 +88,7 @@ function eventNode(ev) {
     el.className += " agent";
     el.appendChild(followElement("span", "k", "agent"));
     el.appendChild(followElement("span", "txt", text.slice(0, 8000)));
+    if (badge) el.appendChild(badge);
     return el;
   }
   if (t === "assistant.reasoning" || t === "assistant.thought_delta" ||
@@ -102,6 +109,7 @@ function eventNode(ev) {
     el.className += " warn";
     el.appendChild(followElement("span", "k", "! warning"));
     el.appendChild(followElement("span", "txt", d.message || ""));
+    if (badge) el.appendChild(badge);
     return el;
   }
   if (t === "result") {
@@ -109,6 +117,7 @@ function eventNode(ev) {
     const usage = d.usage || {};
     el.textContent = "done · exit " + (d.exitCode != null ? d.exitCode : "?") +
       (usage.totalApiDurationMs ? " · " + Math.round(usage.totalApiDurationMs / 1000) + "s api" : "");
+    if (badge) el.appendChild(badge);
     return el;
   }
   return null;
@@ -974,6 +983,38 @@ function restoreSelection() {
 
 async function loadEvents(runId) {
   const data = await api("/api/runs/" + runId + "/events?after=0");
+  // The events route pages at 1000 rows. Keep reading after the last seq so
+  // a long or stopped run replays its history through the final event, not
+  // only the first page.
+  const events = Array.isArray(data.events) ? data.events.slice() : [];
+  let after = 0;
+  let pages = 1;
+  const track = (ev) => {
+    if (!ev) return;
+    const seq = ev.seq != null ? Number(ev.seq) : 0;
+    if (Number.isFinite(seq) && seq > after) after = seq;
+  };
+  events.forEach(track);
+  let page = data;
+  while (page && Array.isArray(page.events) && page.events.length === 1000 &&
+         after > 0 && pages < 500) {
+    let next;
+    try {
+      next = await api("/api/runs/" + runId + "/events?after=" +
+        encodeURIComponent(String(after)));
+    } catch (_) { break; }
+    if (!next || !Array.isArray(next.events) || !next.events.length) break;
+    const previous = after;
+    next.events.forEach((ev) => {
+      if (!ev) return;
+      events.push(ev);
+      track(ev);
+    });
+    pages += 1;
+    if (after <= previous) break;
+    page = next;
+  }
+  data.events = events;
   $("#transcript").innerHTML = "";
   $("#transcript").classList.remove("empty");
   // Seed the run timing snapshot before replaying events so turn-end rows can
@@ -995,7 +1036,9 @@ async function loadEvents(runId) {
   }
   applyFollowTelemetry({
     run_id: runId,
+    status: data.run && data.run.status,
     turns: data.run && data.run.turns,
+    subagent_turns: data.run && data.run.subagent_turns,
     turn_id: data.run && data.run.turn_id,
     usage: usage && typeof usage === "object" ? usage : null,
     timing: data.timing || (data.run && data.run.timing) || null,
@@ -1307,8 +1350,10 @@ async function openRun(runId, opts) {
       };
       actions.appendChild(steer);
     }
-    startStream(run.id);
   }
+  // Stream even for a terminal run: the server replays any events written
+  // after the /events page and then closes, so a stop never leaves a tail gap.
+  startStream(run.id);
   // Opening a run rebuilds #d-actions, which used to drop the Done that
   // openMessage had just added for a user_review item. Re-add it here so the
   // review stays acknowledgeable while it is on screen.

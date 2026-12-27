@@ -942,6 +942,22 @@
   .ev.tool.ok { border-left: 3px solid var(--ok); }
   .ev.tool.bad { border-left: 3px solid var(--bad); }
   .ev.tool.running { border-left: 3px solid var(--accent); }
+  .ev.tool.stopped { border-left: 3px solid var(--dim); }
+  .ev.tool.stopped .ev-status { color: var(--dim); }
+  .ev-subagent { flex: 0 0 auto; color: var(--review); font-size: 11px; line-height: 1.35;
+      border: 1px solid var(--line); border-radius: 999px; padding: 0 5px;
+      white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+      order: 4; }
+  .ev .ev-subagent { display: inline-block; margin-top: 2px; }
+  .ev.subagent { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px;
+      border-left: 2px solid var(--review); padding: 2px 0 2px 8px; color: var(--dim); }
+  .ev.subagent.started { border-left-color: var(--accent); }
+  .ev.subagent.completed { border-left-color: var(--ok); }
+  .ev.subagent.failed { border-left-color: var(--bad); }
+  .ev.subagent.stopped { border-left-color: var(--dim); }
+  .ev.subagent .k { display: inline; margin: 0; }
+  .ev-subagent-name { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+  .ev-subagent-desc { color: var(--dim); overflow-wrap: anywhere; }
   .ev-tool-head { display: flex; align-items: flex-start; gap: 6px; width: 100%;
       min-width: 0; margin: 0; padding: 0; text-align: left; background: transparent;
       border: 0; color: inherit; font: inherit; font-size: 12.5px; line-height: 1.35;
@@ -987,6 +1003,8 @@
   @media (max-width: 600px) {
     #run-progress { padding: 5px 6px; }
     .ev-preview, .ev-details { margin-left: 0; }
+    .ev-tool-head { flex-wrap: wrap; }
+    .ev-tool-head .ev-subagent { order: 5; }
   }
   .composer { display: flex; flex-direction: column; min-height: 0;
               min-width: 0; overflow-y: auto; }

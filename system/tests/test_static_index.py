@@ -9845,6 +9845,511 @@ console.log(JSON.stringify({
         node = self._block("function eventNode", "function appendEvents")
         self.assertIn('return followTimingEventNode(ev);', node)
 
+    @unittest.skipUnless(NODE, "node is required to exercise subagent turn telemetry")
+    def test_follow_subagent_turns_and_terminal_notices_stay_labeled(self):
+        body = r'''
+const mainStart = followTelemetryEvent(followTelemetryInit(), {
+  type: "assistant.turn_start", data: { turnId: "0" },
+});
+const started = followTelemetryEvent(mainStart, {
+  type: "subagent.started", agentId: "w-a",
+  data: { toolCallId: "call-a", agentDisplayName: "p3c-worker-a",
+          agentDescription: "migrate" },
+});
+const subTurnOne = followTelemetryEvent(started, {
+  type: "assistant.turn_start", agentId: "w-a",
+  data: { turnId: "0", parentToolCallId: "call-a" },
+});
+const subTurnTwo = followTelemetryEvent(subTurnOne, {
+  type: "assistant.turn_start", agentId: "w-a",
+  data: { turnId: "1", parentToolCallId: "call-a" },
+});
+const server = followTelemetryRun(subTurnTwo, {
+  turns: 60, subagent_turns: 59, turn_id: "59", usage: null,
+});
+const model = progressHeaderModel({
+  agent: "frontend", status: "failed", startedMs: 0, nowMs: 0,
+  turn: followTurnNumber(server), subagentTurns: server.subagentTurns,
+});
+const onlyMain = progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+  turn: 4, subagentTurns: 0,
+});
+const notice = (ev) => followTurnBudgetNotice(ev);
+console.log(JSON.stringify({
+  mainTurn: followTurnNumber(mainStart),
+  subTurnOne: { turn: followTurnNumber(subTurnOne),
+                subTurns: subTurnOne.subagentTurns },
+  subTurnTwo: { turn: followTurnNumber(subTurnTwo),
+                subTurns: subTurnTwo.subagentTurns },
+  serverTurn: followTurnNumber(server),
+  serverSubTurns: server.subagentTurns,
+  model: { turn: model.turn, main: model.mainTurns, sub: model.subagentTurns,
+           total: model.totalTurns },
+  text: progressHeaderText(model),
+  onlyMain: onlyMain.turn,
+  notices: {
+    warning: notice({ type: "session.warning",
+      data: { turn_budget: { turns: 118, limit: 120 } } }),
+    message: notice({ type: "session.warning",
+      data: { message: "Turn budget: this run has used 119 of 120 model turns." } }),
+    steer: notice({ type: "session.steer", data: { kind: "turn_budget" } }),
+    other: notice({ type: "session.warning", data: { message: "Read cluster" } }),
+    noticeEvent: notice({ type: "notice", data: { kind: "turn_budget" } }),
+  },
+  terminal: {
+    failed: followTerminalStatus("failed"),
+    completed: followTerminalStatus("completed"),
+    cancelled: followTerminalStatus("cancelled"),
+    running: followTerminalStatus("running"),
+    queued: followTerminalStatus("queued"),
+  },
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        self.assertEqual(report["mainTurn"], 1)
+        # Subagent turns restart at 0 per worker and must not move the main
+        # turn counter or its current turnId.
+        self.assertEqual(report["subTurnOne"], {"turn": 1, "subTurns": 1})
+        self.assertEqual(report["subTurnTwo"], {"turn": 1, "subTurns": 2})
+        # Server telemetry is authoritative and labels main vs subagent vs total.
+        self.assertEqual(report["serverTurn"], 60)
+        self.assertEqual(report["serverSubTurns"], 59)
+        self.assertEqual(report["model"], {
+            "turn": "turn 60 main · 59 subagent turns · 119 total turns",
+            "main": 60, "sub": 59, "total": 119,
+        })
+        self.assertIn("turn 60 main · 59 subagent turns · 119 total turns",
+                      report["text"])
+        self.assertEqual(report["onlyMain"], "turn 4")
+        self.assertEqual(report["notices"], {
+            "warning": True, "message": True, "steer": True,
+            "other": False, "noticeEvent": True,
+        })
+        self.assertEqual(report["terminal"], {
+            "failed": True, "completed": True, "cancelled": True,
+            "running": False, "queued": False,
+        })
+
+    @unittest.skipUnless(NODE, "node is required to exercise stopped runs")
+    def test_follow_stopped_run_closes_tools_and_labels_subagent_activity(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.type = "";
+    this.title = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_stop", lastSeq: 0, follow: false };
+const progressEls = {
+  "#run-progress": new El("div"), "#rp-subject": new El("div"),
+  "#rp-agent": new El("span"), "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"), "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"), "#rp-last": new El("span"),
+  "#rp-tools": new El("span"), "#rp-timing": new El("div"),
+  "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-turntiming": new El("span"), "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const transcriptEl = new El("div");
+const $ = (sel) => (sel === "#transcript" ? transcriptEl : progressEls[sel] || null);
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+Date.now = () => Date.parse("2026-01-01T00:29:45Z");
+''' + self._block("function eventNode", "// --8<-- log-follower:pure")
+        body = r'''
+function allText(el) {
+  if (!el) return "";
+  let out = el.textContent || "";
+  (el.children || []).forEach((child) => { out += " " + allText(child); });
+  return out.split(/\s+/).join(" ").trim();
+}
+function tags(el) {
+  if (!el) return [];
+  let out = [el.tagName || ""];
+  (el.children || []).forEach((child) => { out = out.concat(tags(child)); });
+  return out;
+}
+function snap() {
+  return {
+    status: progressEls["#rp-status"].textContent,
+    tools: progressEls["#rp-tools"].textContent,
+    turn: progressEls["#rp-turn"].textContent,
+    action: progressEls["#rp-action"].textContent,
+    aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+    timers: Object.keys(__timers).length,
+    running: followActivity.running,
+    terminal: followActivity.terminal,
+    rows: transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) })),
+    rowsText: transcriptEl.children.map(allText),
+    tagNames: tags(transcriptEl),
+  };
+}
+function rowWith(text) {
+  return transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) }))
+    .filter((row) => row.text.indexOf(text) >= 0);
+}
+beginFollowRun({
+  id: "run_stop", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z",
+});
+const events = [
+  { seq: 1, type: "assistant.turn_start", ts: "2026-01-01T00:29:00Z",
+    data: { turnId: "50" } },
+  { seq: 2, type: "tool.execution_start", ts: "2026-01-01T00:29:00Z",
+    data: { toolCallId: "main-1", toolName: "bash",
+            arguments: { command: "pytest -q" } } },
+  { seq: 3, type: "tool.execution_start", ts: "2026-01-01T00:29:00Z",
+    data: { toolCallId: "main-2", toolName: "view",
+            arguments: { path: "src/app.py" } } },
+  { seq: 4, type: "subagent.started", ts: "2026-01-01T00:29:01Z",
+    agentId: "w-a",
+    data: { toolCallId: "call-a", agentName: "general-purpose",
+            agentDisplayName: "p3c-worker-a",
+            agentDescription: "Migrate <b>config</b> roles" } },
+  { seq: 5, type: "tool.execution_start", ts: "2026-01-01T00:29:02Z",
+    agentId: "w-a",
+    data: { toolCallId: "w-tool", toolName: "view",
+            arguments: { path: "worker.py" }, parentToolCallId: "call-a" } },
+  { seq: 6, type: "assistant.message", ts: "2026-01-01T00:29:03Z",
+    agentId: "w-a",
+    data: { content: "worker finished", turnId: "0",
+            parentToolCallId: "call-a", outputTokens: 40 } },
+  { seq: 7, type: "tool.execution_complete", ts: "2026-01-01T00:29:04Z",
+    agentId: "w-a",
+    data: { toolCallId: "w-tool", success: true, result: { content: "ok" },
+            parentToolCallId: "call-a" } },
+  { seq: 8, type: "tool.execution_complete", ts: "2026-01-01T00:29:05Z",
+    data: { success: false, error: { message: "orphan failure" },
+            result: { content: "" } } },
+  { seq: 9, type: "subagent.completed", ts: "2026-01-01T00:29:06Z",
+    agentId: "w-a",
+    data: { toolCallId: "call-a", agentDisplayName: "p3c-worker-a" } },
+];
+appendEvents(events);
+const beforeStop = snap();
+appendEvents([
+  { seq: 10, type: "session.warning", ts: "2026-01-01T00:29:51Z",
+    data: { message: "Turn budget: this run has used 119 of 120 model turns.",
+            turn_budget: { turns: 119, limit: 120 } } },
+]);
+const stopped = snap();
+applyFollowTelemetry({
+  run_id: "run_stop", status: "failed", turns: 60, subagent_turns: 59,
+  turn_id: "59", ended_at: "2026-01-01T00:31:39Z",
+});
+const failed = snap();
+appendEvents([
+  { seq: 11, type: "tool.execution_complete", ts: "2026-01-01T00:31:39Z",
+    data: { toolCallId: "main-1", success: true, result: { content: "late ok" } } },
+]);
+const late = snap();
+appendEvents([
+  { seq: 12, type: "subagent.started", ts: "2026-01-01T00:31:40Z",
+    agentId: "w-b",
+    data: { toolCallId: "call-b", agentName: "general-purpose",
+            agentDisplayName: 'p3c-worker-<img src=x onerror="boom()">',
+            agentDescription: "hostile name" } },
+]);
+const hostile = snap();
+clearFollowActivity();
+beginFollowRun({
+  id: "run_result", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z",
+});
+appendEvents([
+  { seq: 1, type: "tool.execution_start", ts: "2026-01-01T00:00:01Z",
+    data: { toolCallId: "r-1", toolName: "bash",
+            arguments: { command: "sleep 1" } } },
+]);
+const startedAgain = snap();
+appendEvents([
+  { seq: 2, type: "result", ts: "2026-01-01T00:00:05Z",
+    data: { exitCode: 0 } },
+]);
+const resultDone = snap();
+console.log(JSON.stringify({
+  beforeStop, stopped, failed, late,
+  hostileRows: hostile.rows.filter((row) =>
+    row.text.indexOf("p3c-worker-<img") >= 0),
+  hostileTags: hostile.tagNames,
+  startedAgain, resultDone,
+  stoppedRowsLate: late.rows.filter((row) => row.cls === "ev tool stopped"),
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        before = report["beforeStop"]
+        # Unmatched completions do not steal another open tool's running slot.
+        self.assertEqual(before["running"], 2)
+        self.assertEqual(before["tools"], "2 tool calls · 2 running · 1 failed")
+        self.assertEqual(before["turn"], "turn 51")
+        self.assertEqual(before["timers"], 1)
+        stopped = report["stopped"]
+        # A turn-budget notice is terminal: clock stops, running indicators
+        # close, and both open rows become explicit stopped rows.
+        self.assertTrue(stopped["terminal"])
+        self.assertEqual(stopped["status"], "ended")
+        self.assertEqual(stopped["running"], 0)
+        self.assertEqual(stopped["timers"], 0)
+        self.assertEqual(stopped["tools"], "2 tool calls · 1 failed")
+        self.assertEqual(stopped["action"], "last: Stopped: turn budget reached")
+        self.assertNotIn("running", stopped["tools"])
+        stopped_rows = [r for r in stopped["rows"] if r["cls"] == "ev tool stopped"]
+        self.assertEqual(len(stopped_rows), 2)
+        for row in stopped_rows:
+            self.assertIn("Stopped before tool finished", row["text"])
+        started_rows = [r for r in stopped["rows"] if r["cls"] == "ev subagent started"]
+        self.assertEqual(len(started_rows), 1)
+        self.assertIn("subagent started", started_rows[0]["text"])
+        self.assertIn("p3c-worker-a", started_rows[0]["text"])
+        self.assertIn("Migrate <b>config</b> roles", started_rows[0]["text"])
+        completed_rows = [r for r in stopped["rows"] if r["cls"] == "ev subagent completed"]
+        self.assertEqual(len(completed_rows), 1)
+        self.assertIn("subagent completed", completed_rows[0]["text"])
+        # Worker tool and message rows are labeled by the started display name.
+        worker_tool = [r for r in stopped["rows"]
+                       if "Reading file worker.py" in r["text"]]
+        self.assertEqual(len(worker_tool), 1)
+        self.assertIn("subagent p3c-worker-a", worker_tool[0]["text"])
+        worker_msg = [r for r in stopped["rows"]
+                      if "worker finished" in r["text"]]
+        self.assertEqual(len(worker_msg), 1)
+        self.assertIn("subagent p3c-worker-a", worker_msg[0]["text"])
+        orphan = [r for r in stopped["rows"]
+                  if r["cls"] == "ev tool bad" and "orphan failure" in r["text"]]
+        self.assertEqual(len(orphan), 1)
+        self.assertIn("Tool call", orphan[0]["text"])
+        failed = report["failed"]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["running"], 0)
+        self.assertEqual(failed["timers"], 0)
+        self.assertEqual(failed["turn"],
+                         "turn 60 main · 59 subagent turns · 119 total turns")
+        self.assertIn("turn 60 main · 59 subagent turns · 119 total turns",
+                      failed["aria"])
+        # A late completion after the stop updates its row without reopening
+        # the running indicator; the other open tool stays stopped.
+        late = report["late"]
+        self.assertEqual(late["running"], 0)
+        self.assertEqual(late["tools"], "3 tool calls · 1 failed")
+        self.assertEqual(len(report["stoppedRowsLate"]), 1)
+        main_one = [r for r in late["rows"]
+                    if "Running tests: pytest -q" in r["text"]]
+        self.assertEqual(len(main_one), 1)
+        self.assertEqual(main_one[0]["cls"], "ev tool ok")
+        self.assertIn("✓", main_one[0]["text"])
+        # Hostile display names stay text (no injected image element).
+        hostile_rows = report["hostileRows"]
+        self.assertEqual(len(hostile_rows), 1)
+        self.assertIn('p3c-worker-<img src=x onerror="boom()">', hostile_rows[0]["text"])
+        self.assertNotIn("IMG", report["hostileTags"])
+        # A result event also closes in-flight tools and stops the clock.
+        self.assertEqual(report["startedAgain"]["timers"], 1)
+        result_done = report["resultDone"]
+        self.assertEqual(result_done["status"], "completed")
+        self.assertEqual(result_done["running"], 0)
+        self.assertEqual(result_done["timers"], 0)
+        self.assertEqual(result_done["tools"], "0 tool calls")
+        self.assertEqual(result_done["action"], "last: Run completed (exit 0)")
+
+    @unittest.skipUnless(NODE, "node is required to exercise event paging")
+    def test_follow_history_replays_past_the_1000_event_page_through_stop(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.type = "";
+    this.title = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "", lastSeq: 0, follow: false, overview: { active: [] } };
+const progressEls = {
+  "#run-progress": new El("div"), "#rp-subject": new El("div"),
+  "#rp-agent": new El("span"), "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"), "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"), "#rp-last": new El("span"),
+  "#rp-tools": new El("span"), "#rp-timing": new El("div"),
+  "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-turntiming": new El("span"), "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const transcriptEl = new El("div");
+transcriptEl.classList = { removed: [], remove(c) { this.removed.push(c); } };
+const $ = (sel) => (sel === "#transcript" ? transcriptEl : progressEls[sel] || null);
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+const calls = [];
+const run = {
+  id: "run_long", status: "failed", turns: 60, subagent_turns: 59,
+  turn_id: "59", started_at: "2026-01-01T00:00:00Z",
+  ended_at: "2026-01-01T00:31:39Z",
+  usage: { running_total: 1000, last_call: 10, requests: 2 },
+};
+function ev(seq, type, data) {
+  return { seq, type, ts: "2026-01-01T00:20:00Z", data: data || {} };
+}
+const pageOne = [];
+for (let i = 1; i <= 998; i++) pageOne.push(ev(i, "context.truncated", {}));
+pageOne.push(ev(999, "tool.execution_start",
+  { toolCallId: "tail-1", toolName: "bash", arguments: { command: "pytest" } }));
+pageOne.push(ev(1000, "tool.execution_complete",
+  { toolCallId: "tail-1", success: true, result: { content: "ok" } }));
+const pageTwo = [ev(1001, "tool.execution_start",
+  { toolCallId: "open-stop", toolName: "view", arguments: { path: "late.py" } })];
+for (let i = 1002; i <= 1011; i++) pageTwo.push(ev(i, "context.truncated", {}));
+pageTwo.push(ev(1012, "assistant.message",
+  { content: "tail event 1012", turnId: "59" }));
+async function api(path) {
+  calls.push(path);
+  const m = path.match(/^\/api\/runs\/run_long\/events\?after=(\d+)$/);
+  if (!m) throw new Error("unexpected " + path);
+  const after = Number(m[1]);
+  if (after === 0) return { run: run, events: pageOne, timing: null };
+  if (after === 1000) return { run: run, events: pageTwo, timing: null };
+  return { run: run, events: [], timing: null };
+}
+''' + self._block("function eventNode", "// --8<-- log-follower:pure") + "\n" + \
+            self._block("async function loadEvents", "function stopStream")
+        body = r'''
+function allText(el) {
+  if (!el) return "";
+  let out = el.textContent || "";
+  (el.children || []).forEach((child) => { out += " " + allText(child); });
+  return out.split(/\s+/).join(" ").trim();
+}
+(async () => {
+  const data = await loadEvents("run_long");
+  const rows = transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) }));
+  console.log(JSON.stringify({
+    calls,
+    returned: data.events.length,
+    lastSeq: data.events[data.events.length - 1].seq,
+    stateLastSeq: state.lastSeq,
+    status: progressEls["#rp-status"].textContent,
+    turn: progressEls["#rp-turn"].textContent,
+    tools: progressEls["#rp-tools"].textContent,
+    action: progressEls["#rp-action"].textContent,
+    aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+    timers: Object.keys(__timers).length,
+    running: followActivity.running,
+    terminal: followActivity.terminal,
+    lastRowText: rows.length ? rows[rows.length - 1].text : "",
+    rows,
+  }));
+})();
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        self.assertEqual(report["calls"], [
+            "/api/runs/run_long/events?after=0",
+            "/api/runs/run_long/events?after=1000",
+        ])
+        self.assertEqual(report["returned"], 1012)
+        self.assertEqual(report["lastSeq"], 1012)
+        self.assertEqual(report["stateLastSeq"], 1012)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["turn"],
+                         "turn 60 main · 59 subagent turns · 119 total turns")
+        self.assertEqual(report["tools"], "1 tool call")
+        self.assertNotIn("running", report["tools"])
+        self.assertEqual(report["timers"], 0)
+        self.assertEqual(report["running"], 0)
+        self.assertTrue(report["terminal"])
+        self.assertIn("tail event 1012", report["lastRowText"])
+        stopped = [r for r in report["rows"] if r["cls"] == "ev tool stopped"]
+        self.assertEqual(len(stopped), 1)
+        self.assertIn("late.py", stopped[0]["text"])
+        self.assertIn("Stopped before tool finished", stopped[0]["text"])
+        ok_rows = [r for r in report["rows"] if r["cls"] == "ev tool ok"]
+        self.assertEqual(len(ok_rows), 1)
+        self.assertIn("Running tests: pytest", ok_rows[0]["text"])
+
+    def test_follow_terminal_subagent_and_replay_wiring(self):
+        core = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        load = self._block("async function loadEvents", "function stopStream")
+        run = self._block("async function openRun", '$("#send").addEventListener')
+        node = self._block("function eventNode", "function appendEvents")
+        for name in ("followTurnBudgetNotice", "followTerminalStatus",
+                     "followEventIsSubagent", "subagentTurns"):
+            self.assertIn(name, core)
+        for name in ("finalizeFollowTerminal", "closeFollowRunningToolRows",
+                     "followSubagentLifecycleNode", "followSubagentContext"):
+            self.assertIn(name, dom)
+        self.assertIn("followSubagentContext(ev)", node)
+        self.assertIn("followSubagentLifecycleNode(ev, subagent)", node)
+        self.assertIn('followElement("span", "ev-subagent"', dom)
+        self.assertIn("page.events.length === 1000", load)
+        self.assertIn('"/events?after=" +', load)
+        self.assertIn("subagent_turns: data.run && data.run.subagent_turns", load)
+        self.assertIn("status: data.run && data.run.status", load)
+        self.assertLess(load.index("data.events = events;"),
+                        load.index("beginFollowRun(runInfo);"))
+        # A terminal run still streams so events written after the last page
+        # are replayed through the stop instead of leaving a tail gap.
+        self.assertIn("startStream(run.id);", run)
+        self.assertIn("// Stream even for a terminal run", run)
+        self.assertEqual(run.count("startStream(run.id);"), 1)
+        activity_css = self._block("/* Following panel run progress:",
+                                   "  .composer { display: flex;")
+        for token in (".ev.tool.stopped", ".ev-subagent", ".ev.subagent",
+                      ".ev-subagent-name", ".ev-tool-head .ev-subagent { order: 5; }"):
+            self.assertIn(token, activity_css)
+        self.assertIn("@media (max-width: 600px)", activity_css)
+        self.assertNotRegex(activity_css, r"#[0-9a-fA-F]{3,6}")
+
 
 class TestLogFollowerPanel(unittest.TestCase):
     """The log-follower panel reuses the agent-follow viewport for a source.
