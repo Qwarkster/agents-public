@@ -2497,6 +2497,7 @@ function finalizeFollowTerminal(reason, endedAtMs) {
 }
 
 function paintRunProgress() {
+  if (typeof followSyncModelCalls === "function") followSyncModelCalls();
   const box = $("#run-progress");
   if (!box) return;
   if (!followActivity.runId) {

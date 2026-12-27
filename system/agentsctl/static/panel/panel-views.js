@@ -57,6 +57,137 @@ function initPanelRefresh() {
 }
 // --8<-- end panel-refresh:pure
 
+// --8<-- follow-model-call:dom
+// In-flight model-call placeholder rows. A start registers a pending call and
+// renders a spinner; thinking events swap it for the thinking block, call-end
+// and next assistant/tool events remove it silently, and terminal run status
+// clears any leftover. Pairing is by turnId when present, else sequence.
+const followModelCalls = { runId: "", active: [], pending: null };
+
+function followCallTurnId(ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const raw = d.turnId !== undefined ? d.turnId : (d.turn_id !== undefined ? d.turn_id : d.turn);
+  return raw == null ? "" : followCollapseSpace(raw);
+}
+
+function followCallKey(ev) {
+  const turnId = followCallTurnId(ev);
+  if (turnId) return "turn:" + turnId;
+  const seq = ev && ev.seq != null ? String(ev.seq) : "";
+  return seq ? "seq:" + seq : "anon";
+}
+
+function followModelCallsLive() {
+  const status = String(followActivity.status || "").trim().toLowerCase();
+  if (!status) return true;
+  return followStatusInfo(status).cls === "running";
+}
+
+function followDetachCallNode(node) {
+  if (!node) return;
+  const parent = node.parentNode;
+  if (parent && typeof parent.removeChild === "function") {
+    try { parent.removeChild(node); } catch (e) { /* already detached */ }
+  } else {
+    node.hidden = true;
+  }
+}
+
+function followDropModelCalls(match) {
+  const kept = [];
+  (followModelCalls.active || []).forEach((entry) => {
+    if (!match || match(entry)) followDetachCallNode(entry.node);
+    else kept.push(entry);
+  });
+  followModelCalls.active = kept;
+}
+
+function followSyncModelCalls() {
+  const runId = String(followActivity.runId || "");
+  if (followModelCalls.runId !== runId) {
+    followModelCalls.runId = runId;
+    followModelCalls.active = [];
+    followModelCalls.pending = null;
+  }
+  if (!followModelCallsLive()) followDropModelCalls(null);
+}
+
+function followMatchModelCall(ev) {
+  const active = followModelCalls.active || [];
+  if (!active.length) return null;
+  const turnId = followCallTurnId(ev);
+  if (turnId) {
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i].turnId === turnId) return active[i];
+    }
+    return null;
+  }
+  return active[active.length - 1];
+}
+
+function followThinkingText(ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const raw = d.content !== undefined ? d.content
+    : (d.text !== undefined ? d.text : d.thinking);
+  return String(raw == null ? "" : raw).trim();
+}
+
+function followNoteModelCall(ev) {
+  if (!ev || !ev.type) return;
+  const t = String(ev.type);
+  followSyncModelCalls();
+  if (t === "model.call_start") {
+    const key = followCallKey(ev);
+    if (!followModelCallsLive()) { followModelCalls.pending = null; return; }
+    followDropModelCalls((entry) => entry.key === key);
+    followModelCalls.pending = {
+      key: key,
+      turnId: followCallTurnId(ev),
+      seq: ev.seq != null ? ev.seq : null,
+    };
+    return;
+  }
+  followModelCalls.pending = null;
+  if (t === "assistant.reasoning" || t === "assistant.thought_delta" ||
+      t === "assistant.reasoning_delta") {
+    if (!followThinkingText(ev)) return;
+    const match = followMatchModelCall(ev);
+    if (match) followDropModelCalls((entry) => entry === match);
+    return;
+  }
+  if (t === "model.call_finished" || t === "model.call_failure") {
+    const match = followMatchModelCall(ev);
+    if (match) followDropModelCalls((entry) => entry === match);
+    return;
+  }
+  if (t === "model.call_final_result") {
+    followDropModelCalls(null);
+    return;
+  }
+  if (/^(assistant\.|tool\.)|^result$/.test(t)) followDropModelCalls(null);
+}
+
+function followModelCallStartNode(ev) {
+  const pending = followModelCalls.pending;
+  followModelCalls.pending = null;
+  if (!pending || pending.key !== followCallKey(ev)) return null;
+  const row = document.createElement("div");
+  row.className = "ev model-call running";
+  if (row.setAttribute) {
+    row.setAttribute("role", "status");
+    row.setAttribute("aria-live", "polite");
+    row.setAttribute("aria-label", "Waiting for model response");
+  }
+  const spinner = followElement("span", "ev-model-spinner");
+  if (spinner.setAttribute) spinner.setAttribute("aria-hidden", "true");
+  row.appendChild(spinner);
+  row.appendChild(followElement("span", "ev-model-label", "Waiting for model…"));
+  followModelCalls.active.push({
+    key: pending.key, turnId: pending.turnId, seq: pending.seq, node: row,
+  });
+  return row;
+}
+// --8<-- end follow-model-call:dom
 function eventNode(ev) {
   const t = ev.type;
   const d = ev.data || {};
@@ -95,6 +226,9 @@ function eventNode(ev) {
       t === "assistant.reasoning_delta") {
     return followThinkingNode(ev);
   }
+  if (t === "model.call_start") {
+    return followModelCallStartNode(ev);
+  }
   if (t === "assistant.turn_end" || t === "model.call_finished" ||
       t === "model.call_failure") {
     return followTimingEventNode(ev);
@@ -128,6 +262,7 @@ function appendEvents(events) {
   let added = 0;
   (Array.isArray(events) ? events : []).forEach((ev) => {
     if (!ev) return;
+    if (typeof followNoteModelCall === "function") followNoteModelCall(ev);
     noteFollowEvent(ev);
     const node = eventNode(ev);
     if (node) { box.appendChild(node); added++; }
