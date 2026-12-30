@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
+from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, finish as finish_store, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
 from .config import ConfigError, LEAD_ROLE_MARKER, Org, Settings, office_registry_drift, profile_frontmatter_issue, skill_frontmatter_issues, update_json_atomic
 from .inbox import Mailbox
 from .models import MESSAGE_TYPES, PRIORITIES, Envelope, ValidationError
@@ -469,6 +469,23 @@ def cmd_doctor(args) -> int:
                 not missing_dirs,
                 (", ".join(str(path) for path in workspace_dirs) or "(none)")
                 + (f" missing={','.join(missing_dirs)}" if missing_dirs else ""),
+                False,
+            )
+        )
+        missing_projects = []
+        for slug in sorted(org.projects):
+            configured = org.projects[slug].workdir(settings.home)
+            if configured is not None and not configured.is_dir():
+                missing_projects.append(f"{slug}={configured}")
+        checks.append(
+            (
+                "project paths",
+                not missing_projects,
+                (
+                    f"{len(org.projects)} project path(s) ok"
+                    if not missing_projects
+                    else "missing=" + ",".join(missing_projects)
+                ),
                 False,
             )
         )
@@ -1353,6 +1370,87 @@ def cmd_result(args) -> int:
     finally:
         conn.close()
     return 0
+
+
+def cmd_finish(args) -> int:
+    """One-call finish: write result.json edit-safely with verify validation (P2)."""
+    settings, org, conn, _mailbox = _open(args)
+    try:
+        agent_name = (
+            getattr(args, "agent", None) or settings.get("AGENTS_AGENT") or "main"
+        ).strip()
+        if agent_name not in org.agents:
+            raise ConfigError(f"unknown agent: {agent_name}")
+        try:
+            result_path = finish_store.resolve_result_path(
+                settings,
+                result=getattr(args, "result", None),
+                run_id=getattr(args, "run", None),
+            )
+            artifacts = [
+                finish_store.parse_artifact(raw) for raw in (args.artifact or [])
+            ]
+            outbox_items = [
+                finish_store.parse_outbox(raw) for raw in (args.outbox or [])
+            ]
+            for item in outbox_items:
+                item["to"] = outbox.resolve_recipients(settings, item["to"])
+            memories = [
+                finish_store.parse_memory(raw) for raw in (args.memory or [])
+            ]
+            next_actions = [
+                finish_store.parse_next_action(raw) for raw in (args.next_action or [])
+            ]
+        except finish_store.FinishError as exc:
+            raise ConfigError(str(exc)) from exc
+        summary = "\n".join(args.summary) if args.summary else None
+        fields = {
+            "status": args.status,
+            "summary": summary,
+            "verify": getattr(args, "verify", None),
+            "verify_cwd": getattr(args, "verify_cwd", None),
+            "artifacts": artifacts,
+            "questions": list(getattr(args, "question", None) or []),
+            "recommendation": getattr(args, "recommendation", None),
+            "next_actions": next_actions,
+            "memories": memories,
+        }
+        verify_cwd = fields.get("verify_cwd")
+        repo_work = finish_store.detection_repo_work(
+            Path(getattr(args, "cwd", None) or Path.cwd()), verify_cwd
+        )
+        report = finish_store.finish(
+            settings=settings,
+            org=org,
+            conn=conn,
+            agent_name=agent_name,
+            result_path=result_path,
+            fields=fields,
+            repo_work=repo_work,
+            journal=list(getattr(args, "journal", None) or []),
+            outbox_items=outbox_items,
+        )
+        if args.json:
+            _json_out(report)
+        elif report["ok"]:
+            print(f"wrote {report['path']}")
+            for warning in report["warnings"]:
+                print(f"warning: {warning}")
+            for path in report["journal"]:
+                print(f"journaled to {path}")
+            for item_id in report["outbox"]:
+                print(f"queued outbox {item_id}")
+        else:
+            print(f"not written: {report['path']}", file=sys.stderr)
+            for error in report["errors"]:
+                print(f"error: {error}", file=sys.stderr)
+            print(
+                "fix and rerun; for repo work add --verify '<runnable shell command>'",
+                file=sys.stderr,
+            )
+        return 0 if report["ok"] else 2
+    finally:
+        conn.close()
 
 
 def agent_show_payload(org: Org, name: str, home: Path) -> dict | None:
@@ -10454,6 +10552,59 @@ def build_parser() -> argparse.ArgumentParser:
     )
     result.add_argument("id")
     result.set_defaults(func=cmd_result)
+
+    finish = sub.add_parser(
+        "finish",
+        help="one-call edit-safe result.json writer with done repo-work verify validation",
+    )
+    finish.add_argument("--result", help="path to result.json (default: AGENTS_RUN_ID out dir)")
+    finish.add_argument("--run", help="run id (default: AGENTS_RUN_ID)")
+    finish.add_argument("--agent", help="agent name (default: AGENTS_AGENT or main)")
+    finish.add_argument(
+        "--status",
+        required=True,
+        choices=["done", "needs_input", "blocked", "failed", "handoff"],
+    )
+    finish.add_argument("--summary", action="append", help="result summary (repeatable)")
+    finish.add_argument(
+        "--verify",
+        help="runnable shell command required for a done repo-work result",
+    )
+    finish.add_argument("--verify-cwd", help="explicit cwd for the verify command")
+    finish.add_argument(
+        "--artifact",
+        action="append",
+        default=[],
+        help="type|url|description (or url) repeatable",
+    )
+    finish.add_argument("--question", action="append", default=[], help="human question repeatable")
+    finish.add_argument("--recommendation", help="advised answer for a human decision")
+    finish.add_argument(
+        "--next-action",
+        action="append",
+        default=[],
+        help="next_actions entry as a JSON object, repeatable",
+    )
+    finish.add_argument(
+        "--memory",
+        action="append",
+        default=[],
+        help="durable fact key=value, repeatable",
+    )
+    finish.add_argument(
+        "--journal",
+        action="append",
+        default=[],
+        help="append a journal note in the same call, repeatable",
+    )
+    finish.add_argument(
+        "--outbox",
+        action="append",
+        default=[],
+        help="queue outbound mail as 'to|subject|body', repeatable",
+    )
+    finish.add_argument("--json", action="store_true")
+    finish.set_defaults(func=cmd_finish)
 
     status = sub.add_parser("status", help="agents, queues and costs")
     status.add_argument("--json", action="store_true")

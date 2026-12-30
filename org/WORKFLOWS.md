@@ -695,6 +695,21 @@ Adding a recipe is a data edit, not a prompt edit. `tools lint` prints findings 
 0 (advisory); `--strict` makes findings exit 1 for a caller that opts in. Seed evidence:
 `org/WORKFLOWS.md`, `org/CAPABILITIES.md` and the SI-050 row.
 
+Shell quoting safety: the bash tool blocks backticks and nested shell expansion inside
+double-quoted strings (14 failures / 17 runs, 2026-12-18..26). Write markdown — PR/mail
+bodies, memory notes — with a single-quoted heredoc (`<<'EOF'`) or a `--body-file`
+instead.
+
+CLI recipes (`./agentsctl tools index` is the canonical catalog; flags per command in
+`docs/cli-ref.md`):
+- Result: `./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']` (one-call edit-safe `result.json`; run id from `AGENTS_RUN_ID`)
+- Backlog: `./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S` or `./agentsctl backlog list --status ready`
+- Mail: `./agentsctl outbox send --to <agent> --subject '<subject>' --body-file <path>`
+- Worktree: `./agentsctl worktree private --task <slug>`
+- Memory: `./agentsctl memory note '<text>'` or `./agentsctl memory write --key <key> --value '<fact>' --scope shared`
+- Artifacts: `./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>` or `./agentsctl artifact deliver <id> --to <address>`
+- PRs: `./agentsctl pr status --project <slug> --json`
+
 ## Inbound email attachments (human -> agent)
 
 Humans may attach source material to mail addressed to the agents address. The

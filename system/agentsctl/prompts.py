@@ -87,6 +87,15 @@ def _render_history(events: list[dict]) -> str:
 # provider prefix cache can hit across runs; everything after it is per-run.
 CACHE_BREAKPOINT = "<!-- agents:prompt-cache-breakpoint -->"
 
+# Shared by the legacy Output path block and prompt_builder_v2.render_output_path
+# so the two builders stay byte-identical.
+OUTPUT_PATH_FINISH_NOTE = (
+    'Or write it in one call with `./agentsctl finish --status done --summary "..."\n'
+    '--verify "<runnable command>" [--artifact "type|url|description"] [--journal "..."]\n'
+    '[--outbox "to|subject|body"]`: it edits the checkpoint safely and validates the\n'
+    'done repo-work `verify` rule before writing (a refusal exits 2 so you can add it).'
+)
+
 DEFAULT_JOURNAL_LIMIT = 3
 
 
@@ -3581,6 +3590,7 @@ Write exactly one JSON object to this path:
 `result.json` already exists as this run's checkpoint: the supervisor creates it
 at run start and refreshes it after each tool call. Write your result with
 `edit`, not `create` - `create` is for a new path and fails on an existing file.
+{OUTPUT_PATH_FINISH_NOTE}
 """
 
     prompt = static_prefix + "\n" + CACHE_BREAKPOINT + "\n" + volatile

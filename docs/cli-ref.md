@@ -51,6 +51,7 @@ Every row above names its boundary, owner and tests per
 | `inbox` | alias of `ls` (list messages) | — |
 | `show` | show one message with runs and result, or one agent and its profile | — |
 | `result` | print the canonical external payload bytes for one task (poll == callback) | — |
+| `finish` | one-call edit-safe `result.json` writer; validates the done repo-work `verify` rule before writing and can append journal/outbox | `--status`, `--summary`, `--verify` (done repo work), `--artifact type\|url\|description`, `--journal`, `--outbox to\|subject\|body` |
 | `status` | agents, queues and costs | — |
 | `ungate` | release a gated queued message by hand (audited) | — |
 | `chain` | plan, apply or show a chain of gated messages (docs/gating.md) | `apply`: create every link in order or none; `plan`: validate a chain file; create nothing; `show`: ordered chain containing one link |

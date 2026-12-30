@@ -186,6 +186,73 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(files, [])
 
 
+class GitTimeoutTests(unittest.TestCase):
+    """Git probes are time-bounded so a contended disk cannot stall selfcheck."""
+
+    def test_ls_tree_timeout_falls_back_to_checkout(self) -> None:
+        text = "on:\n  push:\n\njobs: {}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            TriggerTests._write_workflow(root, "tests.yml", text)
+            calls: list[tuple] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+            with mock.patch.object(policy.subprocess, "run", side_effect=fake_run):
+                files = policy._workflow_texts(root)
+            self.assertEqual(files, {"tests.yml": text})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1]["timeout"], policy.GIT_TIMEOUT_SECONDS)
+            with mock.patch.object(policy.subprocess, "run", side_effect=fake_run):
+                problems = policy.local_violations(
+                    {"projects": {"demo": {"path": tmp}}}
+                )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("demo/tests.yml", problems[0])
+
+    def test_show_timeout_reads_local_checkout_copy(self) -> None:
+        text = "on:\n  pull_request:\n\njobs: {}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            TriggerTests._write_workflow(root, "ci.yml", text)
+            calls: list[tuple] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if "ls-tree" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, ".github/workflows/ci.yml\n", ""
+                    )
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+            with mock.patch.object(policy.subprocess, "run", side_effect=fake_run):
+                files = policy._workflow_texts(root)
+            self.assertEqual(files, {"ci.yml": text})
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(call[1]["timeout"] == policy.GIT_TIMEOUT_SECONDS for call in calls))
+
+    def test_timeout_override_and_gh_timeout_response(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"AGENTS_ACTIONS_POLICY_GIT_TIMEOUT": "2.5"}
+        ):
+            self.assertEqual(policy._probe_timeout(), 2.5)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTS_ACTIONS_POLICY_GIT_TIMEOUT", None)
+            self.assertEqual(policy._probe_timeout(), policy.GIT_TIMEOUT_SECONDS)
+        with mock.patch.object(
+            policy.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["gh"], 30),
+        ):
+            result = policy._gh("api", "repos/x/y/actions/workflows")
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("timed out", result.stderr)
+
+
 class RequiredChecksTests(unittest.TestCase):
     """The guard status may be required on the org repo; nothing else may be."""
 

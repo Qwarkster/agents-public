@@ -143,6 +143,32 @@ The 2027-01-01 retirement check now has two scheduler entries in
   check, post-flip canary rows, static shadow logs and the expansion
   dependency status.
 
+Known historical canary anomalies (2026-12-26 supervisor-stall gaps, not
+flag/rollback or canary mismatches): before the durable fix, zero-LLM
+scheduler jobs ran synchronously in the supervisor main loop. The
+`metrics-v2-shadow` canary's legacy+v2 7-day snapshots each ran six `events`
+queries planned as `SCAN events` (no `events(type)` index; 7-day retention is
+the whole ~1GB table), so cold/contended I/O stalled the loop 14-26 minutes
+and skipped 15m slots. The metrics canary gaps are
+`2026-12-26T12:30:27Z -> 2026-12-26T13:01:20Z` (1853s) and
+`2026-12-26T16:15:28Z -> 2026-12-26T17:01:09Z` (2741s); the panel static
+canary gap is `2026-12-26T16:16:24Z -> 2026-12-26T17:01:11Z` (2687s) (the
+12:31:30Z -> 13:01:22Z panel gap, 1792s, is under the 30m threshold). All
+in-window rows remain `flag=on` and `matched=true` with 0 errors, and cadence
+has been clean since 17:01:37Z. Gate handling: the Step 4 script in
+`docs/rewrite-parity-audit-readiness.md` waives only these exact intervals via
+`KNOWN_STALL_GAPS`; the re-run gate must still show zero unwaived gaps >30m.
+`track4_onweek.py` carries the same three exact intervals as
+`KNOWN_STALL_GAPS` and reports them under `coverage.waived_gaps` (with
+`max_unwaived_gap_seconds`), so the fixed 2026-12-25T13:04:05Z..2027-01-01T13:04:05Z
+window no longer reports `canary_gap:metrics_v2` / `canary_gap:panel_static_v2`
+drift for these known anomalies while any new gap >30m still fails. Durable fix landed
+in this repo change: `scheduler.BackgroundJobs` runs zero-LLM jobs off the main
+loop with `next_run` persisted before launch and a 600s timeout, the
+`idx_events_type_run` index replaces the full events scans, periodic selfcheck
+runs in a daemon thread, and `check_actions_policy.py` bounds its git probes
+with a 30s timeout.
+
 The next check is no longer a manual-only dispatch: `sched_track4_retirement_verify`
 fires the job and reports per-flag eligibility to `main` at 2027-01-01T13:15Z.
 `ops` then runs this retirement re-audit (per-flag seven-day `on` evidence and

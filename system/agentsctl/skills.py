@@ -8,6 +8,7 @@ link resolves to the same file; this module keeps the two sides from drifting.
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -318,6 +319,84 @@ def lint(root: Path | str) -> dict:
         "count": len(findings),
         "findings": [asdict(finding) for finding in findings],
     }
+
+
+def linked_shared_skill(home: Path, name: str) -> Path | None:
+    """Path of the shared skill ``name`` under ``shared/skills/<category>/<name>``.
+
+    Returns ``None`` when the name is blank, absent or unreadable.
+    """
+    if not name:
+        return None
+    shared_dir = Path(home).joinpath(*SHARED_PARTS)
+    try:
+        matches = sorted(
+            path
+            for path in shared_dir.glob(f"*/{name}/{SKILL_FILE_NAME}")
+            if path.is_file()
+        )
+    except OSError:
+        return None
+    return matches[0] if matches else None
+
+
+def materialize_linked_skills(
+    home: Path, agent_name: str, linked_skills, runtime_dir: Path
+) -> Path | None:
+    """Overlay dir exposing linked shared skills to the CLI ``skill`` tool.
+
+    The Copilot CLI discovers skills at ``<add-dir>/.github/skills/<name>/SKILL.md``.
+    Linked shared skills live at ``shared/skills/<category>/<name>/SKILL.md``, so
+    the runner passes an overlay directory as an extra ``--add-dir`` with one
+    symlink per linked name. Profile skills keep precedence: the profile dir is
+    added before the overlay and the CLI takes the first duplicate name.
+    Returns ``None`` when there is nothing to expose.
+    """
+    names = [str(name).strip() for name in (linked_skills or []) if str(name).strip()]
+    targets: dict[str, Path] = {}
+    for name in dict.fromkeys(names):
+        path = linked_shared_skill(home, name)
+        if path is not None:
+            targets[name] = path
+    if not targets:
+        return None
+    overlay = Path(runtime_dir) / "skills" / str(agent_name)
+    skills_dir = overlay.joinpath(".github", "skills")
+    try:
+        skills_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    # Drop stale entries for names no longer linked; leave the dir in place.
+    try:
+        for entry in skills_dir.iterdir():
+            if entry.name in targets:
+                continue
+            if entry.is_symlink():
+                entry.unlink()
+                continue
+            link = entry / SKILL_FILE_NAME
+            if link.is_symlink():
+                link.unlink()
+            try:
+                entry.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    for name, target in targets.items():
+        link_dir = skills_dir / name
+        link = link_dir / SKILL_FILE_NAME
+        try:
+            if link.is_symlink() or link.exists():
+                if link.resolve() == target.resolve():
+                    continue
+                link.unlink()
+            elif not link_dir.is_dir():
+                link_dir.mkdir(parents=True, exist_ok=True)
+            os.symlink(target.resolve(), link)
+        except OSError:
+            continue
+    return overlay
 
 
 def render(report: dict) -> str:

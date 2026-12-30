@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .prompts import CACHE_BREAKPOINT
+from .prompts import CACHE_BREAKPOINT, OUTPUT_PATH_FINISH_NOTE
 
 BLOCK_STATIC_RUN_CONTEXT = "static_run_context"
 BLOCK_VOLATILE_RUN = "volatile_run"
@@ -223,6 +223,7 @@ def render_output_path(*, result_path) -> str:
         "`result.json` already exists as this run's checkpoint: the supervisor creates it\n"
         "at run start and refreshes it after each tool call. Write your result with\n"
         "`edit`, not `create` - `create` is for a new path and fails on an existing file.\n"
+        f"{OUTPUT_PATH_FINISH_NOTE}\n"
     )
 
 

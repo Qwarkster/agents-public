@@ -55,6 +55,19 @@ WORKFLOW_DIR = Path(".github") / "workflows"
 #: any required check on another project — stays a violation.
 ORG_PROJECT_SLUG = "agents"
 ALLOWED_REQUIRED_CHECKS = frozenset({"guard/org-tooling-cap"})
+#: Per-probe subprocess timeout. A contended or cold disk used to stall the
+#: self-check git ls-tree/show calls for minutes (10m39s at 2026-12-26 16:19Z).
+GIT_TIMEOUT_SECONDS = 30.0
+
+
+def _probe_timeout() -> float:
+    raw = os.environ.get("AGENTS_ACTIONS_POLICY_GIT_TIMEOUT")
+    if raw:
+        try:
+            return max(0.1, float(raw))
+        except ValueError:
+            pass
+    return GIT_TIMEOUT_SECONDS
 
 
 def triggers(text: str) -> list[str]:
@@ -121,21 +134,7 @@ def registry_path() -> Path:
     return CONFIG
 
 
-def _workflow_texts(path: Path) -> dict[str, str]:
-    """Workflow files as merged on origin/main, falling back to the checkout."""
-    git = ["git", "-C", str(path)]
-    listing = subprocess.run(
-        [*git, "ls-tree", "-r", "--name-only", "origin/main", f"{WORKFLOW_DIR.as_posix()}/"],
-        capture_output=True,
-        text=True,
-    )
-    if listing.returncode == 0:
-        files: dict[str, str] = {}
-        for rel in listing.stdout.split():
-            shown = subprocess.run([*git, "show", f"origin/main:{rel}"], capture_output=True, text=True)
-            if shown.returncode == 0:
-                files[Path(rel).name] = shown.stdout
-        return files
+def _local_workflow_texts(path: Path) -> dict[str, str]:
     wfdir = path / WORKFLOW_DIR
     if not wfdir.is_dir():
         return {}
@@ -144,6 +143,56 @@ def _workflow_texts(path: Path) -> dict[str, str]:
         for f in sorted(wfdir.iterdir())
         if f.suffix in (".yml", ".yaml")
     }
+
+
+def _workflow_texts(path: Path) -> dict[str, str]:
+    """Workflow files as merged on origin/main, falling back to the checkout.
+
+    Every git probe is time-bounded: on a cold or contended disk an unbounded
+    ``git ls-tree``/``show`` stalled the supervisor self-check for 10m39s.
+    """
+    if not (path / ".git").exists():
+        # Not a checkout root: running git here could resolve an outer repository
+        # (e.g. a temp fixture under the org checkout) and report its tree.
+        return _local_workflow_texts(path)
+    git = ["git", "-C", str(path)]
+    timeout = _probe_timeout()
+    try:
+        listing = subprocess.run(
+            [*git, "ls-tree", "-r", "--name-only", "origin/main", f"{WORKFLOW_DIR.as_posix()}/"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        listing = None
+    if listing is not None and listing.returncode == 0:
+        files: dict[str, str] = {}
+        for rel in listing.stdout.split():
+            try:
+                shown = subprocess.run(
+                    [*git, "show", f"origin/main:{rel}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                shown = None
+            if shown is not None and shown.returncode == 0:
+                files[Path(rel).name] = shown.stdout
+                continue
+            # A timed-out or failed show falls back to the local checkout copy so
+            # a real workflow file is not silently missed.
+            local = path / rel
+            try:
+                if local.is_file():
+                    files[Path(rel).name] = local.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+            except OSError:
+                pass
+        return files
+    return _local_workflow_texts(path)
 
 
 def local_violations(config: dict) -> list[str]:
@@ -160,7 +209,15 @@ def local_violations(config: dict) -> list[str]:
 
 
 def _gh(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], capture_output=True, text=True)
+    timeout = _probe_timeout()
+    try:
+        return subprocess.run(
+            ["gh", *args], capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            ["gh", *args], 124, "", f"gh timed out after {timeout:g}s"
+        )
 
 
 def _content_absent(result: subprocess.CompletedProcess) -> bool:

@@ -132,6 +132,7 @@ class SelfCheckTestCase(unittest.TestCase):
                 "backlog",
                 "actions-policy",
                 "office-registry",
+                "project-paths",
                 "doc-drift",
                 "memory-warnings",
                 "routing-warn",

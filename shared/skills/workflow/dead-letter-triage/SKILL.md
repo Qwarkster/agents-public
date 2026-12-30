@@ -30,5 +30,19 @@ triggers:
 7. Do not raise priority to clear a backlog; a starved low-priority message is a
    queue-design question for `ops`.
 
+Shell safety: the bash tool blocks backticks and nested shell expansion inside
+double-quoted strings; write markdown (PR/mail bodies, memory notes) in a single-quoted
+heredoc (`<<'EOF'`) or a `--body-file` instead.
+
+CLI recipes (`./agentsctl tools index` is the canonical catalog; flags per command in
+`docs/cli-ref.md`):
+- Result: `./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']` (one-call edit-safe `result.json`; run id from `AGENTS_RUN_ID`)
+- Backlog: `./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S` or `./agentsctl backlog list --status ready`
+- Mail: `./agentsctl outbox send --to <agent> --subject '<subject>' --body-file <path>`
+- Worktree: `./agentsctl worktree private --task <slug>`
+- Memory: `./agentsctl memory note '<text>'` or `./agentsctl memory write --key <key> --value '<fact>' --scope shared`
+- Artifacts: `./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>` or `./agentsctl artifact deliver <id> --to <address>`
+- PRs: `./agentsctl pr status --project <slug> --json`
+
 Example: 4 dead letters to `generalist` with `result.json` missing - one
 contract task to `resources` with the four message ids, not four requeues.

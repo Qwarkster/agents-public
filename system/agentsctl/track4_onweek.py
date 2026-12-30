@@ -98,6 +98,20 @@ CANARY_SLOTS_PER_WEEK = 672
 CANARY_MIN_ROWS = 660
 CANARY_COVERAGE_RATIO = CANARY_MIN_ROWS / CANARY_SLOTS_PER_WEEK
 CANARY_MAX_GAP_SECONDS = 30 * 60
+#: Exact 2026-12-26 supervisor main-loop starvation gaps documented in
+#: docs/rewrite-parity-audit-readiness.md Step 4 and
+#: docs/rewrite-retirement-audit.md: zero-LLM jobs ran synchronously and cold
+#: scans of the events table blocked the loop, skipping the next canary slot.
+#: Only these exact (start, end) pairs are waived; any other >30m gap is drift.
+KNOWN_STALL_GAPS = {
+    "metrics_v2": (
+        ("2026-12-26T12:30:27Z", "2026-12-26T13:01:20Z"),
+        ("2026-12-26T16:15:28Z", "2026-12-26T17:01:09Z"),
+    ),
+    "panel_static_v2": (
+        ("2026-12-26T16:16:24Z", "2026-12-26T17:01:11Z"),
+    ),
+}
 CANARY_EDGE_TOLERANCE_SECONDS = 30 * 60
 
 EXPANSION_SCHEDULE_ID = "sched_expansion_week_verify"
@@ -327,15 +341,29 @@ def _canary_coverage(
         for ts in (_parse_ts(row.get("ts")) for row in post)
         if ts is not None and (start_dt is None or ts >= start_dt) and ts <= window_end
     )
-    gaps = [int((b - a).total_seconds()) for a, b in zip(stamps, stamps[1:])]
+    waived_pairs = {
+        (_parse_ts(start), _parse_ts(end))
+        for start, end in KNOWN_STALL_GAPS.get(stage, ())
+    }
+    pairs = list(zip(stamps, stamps[1:]))
+    gaps = [int((b - a).total_seconds()) for a, b in pairs]
     max_gap = max(gaps) if gaps else 0
+    waived: list[dict] = []
+    unwaived: list[int] = []
+    for a, b in pairs:
+        seconds = int((b - a).total_seconds())
+        if (a, b) in waived_pairs:
+            waived.append({"start": _iso(a), "end": _iso(b), "seconds": seconds})
+        else:
+            unwaived.append(seconds)
+    max_unwaived_gap = max(unwaived) if unwaived else 0
     first_ok = bool(
         stamps and start_dt and stamps[0] <= start_dt + timedelta(seconds=CANARY_EDGE_TOLERANCE_SECONDS)
     )
     last_ok = bool(
         stamps and stamps[-1] >= window_end - timedelta(seconds=CANARY_EDGE_TOLERANCE_SECONDS)
     )
-    gap_ok = not gaps or max_gap <= CANARY_MAX_GAP_SECONDS
+    gap_ok = not unwaived or max_unwaived_gap <= CANARY_MAX_GAP_SECONDS
     rows = len(stamps)
     elapsed_slots = 0.0
     if start_dt:
@@ -351,7 +379,9 @@ def _canary_coverage(
         "min_rows_full_week": CANARY_MIN_ROWS,
         "rows_ok": rows >= min_rows,
         "max_gap_seconds": max_gap,
+        "max_unwaived_gap_seconds": max_unwaived_gap,
         "max_gap_limit_seconds": CANARY_MAX_GAP_SECONDS,
+        "waived_gaps": waived,
         "gap_ok": gap_ok,
         "first_ts": _iso(stamps[0]) if stamps else "",
         "first_ok": first_ok,
