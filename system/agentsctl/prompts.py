@@ -175,6 +175,95 @@ def _facts_cache_state(stats: dict) -> str:
 
 DEFAULT_PROJECT_NOTES_BYTES = 2000
 NOTES_INDEX_NAME = "README.md"
+# P3: the volatile preflight block is a fixed dispatch snapshot plus a <=10-line
+# CLI recipe cheat-sheet; prompt.preflight_bytes caps it (1200 B default).
+DEFAULT_PREFLIGHT_BYTES = 1200
+
+
+def _preflight_limit(org: Org | None) -> int:
+    raw = getattr(org, "prompt", None) or {}
+    value = (
+        raw.get("preflight_bytes", DEFAULT_PREFLIGHT_BYTES)
+        if hasattr(raw, "get")
+        else DEFAULT_PREFLIGHT_BYTES
+    )
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PREFLIGHT_BYTES
+    return max(0, limit)
+
+
+def _preflight_cheat_sheet() -> list[str]:
+    """Commands for the preflight cheat-sheet, read from the tool catalog."""
+    try:
+        from . import tools as tools_store
+
+        return tools_store.cheat_sheet(tools_store.load_recipes())
+    except Exception:
+        return []
+
+
+def _preflight_context_block(
+    *,
+    project: ProjectConfig | None,
+    worktree,
+    home: Path,
+    conn,
+    settings: Settings | None,
+    org: Org,
+) -> tuple[str, dict]:
+    """Bounded local dispatch context and CLI cheat-sheet, or ``("", meta)``.
+
+    No network call: queue counts come from the run's read-only DB connection,
+    the PR open/ready line comes from the local ``runtime/pr-status.json``
+    snapshot written by ``pr status`` (omitted when absent), and the
+    cheat-sheet comes from the checked-in ``tool_recipes.json`` catalog.
+    """
+    cap = _preflight_limit(org)
+    meta = {"preflight_bytes": 0, "preflight_cap": cap}
+    if cap <= 0:
+        return "", meta
+    checkout_path = None
+    if project is not None:
+        configured = project.workdir(home)
+        if configured is not None:
+            checkout_path = str(configured)
+        elif project.path:
+            checkout_path = str(project.path)
+    worktree_path = str(worktree.path) if worktree is not None else None
+    queue_counts = None
+    if conn is not None:
+        try:
+            rows = conn.execute(
+                "SELECT state, COUNT(*) FROM messages"
+                " WHERE state IN ('needs_input', 'dead', 'queued') GROUP BY state"
+            ).fetchall()
+            queue_counts = {str(row[0]): int(row[1]) for row in rows}
+        except Exception:
+            queue_counts = None
+    pr_summary = None
+    if project is not None:
+        try:
+            from . import pr_cache
+
+            snapshot = pr_cache.read_snapshot(home, settings)
+            pr_summary = pr_cache.project_summary(snapshot, project.slug)
+        except Exception:
+            pr_summary = None
+    from . import prompt_builder_v2
+
+    text = prompt_builder_v2.render_preflight_context(
+        project_slug=project.slug if project is not None else None,
+        checkout_path=checkout_path,
+        worktree_path=worktree_path,
+        queue_counts=queue_counts,
+        pr_summary=pr_summary,
+        cheat_sheet=_preflight_cheat_sheet(),
+        cap=cap,
+    )
+    meta["preflight_bytes"] = len(text.encode("utf-8"))
+    return text, meta
 
 # SI-090/SI-109: a skill is a procedure too long for the fixed prompt. The
 # prompt carries one index line per skill; the body is read from disk only on
@@ -3543,6 +3632,14 @@ Rules:
         skip_names=already_triggered,
     )
     triggered_bytes = sum(int(item.get("bytes", 0) or 0) for item in triggered_items)
+    preflight_block, preflight_meta = _preflight_context_block(
+        project=project,
+        worktree=worktree,
+        home=home,
+        conn=conn,
+        settings=settings,
+        org=org,
+    )
 
     volatile = f"""
 # Run
@@ -3573,7 +3670,7 @@ Rules:
 {body_markup}
 {inputs_block}{artifact_block}
 {handoff_block}{history_block}
-# Memory
+{preflight_block}# Memory
 
 ## Relevant durable facts (selected agent + shared memory)
 {memory_block}
@@ -3663,6 +3760,7 @@ at run start and refreshes it after each tool call. Write your result with
                 profile_dir=profile_dir,
                 state=state,
             ),
+            preflight_context=preflight_block,
             output_path=prompt_builder_v2.render_output_path(result_path=result_path),
             message_tail=prompt_tail + human_tail,
         )
@@ -3674,6 +3772,7 @@ at run start and refreshes it after each tool call. Write your result with
         agent=agent.name,
         message_id=message["id"],
         request_kind=request_kind,
+        budgets={prompt_builder_v2.BLOCK_PREFLIGHT_CONTEXT: preflight_meta["preflight_cap"]},
     )
     if meta is not None:
         # SI-145: attribute every byte of the memory segment to an injected
@@ -3700,6 +3799,8 @@ at run start and refreshes it after each tool call. Write your result with
                 ),
                 "request_kind": request_kind,
                 "repo_work_block_bytes": len(repo_work_block.encode("utf-8")),
+                "preflight_bytes": preflight_meta["preflight_bytes"],
+                "preflight_cap": preflight_meta["preflight_cap"],
                 "journal_cap": journal_limit,
                 "journal_injected": journal_injected,
                 "memory_items": len(lines),

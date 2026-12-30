@@ -210,6 +210,60 @@
       "detect": ["--with reportlab", "pip install reportlab", "import reportlab"]
     },
     {
+      "id": "finish",
+      "area": "delivery",
+      "when": "Close a run: write result.json in one call and validate the done repo-work verify rule.",
+      "command": "./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']",
+      "output": "one JSON result written to result.json; a verify refusal exits 2",
+      "source": "org/WORKFLOWS.md#output-contract; system/agentsctl/finish.py; docs/cli-ref.md",
+      "detect": ["cat > runtime/out", "tee runtime/out", ">> runtime/out"]
+    },
+    {
+      "id": "backlog-add",
+      "area": "planning",
+      "when": "File one new backlog row (ready, or gated with --gate) without hand-editing markdown.",
+      "command": "./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S",
+      "output": "the appended row; refuses an existing id",
+      "source": "org/SELF-IMPROVEMENT.md; docs/cli-ref.md",
+      "detect": [">> org/SELF-IMPROVEMENT.md", "echo \"| SI-"]
+    },
+    {
+      "id": "outbox-send",
+      "area": "email",
+      "when": "Email a human, ping a peer site or send a report body without SMTP egress.",
+      "command": "./agentsctl outbox send --to <agent or address> --subject '<subject>' --body-file <path>",
+      "output": "a queued outbox item with its message id",
+      "source": "org/WORKFLOWS.md#outbound-email; docs/cli-ref.md",
+      "detect": ["sendmail ", "mail -s", "smtplib"]
+    },
+    {
+      "id": "worktree-private",
+      "area": "projects",
+      "when": "Create your own private task worktree and branch before editing a project checkout.",
+      "command": "./agentsctl worktree private --task <slug>",
+      "output": "the private worktree path and branch",
+      "source": "org/WORKFLOWS.md#worktrees; docs/cli-ref.md",
+      "detect": ["git worktree add -b agent/", "git worktree add ../"]
+    },
+    {
+      "id": "artifact-add",
+      "area": "artifacts",
+      "when": "Store one generated artifact with provenance instead of leaving it in runtime/tmp.",
+      "command": "./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>",
+      "output": "one artifact id and meta.json; --tool is required",
+      "source": "org/WORKFLOWS.md#artifacts; docs/cli-ref.md",
+      "detect": ["cp .*runtime/artifacts", "mv .*runtime/artifacts"]
+    },
+    {
+      "id": "artifact-deliver",
+      "area": "artifacts",
+      "when": "Deliver a stored artifact to the requester (attaches when it fits, else a panel link).",
+      "command": "./agentsctl artifact deliver <id> --to <address> --ticket <ticket>",
+      "output": "one outbox item or panel-link email; never hand-attach the original",
+      "source": "org/WORKFLOWS.md#artifacts; docs/cli-ref.md",
+      "detect": ["mutt -a ", "mail -a "]
+    },
+    {
       "id": "tools-index",
       "area": "tooling",
       "when": "Before writing a one-liner, check whether a compact recipe already exists.",

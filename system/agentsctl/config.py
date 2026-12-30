@@ -1782,6 +1782,17 @@ class Org:
             ):
                 raise ConfigError(f"{path}: prompt.memory_values must be an integer from 0 to 10")
             prompt["memory_values"] = memory_values
+        preflight_bytes = prompt_raw.get("preflight_bytes")
+        if preflight_bytes is not None:
+            if (
+                isinstance(preflight_bytes, bool)
+                or not isinstance(preflight_bytes, int)
+                or preflight_bytes < 0
+            ):
+                raise ConfigError(
+                    f"{path}: prompt.preflight_bytes must be a non-negative integer"
+                )
+            prompt["preflight_bytes"] = preflight_bytes
         project_notes_bytes = prompt_raw.get("project_notes_bytes")
         if project_notes_bytes is not None:
             if (

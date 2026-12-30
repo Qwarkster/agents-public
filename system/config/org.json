@@ -974,6 +974,7 @@
   "prompt": {
     "journal_limit": 3,
     "memory_values": 2,
+    "preflight_bytes": 1200,
     "project_notes_bytes": 2000,
     "repo_map_bytes": 1500,
     "skills_bytes": 2000

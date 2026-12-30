@@ -1,5 +1,20 @@
 # Org config keys
 
+## `prompt.preflight_bytes`
+
+Non-negative integer byte budget, default `1200` when the key is absent (shipped
+`1200`). Caps the volatile `# Preflight context` prompt block, which carries the
+message's project checkout/worktree paths, the queue counts for
+`needs_input,dead,queued`, a cached open/ready PR count for the message's
+project (from `runtime/pr-status.json`, written by `agentsctl pr status`;
+omitted when absent), and a `<=10`-line CLI recipe cheat-sheet read from
+`system/agentsctl/tool_recipes.json`. No GitHub call runs during prompt
+assembly. Over-budget content is truncated deterministically at a UTF-8
+boundary with a `… (truncated)` marker; `0` omits the block. The same budget is
+passed to the prompt builder v2 composer so `AGENTS_PROMPT_BUILDER_V2` off/on
+stay byte-identical. The `prompt.assembled` trace/meta records
+`preflight_bytes` and `preflight_cap`.
+
 ## `memory.journal_digest_days`
 
 Integer, default `0` (off; unset behaves like `0`).

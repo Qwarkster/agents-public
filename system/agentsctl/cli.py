@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, finish as finish_store, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
+from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, finish as finish_store, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_cache, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
 from .config import ConfigError, LEAD_ROLE_MARKER, Org, Settings, office_registry_drift, profile_frontmatter_issue, skill_frontmatter_issues, update_json_atomic
 from .inbox import Mailbox
 from .models import MESSAGE_TYPES, PRIORITIES, Envelope, ValidationError
@@ -7680,6 +7680,14 @@ def cmd_pr(args) -> int:
                 "overlaps": overlap_map.get(pr.get("number"), []),
             }
         )
+    if (
+        args.pr_command == "status"
+        and project is not None
+        and getattr(args, "state", "open") == "open"
+    ):
+        # P3: a local open-PR snapshot for prompt preflight (best effort, no
+        # error escapes into pr status output).
+        pr_cache.write_project_summary(settings, project.slug, repo, rows)
     conn.close()
 
     # W6: the rolling org-tooling merge count, so the cap is read not judged.

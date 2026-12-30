@@ -11,6 +11,8 @@ The prompt is composed from named blocks in contract section 5 order:
   :data:`agentsctl.prompts.CACHE_BREAKPOINT`
 * ``volatile_run`` - the volatile ``# Run`` block
 * ``inbox_message`` - the ``# Inbox message`` block
+* ``preflight_context`` - bounded local dispatch context and CLI recipe
+  cheat-sheet (no network call)
 * ``memory`` - the ``# Memory`` block (durable facts + open loops)
 * ``output_path`` - the ``# Output path`` block
 * ``message_tail`` - the ``message.start`` hook tail and captured human answers
@@ -33,6 +35,7 @@ from .prompts import CACHE_BREAKPOINT, OUTPUT_PATH_FINISH_NOTE
 BLOCK_STATIC_RUN_CONTEXT = "static_run_context"
 BLOCK_VOLATILE_RUN = "volatile_run"
 BLOCK_INBOX_MESSAGE = "inbox_message"
+BLOCK_PREFLIGHT_CONTEXT = "preflight_context"
 BLOCK_MEMORY = "memory"
 BLOCK_OUTPUT_PATH = "output_path"
 BLOCK_MESSAGE_TAIL = "message_tail"
@@ -40,6 +43,7 @@ BLOCK_NAMES = (
     BLOCK_STATIC_RUN_CONTEXT,
     BLOCK_VOLATILE_RUN,
     BLOCK_INBOX_MESSAGE,
+    BLOCK_PREFLIGHT_CONTEXT,
     BLOCK_MEMORY,
     BLOCK_OUTPUT_PATH,
     BLOCK_MESSAGE_TAIL,
@@ -50,10 +54,13 @@ BLOCK_NAMES = (
 # inbox <= 16,161 B, memory <= 153 B (replay home), output <= 351 B. Real runs
 # also carry memory values/index (4,000/600 chars), open loops (2,000 chars) and
 # human answers / message.start tail, so the memory and tail caps are higher.
+# The preflight block is a fixed small dispatch snapshot + 10-line CLI
+# cheat-sheet capped by prompt.preflight_bytes (default 1,200 B).
 DEFAULT_BUDGETS: dict[str, int] = {
     BLOCK_STATIC_RUN_CONTEXT: 16_384,
     BLOCK_VOLATILE_RUN: 8_192,
     BLOCK_INBOX_MESSAGE: 24_576,
+    BLOCK_PREFLIGHT_CONTEXT: 1_200,
     BLOCK_MEMORY: 16_384,
     BLOCK_OUTPUT_PATH: 1_024,
     BLOCK_MESSAGE_TAIL: 8_192,
@@ -69,6 +76,7 @@ class PromptBlocks:
     static_run_context: str = ""
     volatile_run: str = ""
     inbox_message: str = ""
+    preflight_context: str = ""
     memory: str = ""
     output_path: str = ""
     message_tail: str = ""
@@ -78,6 +86,7 @@ class PromptBlocks:
             BLOCK_STATIC_RUN_CONTEXT: self.static_run_context,
             BLOCK_VOLATILE_RUN: self.volatile_run,
             BLOCK_INBOX_MESSAGE: self.inbox_message,
+            BLOCK_PREFLIGHT_CONTEXT: self.preflight_context,
             BLOCK_MEMORY: self.memory,
             BLOCK_OUTPUT_PATH: self.output_path,
             BLOCK_MESSAGE_TAIL: self.message_tail,
@@ -91,6 +100,7 @@ class Budgets:
     static_run_context: int = DEFAULT_BUDGETS[BLOCK_STATIC_RUN_CONTEXT]
     volatile_run: int = DEFAULT_BUDGETS[BLOCK_VOLATILE_RUN]
     inbox_message: int = DEFAULT_BUDGETS[BLOCK_INBOX_MESSAGE]
+    preflight_context: int = DEFAULT_BUDGETS[BLOCK_PREFLIGHT_CONTEXT]
     memory: int = DEFAULT_BUDGETS[BLOCK_MEMORY]
     output_path: int = DEFAULT_BUDGETS[BLOCK_OUTPUT_PATH]
     message_tail: int = DEFAULT_BUDGETS[BLOCK_MESSAGE_TAIL]
@@ -100,6 +110,7 @@ class Budgets:
             BLOCK_STATIC_RUN_CONTEXT: self.static_run_context,
             BLOCK_VOLATILE_RUN: self.volatile_run,
             BLOCK_INBOX_MESSAGE: self.inbox_message,
+            BLOCK_PREFLIGHT_CONTEXT: self.preflight_context,
             BLOCK_MEMORY: self.memory,
             BLOCK_OUTPUT_PATH: self.output_path,
             BLOCK_MESSAGE_TAIL: self.message_tail,
@@ -203,6 +214,63 @@ def render_inbox_message(
     )
 
 
+def render_preflight_context(
+    *,
+    project_slug: str | None = None,
+    checkout_path: str | None = None,
+    worktree_path: str | None = None,
+    queue_counts: dict[str, int] | None = None,
+    pr_summary: dict | None = None,
+    cheat_sheet: tuple[str, ...] | list[str] = (),
+    cap: int | None = None,
+) -> str:
+    """Render the bounded ``# Preflight context`` block.
+
+    Every input is gathered locally before this pure renderer runs: the
+    project checkout and run worktree paths, queue state counts, the cached
+    open-PR snapshot for the message's project and the CLI recipe cheat-sheet
+    read from ``tool_recipes.json``. Missing inputs are omitted rather than
+    guessed. The block is truncated deterministically at a UTF-8 boundary to
+    ``cap`` bytes (default :data:`DEFAULT_BUDGETS[BLOCK_PREFLIGHT_CONTEXT]`).
+    """
+    limit = DEFAULT_BUDGETS[BLOCK_PREFLIGHT_CONTEXT] if cap is None else int(cap)
+    if limit <= 0:
+        return ""
+    lines: list[str] = []
+    if checkout_path:
+        lines.append(f"- checkout: {checkout_path}")
+    if worktree_path:
+        lines.append(f"- worktree: {worktree_path}")
+    if queue_counts is not None:
+        parts = [
+            f"{state}={int(queue_counts.get(state, 0) or 0)}"
+            for state in ("needs_input", "dead", "queued")
+        ]
+        lines.append("- queue: " + " ".join(parts))
+    if isinstance(pr_summary, dict) and "open" in pr_summary:
+        open_n = int(pr_summary.get("open") or 0)
+        ready_n = int(pr_summary.get("ready") or 0)
+        label = project_slug or str(pr_summary.get("project") or "project")
+        cached_at = str(pr_summary.get("fetched_at") or "")[:20]
+        suffix = f" (cached {cached_at})" if cached_at else ""
+        lines.append(f"- open PRs ({label}): {open_n} open, {ready_n} ready{suffix}")
+    commands = [str(cmd).strip() for cmd in cheat_sheet if str(cmd).strip()]
+    if commands:
+        lines.append(
+            "- CLI recipes (`./agentsctl tools index` canonical; flags `docs/cli-ref.md`):"
+        )
+        lines.extend(f"  {command}" for command in commands[:10])
+    if not lines:
+        return ""
+    body = "# Preflight context\n\n" + "\n".join(lines) + "\n\n"
+    if len(body.encode("utf-8")) <= limit:
+        return body
+    truncated = _truncate_bytes(body.rstrip("\n"), limit)[0]
+    if len((truncated + "\n").encode("utf-8")) <= limit:
+        truncated += "\n"
+    return truncated
+
+
 def render_memory(*, memory_block: str, profile_dir, state: str) -> str:
     """Render the ``# Memory`` block (durable facts + open loops)."""
     return (
@@ -257,6 +325,7 @@ def compose(
         + "\n"
         + rendered[BLOCK_VOLATILE_RUN]
         + rendered[BLOCK_INBOX_MESSAGE]
+        + rendered[BLOCK_PREFLIGHT_CONTEXT]
         + rendered[BLOCK_MEMORY]
         + rendered[BLOCK_OUTPUT_PATH]
         + rendered[BLOCK_MESSAGE_TAIL]

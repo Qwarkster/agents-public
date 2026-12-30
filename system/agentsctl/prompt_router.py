@@ -111,12 +111,15 @@ def decide(
     message_id: str = "",
     request_kind: str = "",
     env: dict | None = None,
+    budgets: dict[str, int] | None = None,
 ) -> str:
     """Route one composed prompt according to the default-off flag.
 
     ``blocks`` is a :class:`PromptBlocks` or a zero-arg callable returning one;
     a callable is only invoked after the flag says non-off, so the default path
-    never renders or composes the v2 blocks.
+    never renders or composes the v2 blocks. ``budgets`` optionally overrides
+    per-block byte budgets (for example ``prompt.preflight_bytes``) so the v2
+    composer matches the legacy block caps byte-for-byte.
     """
     mode = flag_mode(env)
     if mode == MODE_OFF:
@@ -125,7 +128,7 @@ def decide(
     candidate: prompt_builder_v2.PromptResult | None = None
     try:
         resolved = blocks() if callable(blocks) else blocks
-        candidate = prompt_builder_v2.compose(resolved)
+        candidate = prompt_builder_v2.compose(resolved, budgets)
     except Exception as exc:  # shadow never changes the delivered prompt
         error = type(exc).__name__
     if mode == MODE_ON:

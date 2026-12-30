@@ -32,6 +32,8 @@ class ShippedPromptKeysTests(unittest.TestCase):
 
         self.assertEqual(shipped["journal_limit"], org.prompt["journal_limit"])
         self.assertEqual(shipped["memory_values"], org.prompt["memory_values"])
+        self.assertEqual(shipped["preflight_bytes"], org.prompt["preflight_bytes"])
+        self.assertEqual(1200, org.prompt["preflight_bytes"])
         self.assertEqual(shipped["project_notes_bytes"], org.prompt["project_notes_bytes"])
         self.assertEqual(shipped["repo_map_bytes"], org.prompt["repo_map_bytes"])
         self.assertEqual(shipped["skills_bytes"], org.prompt["skills_bytes"])
@@ -87,13 +89,13 @@ class PromptKeyValidationTests(unittest.TestCase):
         self.path.write_text(json.dumps(config), encoding="utf-8")
 
     def test_zero_is_a_valid_byte_budget(self) -> None:
-        for key in ("project_notes_bytes", "repo_map_bytes", "skills_bytes"):
+        for key in ("preflight_bytes", "project_notes_bytes", "repo_map_bytes", "skills_bytes"):
             with self.subTest(key=key):
                 self.write_prompt(key, 0)
                 self.assertEqual(0, Org.load(self.path).prompt[key])
 
     def test_invalid_byte_budgets_are_refused(self) -> None:
-        for key in ("project_notes_bytes", "repo_map_bytes", "skills_bytes"):
+        for key in ("preflight_bytes", "project_notes_bytes", "repo_map_bytes", "skills_bytes"):
             for value in (-1, True, "1500", 1.5):
                 with self.subTest(key=key, value=value):
                     self.write_prompt(key, value)
