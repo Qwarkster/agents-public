@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq);
+-- Type-filtered event reads (metrics snapshots, retention) join runs on run_id;
+-- without this index every events query scans the whole ~1GB table.
+CREATE INDEX IF NOT EXISTS idx_events_type_run ON events(type, run_id);
 
 -- Mid-turn steering requests for warm ACP runs. The run thread claims a row,
 -- sends the text as a new session/prompt (which cancels the in-flight turn),

@@ -147,6 +147,11 @@ class Supervisor:
         # set when a queued restart must be followed by a detached respawn
         # (process backend); cmd_daemon spawns it after releasing the lock
         self.respawn_requested = False
+        # Zero-LLM scheduled jobs run off the main loop in their own processes.
+        self._jobs: scheduler.BackgroundJobs | None = None
+        # Periodic self-check runs in a daemon thread so a slow probe (git or a
+        # contended DB) cannot stall the loop.
+        self._selfcheck_thread: threading.Thread | None = None
         # True while this supervisor is stopping FOR a queued restart, so the
         # stop path parks active messages as restart-resumable instead of
         # failing them; cleared is never needed (the process exits).
@@ -363,6 +368,8 @@ class Supervisor:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._jobs is not None:
+            self._jobs.stop()
         with self._lock:
             procs = list(self._procs.values())
         if procs:
@@ -399,6 +406,8 @@ class Supervisor:
         self.acp_pool.close()
 
     def close(self) -> None:
+        if self._jobs is not None:
+            self._jobs.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
         self.acp_pool.close()
 
@@ -870,15 +879,32 @@ class Supervisor:
         selfcheck.verify(self.settings, conn=conn, fix=False)
 
     def _selfcheck_if_due(self, conn) -> None:
-        """Periodic cheap re-check so a panel that dies later is not silent."""
+        """Periodic re-check, run off the main loop so probes cannot stall it.
+
+        The probe opens its own connection and writes its own report; a slow
+        git call or contended metrics read must never delay scheduler ticks.
+        """
         seconds = self.settings.get_int("AGENTS_SELFCHECK_SECONDS", 300)
         if seconds <= 0:
             return
         now = time.monotonic()
         if now - self._selfcheck_at < seconds:
             return
+        if self._selfcheck_thread is not None and self._selfcheck_thread.is_alive():
+            return
         self._selfcheck_at = now
-        selfcheck.verify(self.settings, conn=conn, fix=False)
+
+        def _run() -> None:
+            try:
+                selfcheck.verify(self.settings, conn=None, fix=False)
+            except Exception as exc:  # a broken probe must not kill its thread
+                print(f"[{db.iso()}] self-check error: {exc}", file=sys.stderr)
+
+        thread = threading.Thread(
+            target=_run, name="selfcheck", daemon=True
+        )
+        self._selfcheck_thread = thread
+        thread.start()
 
     # -- loops -----------------------------------------------------------
     def _garden_if_due(self, conn) -> dict | None:
@@ -1153,11 +1179,21 @@ class Supervisor:
                     f"[{db.iso()}] resuming {len(resumable)} task(s) interrupted by the previous restart",
                     file=sys.stderr,
                 )
+            if self._jobs is None:
+                self._jobs = scheduler.BackgroundJobs(
+                    self.settings, location=self.location_name
+                )
             while not self._stop.is_set():
                 try:
                     self.reload_org_if_changed(conn)
+                    self._jobs.reap(conn)
                     scheduler.fire_due(
-                        conn, self.org, self.settings, self.mailbox, location=self.location_name
+                        conn,
+                        self.org,
+                        self.settings,
+                        self.mailbox,
+                        location=self.location_name,
+                        job_runner=self._jobs.submit,
                     )
                     reaped = inbox.reap_expired(
                         conn,

@@ -266,6 +266,12 @@ class PromptBuilderV2Tests(unittest.TestCase):
                 os.environ, {"AGENTS_PROMPT_BUILDER_V2": "on"}, clear=False
             ):
                 built_v2 = prompts.build_prompt(**kwargs)
+            self.assertIn(prompts.OUTPUT_PATH_FINISH_NOTE, legacy)
+            self.assertIn(prompts.OUTPUT_PATH_FINISH_NOTE, built_v2)
+            self.assertIn(
+                prompts.OUTPUT_PATH_FINISH_NOTE,
+                v2.render_output_path(result_path=home / "out" / "result.json"),
+            )
             self.assertEqual(legacy, built_v2)
 
 

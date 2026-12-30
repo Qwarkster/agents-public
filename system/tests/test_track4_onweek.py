@@ -651,5 +651,58 @@ class Track4OnWeekScheduleAndJobTests(Track4OnWeekFixture):
         self.assertIn("drift", message["subject"])
 
 
+class KnownStallGapWaiverTests(unittest.TestCase):
+    def test_documented_2026_12_26_gaps_are_waived_but_new_gaps_fail(self) -> None:
+        start = datetime(2026, 12, 25, 13, 4, 5, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 1, 13, 15, tzinfo=timezone.utc)
+        first_gap = track4_onweek._canary_coverage(
+            "metrics_v2",
+            [
+                {"ts": "2026-12-26T12:30:27Z"},
+                {"ts": "2026-12-26T13:01:20Z"},
+            ],
+            start,
+            now,
+        )
+        self.assertTrue(first_gap["gap_ok"])
+        self.assertEqual(first_gap["max_unwaived_gap_seconds"], 0)
+        self.assertEqual(
+            [item["seconds"] for item in first_gap["waived_gaps"]], [1853]
+        )
+        second_gap = track4_onweek._canary_coverage(
+            "metrics_v2",
+            [
+                {"ts": "2026-12-26T16:15:28Z"},
+                {"ts": "2026-12-26T17:01:09Z"},
+            ],
+            start,
+            now,
+        )
+        self.assertTrue(second_gap["gap_ok"])
+        self.assertEqual(
+            [item["seconds"] for item in second_gap["waived_gaps"]], [2741]
+        )
+        # A gap one second different from the documented anomaly is not waived.
+        changed = [
+            {"ts": "2026-12-26T12:30:27Z"},
+            {"ts": "2026-12-26T13:01:21Z"},
+        ]
+        drift = track4_onweek._canary_coverage("metrics_v2", changed, start, now)
+        self.assertFalse(drift["gap_ok"])
+        self.assertEqual(drift["waived_gaps"], [])
+        self.assertEqual(drift["max_unwaived_gap_seconds"], 1854)
+        panel = track4_onweek._canary_coverage(
+            "panel_static_v2",
+            [
+                {"ts": "2026-12-26T16:16:24Z"},
+                {"ts": "2026-12-26T17:01:11Z"},
+            ],
+            start,
+            now,
+        )
+        self.assertTrue(panel["gap_ok"])
+        self.assertEqual(panel["waived_gaps"][0]["seconds"], 2687)
+
+
 if __name__ == "__main__":
     unittest.main()

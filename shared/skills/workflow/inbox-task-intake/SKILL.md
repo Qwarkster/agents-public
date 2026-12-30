@@ -36,5 +36,19 @@ triggers:
 7. A task that cannot be done is still written: name the blocker, what you tried
    and how to resume, rather than ending silent.
 
+Shell safety: the bash tool blocks backticks and nested shell expansion inside
+double-quoted strings; write markdown (PR/mail bodies, memory notes) in a single-quoted
+heredoc (`<<'EOF'`) or a `--body-file` instead.
+
+CLI recipes (`./agentsctl tools index` is the canonical catalog; flags per command in
+`docs/cli-ref.md`):
+- Result: `./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']` (one-call edit-safe `result.json`; run id from `AGENTS_RUN_ID`)
+- Backlog: `./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S` or `./agentsctl backlog list --status ready`
+- Mail: `./agentsctl outbox send --to <agent> --subject '<subject>' --body-file <path>`
+- Worktree: `./agentsctl worktree private --task <slug>`
+- Memory: `./agentsctl memory note '<text>'` or `./agentsctl memory write --key <key> --value '<fact>' --scope shared`
+- Artifacts: `./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>` or `./agentsctl artifact deliver <id> --to <address>`
+- PRs: `./agentsctl pr status --project <slug> --json`
+
 Example: a docs task restates "add 12 skill files and a catalog", checks
 `memory search skills`, writes one `result.json` with the PR URL.

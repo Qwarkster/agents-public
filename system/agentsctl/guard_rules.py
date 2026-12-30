@@ -1063,6 +1063,10 @@ def _read_body_file(path: str, cwd: str) -> str | None:
         return ""
     if path == "-":
         return None
+    for name in ("TMPDIR", "HOME"):
+        value = os.environ.get(name) or ""
+        if value:
+            path = path.replace("${" + name + "}", value).replace("$" + name, value)
     resolved = os.path.expanduser(path)
     if not os.path.isabs(resolved) and cwd:
         resolved = os.path.join(cwd, resolved)

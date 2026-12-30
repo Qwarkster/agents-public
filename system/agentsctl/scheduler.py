@@ -8,10 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import signal
 import sqlite3
 import subprocess
+import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import branch_hygiene, corpus_refresh, dead_settle, maintenance, metrics_shadow, panel_shadow, routing, track4_onweek, worktree_lifecycle
@@ -414,6 +420,243 @@ def _run_guard(spec: dict, settings: Settings) -> tuple[bool, dict]:
     return completed.returncode == 0, detail
 
 
+#: Zero-LLM jobs run off the supervisor loop and get killed at this deadline.
+#: Kept below the 30m canary cadence so a wedged job cannot erase a slot.
+DEFAULT_JOB_TIMEOUT_SECONDS = 600
+JOB_KILL_GRACE_SECONDS = 10.0
+
+
+def run_job(
+    job: str,
+    conn: sqlite3.Connection,
+    org: Org,
+    settings: Settings,
+    now: datetime | None = None,
+    mailbox: Mailbox | None = None,
+) -> dict:
+    """Dispatch one zero-LLM scheduler job by name."""
+    if job == worktree_lifecycle.JOB_NAME:
+        return worktree_lifecycle.run(conn, org, settings, now=now)
+    if job == dead_settle.JOB_NAME:
+        return dead_settle.run(conn, org, settings, now=now, mailbox=mailbox)
+    if job == panel_shadow.JOB_NAME:
+        return panel_shadow.run(conn, org, settings, now=now)
+    if job == metrics_shadow.JOB_NAME:
+        return metrics_shadow.run(conn, org, settings, now=now)
+    if job == corpus_refresh.JOB_NAME:
+        return corpus_refresh.run(conn, org, settings, now=now)
+    if job == branch_hygiene.JOB_NAME:
+        return branch_hygiene.run(conn, org, settings, now=now)
+    if job == track4_onweek.JOB_NAME:
+        return track4_onweek.run(conn, org, settings, now=now)
+    if job == "public-sync":
+        from . import public_sync
+
+        return public_sync.run_job(conn, org, settings, now=now)
+    return maintenance.run(conn, org, settings, now=now)
+
+
+class BackgroundJobs:
+    """Run zero-LLM scheduled jobs in detached subprocesses.
+
+    The supervisor loop must never block on a metrics snapshot or a worktree
+    purge: each job gets its own process group, SQLite connection and deadline.
+    ``submit`` returns as soon as the child is spawned; ``reap`` records its
+    exit and kills anything past ``timeout`` (SIGTERM then SIGKILL after a short
+    grace). Jobs run under their own session so a kill takes their git/gh
+    children too.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        location: str | None = None,
+        *,
+        timeout: float | None = None,
+        grace: float | None = None,
+    ) -> None:
+        self.settings = settings
+        self.location = location
+        configured = settings.get_int("AGENTS_SCHED_JOB_TIMEOUT", DEFAULT_JOB_TIMEOUT_SECONDS)
+        self.timeout = float(timeout if timeout is not None else max(1, configured))
+        configured_grace = settings.get_int(
+            "AGENTS_SCHED_JOB_KILL_GRACE", int(JOB_KILL_GRACE_SECONDS)
+        )
+        self.grace = float(grace if grace is not None else max(0, configured_grace))
+        self._running: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    def _command(self, job: str, schedule_id: str, slot: str, now_dt: datetime) -> list[str]:
+        return [
+            sys.executable,
+            "-m",
+            "agentsctl.scheduler_job",
+            "--home",
+            str(self.settings.home),
+            "--job",
+            job,
+            "--schedule-id",
+            schedule_id,
+            "--slot",
+            slot or "",
+            "--now",
+            db.iso(now_dt),
+        ]
+
+    def _env(self) -> dict[str, str]:
+        env = self.settings.subprocess_env({"AGENTS_HOME": str(self.settings.home)})
+        system_dir = str(Path(__file__).resolve().parents[1])
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            system_dir + (os.pathsep + existing if existing else "")
+        )
+        return env
+
+    @staticmethod
+    def _signal_group(pid: int, sig: int) -> None:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
+        if pgid is not None and pgid != os.getpgid(0):
+            try:
+                os.killpg(pgid, sig)
+                return
+            except OSError:
+                pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+    def _terminate(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        self._signal_group(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + max(0.0, self.grace)
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if proc.poll() is None:
+            self._signal_group(proc.pid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def submit(
+        self,
+        job: str,
+        schedule_id: str,
+        slot: str,
+        now_dt: datetime | None = None,
+    ) -> dict:
+        """Spawn ``job`` unless the same schedule is still running."""
+        with self._lock:
+            existing = self._running.get(schedule_id)
+            if existing is not None:
+                if existing["proc"].poll() is None:
+                    return {
+                        "job": job,
+                        "schedule_id": schedule_id,
+                        "busy": True,
+                        "pid": existing["proc"].pid,
+                    }
+                self._running.pop(schedule_id, None)
+        now_dt = now_dt or db.utcnow()
+        log_path = Path(self.settings.logs_dir) / "scheduler-jobs.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("ab") as handle:
+            proc = subprocess.Popen(
+                self._command(job, schedule_id, slot, now_dt),
+                cwd=str(self.settings.home),
+                env=self._env(),
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        started = time.monotonic()
+        entry = {
+            "proc": proc,
+            "job": job,
+            "schedule_id": schedule_id,
+            "slot": slot,
+            "started_at": started,
+            "deadline": started + self.timeout,
+            "timeout": self.timeout,
+        }
+        with self._lock:
+            self._running[schedule_id] = entry
+        return {
+            "job": job,
+            "schedule_id": schedule_id,
+            "async": True,
+            "pid": proc.pid,
+            "timeout_seconds": self.timeout,
+        }
+
+    def reap(self, conn: sqlite3.Connection) -> list[dict]:
+        """Audit finished jobs and kill any that outlived their deadline."""
+        now = time.monotonic()
+        events: list[dict] = []
+        with self._lock:
+            items = list(self._running.items())
+        for schedule_id, entry in items:
+            proc = entry["proc"]
+            elapsed = round(now - entry["started_at"], 1)
+            code = proc.poll()
+            if code is not None:
+                with self._lock:
+                    self._running.pop(schedule_id, None)
+                if code != 0:
+                    detail = {
+                        "job": entry["job"],
+                        "exit": code,
+                        "elapsed_seconds": elapsed,
+                    }
+                    db.audit(conn, "scheduler", "schedule.error", schedule_id, detail)
+                    events.append({"schedule_id": schedule_id, **detail})
+                continue
+            if now < entry["deadline"]:
+                continue
+            self._terminate(proc)
+            with self._lock:
+                self._running.pop(schedule_id, None)
+            detail = {
+                "job": entry["job"],
+                "timeout_seconds": entry["timeout"],
+                "elapsed_seconds": elapsed,
+            }
+            db.audit(conn, "scheduler", "schedule.timeout", schedule_id, detail)
+            events.append({"schedule_id": schedule_id, **detail})
+        return events
+
+    def active(self) -> list[dict]:
+        with self._lock:
+            return [
+                {
+                    "schedule_id": entry["schedule_id"],
+                    "job": entry["job"],
+                    "pid": entry["proc"].pid,
+                    "elapsed_seconds": round(
+                        time.monotonic() - entry["started_at"], 1
+                    ),
+                }
+                for entry in self._running.values()
+            ]
+
+    def stop(self) -> None:
+        """Terminate every in-flight job (called when the supervisor stops)."""
+        with self._lock:
+            items = list(self._running.items())
+            self._running.clear()
+        for _, entry in items:
+            try:
+                self._terminate(entry["proc"])
+            except Exception:
+                pass
+
+
 def fire_due(
     conn: sqlite3.Connection,
     org: Org,
@@ -421,6 +664,8 @@ def fire_due(
     mailbox: Mailbox | None = None,
     now: datetime | None = None,
     location: str | None = None,
+    *,
+    job_runner=None,
 ) -> list[str]:
     fired: list[str] = []
     now_dt = now or db.utcnow()
@@ -493,33 +738,46 @@ def fire_due(
             )
             db.audit(conn, "scheduler", "schedule.skipped", row["id"], guard_detail)
             continue
+        # Advance and persist the next slot BEFORE running the job or enqueueing.
+        # A slow zero-LLM job must not leave next_run in the past (the next tick
+        # would then skip/fan out missed slots when the loop unblocks). Anchor on
+        # the injected clock (not the wall clock) so a late tick advances from
+        # the slot deterministically and tests can control time.
+        deferral = None
+        try:
+            next_run = next_slot(spec, db.parse_iso(slot), now_dt, window, location)
+            next_run, deferral = defer_for_peak(spec, next_run, peak_window)
+        except ConfigError as exc:
+            db.audit(conn, "scheduler", "schedule.invalid", row["id"], {"error": str(exc)})
+            conn.execute("UPDATE schedules SET enabled = 0, updated_at = ? WHERE id = ?", (db.iso(), row["id"]))
+            next_run = None
+        conn.execute(
+            "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?, deferred_json = ? WHERE id = ?",
+            (
+                slot, db.iso(next_run) if next_run else None, db.iso(),
+                db.dumps(deferral) if deferral else None, row["id"],
+            ),
+        )
+        if deferral:
+            db.audit(conn, "scheduler", "schedule.deferred", row["id"], deferral)
         if spec.get("job"):
             # Zero-LLM scheduled job: no message, no agent run.
             job = str(spec.get("job") or "")
             try:
-                if job == worktree_lifecycle.JOB_NAME:
-                    detail = worktree_lifecycle.run(conn, org, settings, now=now_dt)
-                elif job == dead_settle.JOB_NAME:
-                    detail = dead_settle.run(
-                        conn, org, settings, now=now_dt, mailbox=mailbox
+                if job_runner is not None:
+                    detail = job_runner(job, row["id"], slot, now_dt)
+                    db.audit(
+                        conn,
+                        "scheduler",
+                        "schedule.job.dispatch",
+                        row["id"],
+                        {"job": job, **(detail or {})},
                     )
-                elif job == panel_shadow.JOB_NAME:
-                    detail = panel_shadow.run(conn, org, settings, now=now_dt)
-                elif job == metrics_shadow.JOB_NAME:
-                    detail = metrics_shadow.run(conn, org, settings, now=now_dt)
-                elif job == corpus_refresh.JOB_NAME:
-                    detail = corpus_refresh.run(conn, org, settings, now=now_dt)
-                elif job == branch_hygiene.JOB_NAME:
-                    detail = branch_hygiene.run(conn, org, settings, now=now_dt)
-                elif job == track4_onweek.JOB_NAME:
-                    detail = track4_onweek.run(conn, org, settings, now=now_dt)
-                elif job == "public-sync":
-                    from . import public_sync
-
-                    detail = public_sync.run_job(conn, org, settings, now=now_dt)
                 else:
-                    detail = maintenance.run(conn, org, settings, now=now_dt)
-                db.audit(conn, "scheduler", "schedule.job", row["id"], {"job": job, **detail})
+                    detail = run_job(
+                        job, conn, org, settings, now=now_dt, mailbox=mailbox
+                    )
+                    db.audit(conn, "scheduler", "schedule.job", row["id"], {"job": job, **detail})
             except Exception as exc:  # a bad job must not stop the loop
                 db.audit(conn, "scheduler", "schedule.error", row["id"], {"error": str(exc)})
             message_id = None
@@ -563,26 +821,6 @@ def fire_due(
             except Exception as exc:  # a bad schedule must not stop the loop
                 db.audit(conn, "scheduler", "schedule.error", row["id"], {"error": str(exc)})
                 message_id = None
-        # Anchor on the injected clock (not the wall clock) so a late tick advances
-        # from the slot deterministically and tests can control time.
-        following = now_dt
-        deferral = None
-        try:
-            next_run = next_slot(spec, db.parse_iso(slot), following, window, location)
-            next_run, deferral = defer_for_peak(spec, next_run, peak_window)
-        except ConfigError as exc:
-            db.audit(conn, "scheduler", "schedule.invalid", row["id"], {"error": str(exc)})
-            conn.execute("UPDATE schedules SET enabled = 0, updated_at = ? WHERE id = ?", (db.iso(), row["id"]))
-            next_run = None
-        conn.execute(
-            "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?, deferred_json = ? WHERE id = ?",
-            (
-                slot, db.iso(next_run) if next_run else None, db.iso(),
-                db.dumps(deferral) if deferral else None, row["id"],
-            ),
-        )
-        if deferral:
-            db.audit(conn, "scheduler", "schedule.deferred", row["id"], deferral)
         if message_id:
             fired.append(message_id)
     return fired

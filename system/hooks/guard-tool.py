@@ -1059,6 +1059,13 @@ def _read_body_file(path: str, cwd: str) -> str | None:
         return ""
     if path == "-":
         return None
+    # The shell command may reference $TMPDIR/$HOME; resolve them the way the
+    # shell does (P4). run_env points TMPDIR at runtime/tmp, a host-visible
+    # directory, so a body written there can be inspected by this hook.
+    for name in ("TMPDIR", "HOME"):
+        value = os.environ.get(name) or ""
+        if value:
+            path = path.replace("${" + name + "}", value).replace("$" + name, value)
     resolved = os.path.expanduser(path)
     if not os.path.isabs(resolved) and cwd:
         resolved = os.path.join(cwd, resolved)

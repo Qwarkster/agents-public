@@ -14,7 +14,7 @@ from typing import Iterator
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Bump when schema.sql or _migrate adds something an existing database needs.
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # Streamed reasoning/tool deltas are useful in the transcript but not in the
 # events table: they are ~90% of all rows and turn every long run into a write
