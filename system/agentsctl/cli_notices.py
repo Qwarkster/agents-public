@@ -14,6 +14,11 @@ it inside the CLI sandbox. Delivery records are appended to
 ``runtime/out/<run_id>/notice_deliveries.jsonl`` and turned into
 ``session.steer`` events and steering rows by the runner as they arrive.
 
+CLI 1.0.129 does not run ``--plugin-dir`` hooks when resuming a session that
+has a custom agent selected (every org session), so the runner also mirrors the
+same hook into the user hook directory (``$COPILOT_HOME/hooks``) with
+:func:`ensure_user_hook`. User hooks run on fresh and resumed sessions alike.
+
 Delivery is opt-in through ``stop_policy.in_band_notices`` in ``org.json``
 (env ``AGENTS_STOP_IN_BAND_NOTICES``); with the flag off the job path keeps
 the previous ``delivery="trace_only"`` behaviour.
@@ -23,9 +28,13 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 import uuid
 from pathlib import Path
+
+#: Filename of the user-level hook that mirrors the repo plugin.
+USER_HOOK_FILENAME = "agents-runner-notices.json"
 
 #: Hook text cap; the CLI concatenates additionalContext for all hooks and
 #: caps the combined value at 10 KB, so leave room for other hooks.
@@ -47,6 +56,64 @@ def notices_dir(out_dir) -> Path:
 def deliveries_path(notice_dir) -> Path:
     """Where the CLI hook records each notice it handed to the model."""
     return Path(notice_dir).parent / "notice_deliveries.jsonl"
+
+
+def copilot_home(env: dict | None = None) -> Path:
+    """The CLI user config directory the child will read its user hooks from."""
+    env = env or {}
+    raw = str(env.get("COPILOT_HOME") or os.environ.get("COPILOT_HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    home = str(env.get("HOME") or os.environ.get("HOME") or Path.home()).strip()
+    return Path(home).expanduser() / ".copilot"
+
+
+def user_hook_path(env: dict | None = None) -> Path:
+    """User-level hook file loaded on both fresh and resumed CLI sessions."""
+    return copilot_home(env) / "hooks" / USER_HOOK_FILENAME
+
+
+def user_hook_doc(plugin: Path) -> dict:
+    """Hook document pointing at the repo-owned notice hook script."""
+    hook = Path(plugin) / "notice_hook.py"
+    command = f"python3 {shlex.quote(str(hook))}"
+    return {
+        "version": 1,
+        "hooks": {
+            "postToolUse": [
+                {"type": "command", "bash": command, "timeoutSec": 10}
+            ],
+            "postToolUseFailure": [
+                {"type": "command", "bash": command, "timeoutSec": 10}
+            ],
+        },
+    }
+
+
+def ensure_user_hook(settings, env: dict | None = None) -> Path | None:
+    """Install/refresh the user-level hook companion to ``system/cli_plugin``.
+
+    The CLI loads ``--plugin-dir`` hooks on a fresh session but not when
+    resuming a session with a custom agent (CLI 1.0.129). Hooks under
+    ``$COPILOT_HOME/hooks`` still run on resume, so mirroring the plugin's
+    postToolUse command there keeps job-mode notices deliverable. Idempotent;
+    never raises.
+    """
+    plugin = plugin_dir(settings)
+    if not (plugin / "notice_hook.py").is_file():
+        return None
+    target = user_hook_path(env)
+    body = json.dumps(user_hook_doc(plugin), indent=2) + "\n"
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8") == body:
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, target)
+        return target
+    except OSError:
+        return None
 
 
 def enqueue(

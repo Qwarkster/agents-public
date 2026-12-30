@@ -2,12 +2,14 @@
 """Copilot CLI hook: hand queued runner notices to the model in-band.
 
 Loaded from the repo-owned plugin (``system/cli_plugin``) via
-``--plugin-dir`` on job-mode runs. On every completed or failed tool call it
-claims any notices the runner queued under ``$AGENTS_NOTICE_DIR``, appends a
-delivery record to ``../notice_deliveries.jsonl`` and prints one
-``{"additionalContext": "..."}`` object. With no notices (or no env) it prints
-nothing and exits 0, so the tool result is unchanged and a crashed hook never
-blocks a tool.
+``--plugin-dir`` on job-mode runs, and mirrored into the user hook directory
+(``$COPILOT_HOME/hooks/agents-runner-notices.json``) because CLI 1.0.129 drops
+plugin hooks when resuming a session with a custom agent. On every completed
+or failed tool call it claims any notices the runner queued under
+``$AGENTS_NOTICE_DIR``, appends a delivery record to
+``../notice_deliveries.jsonl`` and prints one ``{"additionalContext": "..."}``
+object. With no notices (or no env) it prints nothing and exits 0, so the tool
+result is unchanged and a crashed hook never blocks a tool.
 """
 
 from __future__ import annotations

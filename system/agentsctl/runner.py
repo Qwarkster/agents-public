@@ -5300,6 +5300,10 @@ def _execute_job(
 ) -> ExecResult:
     deadline = time.monotonic() + timeout
     delivery_label = "steer" if notice_dir is not None else "trace_only"
+    if notice_dir is not None:
+        # Mirror the plugin hook into user hooks too: CLI 1.0.129 drops
+        # --plugin-dir hooks when resuming a session with a custom agent.
+        cli_notices.ensure_user_hook(settings, env=env)
     state = {
         "timed_out": False, "overflow": False, "loop": None, "loop_guard": None,
         "turn_budget": False, "turn_budget_detail": None,
