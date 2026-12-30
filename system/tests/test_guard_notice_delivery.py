@@ -293,6 +293,34 @@ class NoticeQueueTests(unittest.TestCase):
             self.assertEqual(len(entries), 1)
             self.assertIn("$COPILOT_PLUGIN_ROOT/notice_hook.py", entries[0]["bash"])
 
+    def test_ensure_user_hook_installs_once_and_is_idempotent(self) -> None:
+        from types import SimpleNamespace
+
+        home = self.root / "org"
+        plugin = home / "system" / "cli_plugin"
+        plugin.mkdir(parents=True)
+        (plugin / "notice_hook.py").write_text("# stub\n", encoding="utf-8")
+        env = {"COPILOT_HOME": str(self.root / "copilot-home")}
+
+        target = cli_notices.ensure_user_hook(SimpleNamespace(home=home), env=env)
+        self.assertEqual(target, cli_notices.user_hook_path(env))
+        first = target.read_text(encoding="utf-8")
+        doc = json.loads(first)
+        for event in ("postToolUse", "postToolUseFailure"):
+            self.assertEqual(len(doc["hooks"][event]), 1)
+            self.assertIn(str(plugin / "notice_hook.py"), doc["hooks"][event][0]["bash"])
+
+        self.assertEqual(
+            cli_notices.ensure_user_hook(SimpleNamespace(home=home), env=env), target
+        )
+        self.assertEqual(target.read_text(encoding="utf-8"), first)
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+
+        (plugin / "notice_hook.py").unlink()
+        self.assertIsNone(
+            cli_notices.ensure_user_hook(SimpleNamespace(home=home), env=env)
+        )
+
 
 class InBandNoticeDeliveryTests(unittest.TestCase):
     """Opt-in job-mode in-band delivery through the CLI plugin hook."""
@@ -460,6 +488,102 @@ class InBandNoticeDeliveryTests(unittest.TestCase):
         self.assertIn("2 of 4", rows[0]["text"])
         # The turn-3 warn was queued after the only hook call: it stays pending.
         self.assertEqual(len(list(self.notice_dir.glob("*.json"))), 1)
+
+    def test_resumed_job_delivers_notice_through_user_hook(self) -> None:
+        """CLI 1.0.129 drops --plugin-dir hooks on resume; the user hook works."""
+        plugin = self.home / "system" / "cli_plugin"
+        plugin.mkdir(parents=True, exist_ok=True)
+        (plugin / "notice_hook.py").write_text(
+            _HOOK.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        copilot_home = self.home / "copilot-home"
+        hook_out = self.out_dir / "user_hook_output.json"
+        script = self.home / "fake_resumed_cli.py"
+        script.write_text(
+            "import json, os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            "notice_dir = Path(os.environ['AGENTS_NOTICE_DIR'])\n"
+            "hooks_file = Path(os.environ['COPILOT_HOME']) / 'hooks'"
+            " / 'agents-runner-notices.json'\n"
+            "doc = json.loads(hooks_file.read_text(encoding='utf-8'))\n"
+            "command = doc['hooks']['postToolUse'][0]['bash']\n"
+            f"out = Path({str(hook_out)!r})\n"
+            "def emit(turn):\n"
+            "    print(json.dumps({'type': 'assistant.turn_start',"
+            " 'data': {'turnId': str(turn)}}), flush=True)\n"
+            "emit(1)\n"
+            "emit(2)\n"
+            "deadline = time.time() + 5\n"
+            "while time.time() < deadline and not list(notice_dir.glob('*.json')):\n"
+            "    time.sleep(0.02)\n"
+            "done = subprocess.run(command, shell=True, input='{}',"
+            " text=True, capture_output=True, env=os.environ, timeout=10)\n"
+            "out.write_text(done.stdout, encoding='utf-8')\n"
+            "emit(3)\n"
+            "emit(4)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject,"
+            " created_at, updated_at) VALUES ('msg_inband', 'msg_inband', 'main',"
+            " 'ops', 'task', 'guard notices', ?, ?)",
+            (now, now),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status,"
+            " transcript_path, started_at)"
+            " VALUES ('run_inband', 'msg_inband', 'ops', NULL, 'job', 'running',"
+            " ?, ?)",
+            (str(self.home / "job.jsonl"), db.iso()),
+        )
+        log_path = self.home / "job.log"
+        log_path.write_text("", encoding="utf-8")
+        result = runner._execute_job(
+            conn=self.conn,
+            settings=self.settings,
+            argv=[sys.executable, str(script)],
+            prompt="hi",
+            cwd=self.home,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "AGENTS_NOTICE_DIR": str(self.notice_dir),
+                "COPILOT_HOME": str(copilot_home),
+            },
+            log_path=log_path,
+            transcript_path=self.home / "job.jsonl",
+            usage_path=self.home / "job-usage.json",
+            run_id="run_inband",
+            message=self.message,
+            timeout=30,
+            on_start=None,
+            result_path=self.out_dir / "result.json",
+            agent=self.agent,
+            notice_dir=self.notice_dir,
+            kill_grace=0.3,
+        )
+
+        self.assertEqual(result.stop_cause, "turn_budget")
+        self.assertTrue(
+            (copilot_home / "hooks" / "agents-runner-notices.json").is_file()
+        )
+        hook_payload = json.loads(hook_out.read_text(encoding="utf-8"))
+        self.assertIn("2 of 4", hook_payload["additionalContext"])
+        self.assertIn("result.json", hook_payload["additionalContext"])
+        steers = self.conn.execute(
+            "SELECT payload FROM events WHERE run_id = 'run_inband'"
+            " AND type = 'session.steer' ORDER BY seq"
+        ).fetchall()
+        self.assertEqual(len(steers), 1)
+        self.assertEqual(
+            json.loads(steers[0]["payload"])["data"]["channel"], "cli_hook"
+        )
+        rows = self.conn.execute(
+            "SELECT actor, state FROM steering WHERE run_id = 'run_inband'"
+        ).fetchall()
+        self.assertEqual((rows[0]["actor"], rows[0]["state"]), ("turn_budget", "delivered"))
 
     def test_sibling_helpers_route_to_notice_files(self) -> None:
         settings = self.settings
