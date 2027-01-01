@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -31,6 +32,12 @@ class UpdateBookkeepingTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(
+            update_mod.canary_slot, "utcnow",
+            return_value=datetime(2026, 12, 31, 19, 20, tzinfo=timezone.utc),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.root = Path(self._tmp.name)
         self.origin = self.root / "origin.git"
         self._run(["git", "init", "--bare", "-b", "main", str(self.origin)])
@@ -110,6 +117,17 @@ class UpdateBookkeepingTests(unittest.TestCase):
         # the local edit survives the fast-forward
         self.assertIn("local churn", backlog.read_text(encoding="utf-8"))
         self.assertFalse(any(line.startswith("dirty: org/") for line in lines), lines)
+
+    def test_stray_root_artifacts_do_not_block_update(self) -> None:
+        qa = self.home / "artifacts" / "towerrpg-a5-step1" / "qa"
+        qa.mkdir(parents=True)
+        png = qa / "hero_fighter-lod-side-by-side.png"
+        png.write_text("png", encoding="utf-8")
+        target = self._advance_origin()
+        report = self._update()
+        self.assertEqual(target, self._sha(self.home))
+        self.assertEqual(target, report["to"])
+        self.assertTrue(png.exists())
 
     def test_dirty_code_path_still_refuses(self) -> None:
         (self.home / "system" / "agentsctl" / "update.py").write_text("# local\n", encoding="utf-8")

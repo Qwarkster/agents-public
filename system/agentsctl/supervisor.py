@@ -7,6 +7,7 @@ Agents run one message at a time and at most ``AGENTS_MAX_PARALLEL`` run at once
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from . import acp_pool, checkout_guard, cleanup as cleanup_store, db, email_intake, external, gates, inbox, join, location, low_power, memory as memory_store, notifier, outbox, restart as restart_mod, restart_resume, retention, runner, schedule_store, scheduler, selfcheck, stop_policy
+from . import acp_pool, canary_slot, checkout_guard, cleanup as cleanup_store, db, email_intake, external, gates, inbox, join, location, low_power, memory as memory_store, notifier, outbox, pause, restart as restart_mod, restart_resume, retention, runner, schedule_store, scheduler, selfcheck, stop_policy
 from .config import Org, Settings
 from .inbox import Mailbox
 
@@ -25,6 +26,31 @@ except ImportError:  # non-POSIX: lock degrades to a no-op
     fcntl = None
 
 
+def _run_tree_alive(proc) -> bool:
+    """True when a run's wrapper or any member of its process group is alive.
+
+    Job runs lead their own process group (start_new_session); the node
+    wrapper can exit before its native child. A restart forced-stopped after
+    restart_grace must not report the run stopped while that child still holds
+    the session lock, or the next supervisor resumes a live session.
+    """
+    if proc.poll() is None:
+        return True
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        return False
+    if proc.pid == own:
+        return False
+    try:
+        os.killpg(proc.pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def finalize_stopped_runs(
     settings, causes: dict[int, str], *, mailbox=None, restart: bool = False
 ) -> int:
@@ -32,14 +58,17 @@ def finalize_stopped_runs(
 
     A SIGKILLed runner never reaches its own finalizer; without this the run
     row (and its message) would sit ``running`` until the lease reaper caught
-    it, i.e. past the 2x-lease bound SI-071 sets. The run is failed with its
-    ``stop_cause`` and a failed ``result.json`` naming it is written; the
-    message goes through the normal retry/dead-letter policy.
+    it, i.e. past the 2x-lease bound SI-071 sets. The run is closed with its
+    ``stop_cause`` and a ``result.json`` naming it is written; the message goes
+    through the normal retry/dead-letter policy. A genuine failure is
+    ``status='failed'``; with ``restart=True`` (a queued supervisor restart,
+    not an external stop) the run is marked ``status='restarted'`` with
+    ``stop_cause='restart'`` and the ``result.json`` checkpoint carries the same
+    marker.
 
-    With ``restart=True`` (a queued supervisor restart, not an external stop)
-    the message instead returns to ``queued`` without burning an attempt and
-    with its session id and checkpoint preserved, so the new supervisor resumes
-    the same task in the same session.
+    With ``restart=True`` the message instead returns to ``queued`` without
+    burning an attempt and with its session id and checkpoint preserved, so the
+    new supervisor resumes the same task in the same session.
     """
     if not causes:
         return 0
@@ -55,15 +84,36 @@ def finalize_stopped_runs(
             ).fetchall()
             for row in rows:
                 exit_code = 137 if cause == stop_policy.EXTERNAL_SIGKILL else 143
-                error = f"supervisor stopped run: {cause}"
+                run_status = "restarted" if restart else "failed"
+                run_stop_cause = stop_policy.RESTART if restart else cause
+                error = (
+                    f"supervisor stopped run for restart: {cause}"
+                    if restart
+                    else f"supervisor stopped run: {cause}"
+                )
                 conn.execute(
-                    "UPDATE runs SET status = 'failed', exit_code = ?, stop_cause = ?,"
+                    "UPDATE runs SET status = ?, exit_code = ?, stop_cause = ?,"
                     " error = COALESCE(NULLIF(error, ''), ?), ended_at = ?, heartbeat_at = ?"
                     " WHERE id = ?",
-                    (exit_code, cause, error, db.iso(), db.iso(), row["id"]),
+                    (run_status, exit_code, run_stop_cause, error, db.iso(), db.iso(), row["id"]),
                 )
                 try:
-                    runner.record_stop_result(row["id"], settings.out_dir / row["id"], cause)
+                    runner.record_stop_result(
+                        row["id"],
+                        settings.out_dir / row["id"],
+                        run_stop_cause,
+                        cause="supervisor_restart" if restart else "supervisor_stop",
+                        status=run_status,
+                    )
+                    if restart:
+                        payload = runner._read_result_json(
+                            settings.out_dir / row["id"] / "result.json"
+                        )
+                        if isinstance(payload, dict) and runner.result_is_checkpoint(payload):
+                            conn.execute(
+                                "UPDATE runs SET result_json = ? WHERE id = ?",
+                                (db.dumps(payload), row["id"]),
+                            )
                 except Exception:
                     pass
                 message = conn.execute(
@@ -103,6 +153,14 @@ def finalize_stopped_runs(
                             run_id=row["id"],
                             agent=message["recipient"],
                         ):
+                            closed += 1
+                            continue
+                        current = conn.execute(
+                            "SELECT state FROM messages WHERE id = ?", (message["id"],)
+                        ).fetchone()
+                        if current is not None and current["state"] not in ("claimed", "running"):
+                            # The runner thread requeued/parked the message for
+                            # this restart first; never fail it as a stop race.
                             closed += 1
                             continue
                     inbox.fail(conn, message, error, mailbox=mailbox)
@@ -241,6 +299,7 @@ class Supervisor:
         conn.execute("UPDATE agents SET state = 'idle' WHERE state != 'idle'")
         self._org_mtime = self._org_config_mtime()
         self._org_document = self._read_org_document()
+        self._write_inforce_org_snapshot()
         return conn
 
     def _org_config_mtime(self) -> tuple[float | None, float | None]:
@@ -261,6 +320,49 @@ class Supervisor:
             return self.settings.org_config_path.read_text(encoding="utf-8")
         except OSError:
             return None
+
+    def _write_inforce_org_snapshot(self) -> Path | None:
+        """Persist the org config in force for zero-LLM job children.
+
+        Job children import the running supervisor's release build (via
+        PYTHONPATH) but read org.json from the shared checkout. When an update
+        advances the checkout ahead of the running build, a new schema key
+        makes the child's Org.load fail and consumes its slot (2026-12-29
+        15:00Z metrics_v2 gap). The snapshot carries the document in force
+        with the in-force schedules inline, so the child can fall back to a
+        config that matches its build.
+        """
+        if not self._org_document:
+            return None
+        try:
+            data = json.loads(self._org_document)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        data["schedules"] = self.org.schedules
+        path = self.settings.inforce_org_config_path
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.chmod(tmp, 0o600)
+            # Never replace the last good snapshot with one this build cannot load.
+            Org.load(tmp)
+            os.replace(tmp, path)
+        except Exception as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            print(
+                f"[{db.iso()}] error: could not write in-force org snapshot {path}: {exc}",
+                file=sys.stderr,
+            )
+            return None
+        return path
 
     def _snapshot_before_shrink(self, document: str) -> Path | None:
         """Write the last good registry beside it before a shrinking reload.
@@ -328,6 +430,7 @@ class Supervisor:
             )
         self.org = org
         self._org_document = document
+        self._write_inforce_org_snapshot()
         db.register_agents(conn, org, self.settings.home)
         db.register_projects(conn, org)
         scheduler.seed(conn, org, location=self.location_name)
@@ -369,20 +472,31 @@ class Supervisor:
     def stop(self) -> None:
         self._stop.set()
         if self._jobs is not None:
+            # Terminates in-flight zero-LLM jobs and arms their due slots back
+            # in ``schedules`` so the next boot's fire_due retries them.
             self._jobs.stop()
         with self._lock:
             procs = list(self._procs.values())
+        restart_context = self._restarting or (
+            restart_mod.pending(self.settings) is not None
+        )
+        stop_status = "restarted" if restart_context else "failed"
+        stop_cause = stop_policy.RESTART if restart_context else stop_policy.EXTERNAL_SIGTERM
+        stop_label = "supervisor_restart" if restart_context else "supervisor_stop"
         if procs:
             # SI-070/SI-071: leave a parseable result naming the cause before
             # any signal lands; escalation rewrites only the killed runs.
             try:
-                runner.checkpoint_active_runs("supervisor_stop", stop_cause=stop_policy.EXTERNAL_SIGTERM)
+                runner.checkpoint_active_runs(
+                    stop_label, stop_cause=stop_cause, status=stop_status
+                )
             except Exception:
                 pass
         causes = stop_policy.graceful_stop(
             procs,
             self.stop_policy.grace_seconds,
             signal_fn=runner.terminate_process,
+            alive_fn=_run_tree_alive,
         )
         for pid, cause in causes.items():
             if cause != stop_policy.EXTERNAL_SIGKILL:
@@ -390,13 +504,14 @@ class Supervisor:
             for run_id in self._run_ids_for_pid(pid):
                 try:
                     runner.record_stop_result(
-                        run_id, self.settings.out_dir / run_id, cause
+                        run_id,
+                        self.settings.out_dir / run_id,
+                        stop_cause,
+                        cause=stop_label,
+                        status=stop_status,
                     )
                 except Exception:
                     pass
-        restart_context = self._restarting or (
-            restart_mod.pending(self.settings) is not None
-        )
         finalize_stopped_runs(
             self.settings,
             causes,
@@ -407,6 +522,8 @@ class Supervisor:
 
     def close(self) -> None:
         if self._jobs is not None:
+            # Same slot restore as stop(): any job still in flight at teardown
+            # had its schedule row advanced and must be retried next boot.
             self._jobs.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
         self.acp_pool.close()
@@ -477,6 +594,11 @@ class Supervisor:
         order remains the final tie-break via stable sort, and LRU still
         rotates equal-depth queues so no agent starves. Busy agents are skipped
         both for counting and dispatch.
+
+        ``main`` is the intake agent: when it has claimable work it takes the
+        next available slot ahead of any deeper queue, so user mail is not
+        stuck behind a backlog. This preemption is per dispatch pass; when
+        ``main`` is busy or empty the normal ranking governs everyone.
         """
         with self._lock:
             served = dict(self._last_served)
@@ -490,13 +612,16 @@ class Supervisor:
                 depths[agent.name] = self._claimable_depth(
                     conn, agent.name, park_from
                 )
-        return sorted(
+        ordered = sorted(
             agents,
             key=lambda agent: (
                 -depths.get(agent.name, 0),
                 served.get(agent.name, -1),
             ),
         )
+        if "main" not in busy and depths.get("main", 0) > 0:
+            ordered.sort(key=lambda agent: 0 if agent.name == "main" else 1)
+        return ordered
 
     def _slots(self) -> int:
         with self._lock:
@@ -572,7 +697,41 @@ class Supervisor:
             if row is None or row["state"] not in {"claimed", "running"}:
                 return
             intent = restart_resume.get_intent(conn, message_id)
-            if restart_resume.is_active(intent):
+            if pause.is_pause(intent) and intent.get("state") in pause.ACTIVE_INTENT_STATES:
+                run_id = intent.get("run_id") or ""
+                out_dir = self.settings.out_dir / run_id
+                checkpoint, _agent_written, checkpoint_path = (
+                    restart_resume.capture_checkpoint(
+                        self.settings,
+                        result_path=out_dir / "result.json",
+                        out_dir=out_dir,
+                        run_id=run_id,
+                        session_id=row["session_id"],
+                        fallback_text=pause.RESUME_DEFAULT_TEXT,
+                    )
+                )
+                parked = pause.park(
+                    conn,
+                    message_id=message_id,
+                    run_id=run_id,
+                    agent=row["recipient"],
+                    session_id=row["session_id"],
+                    checkpoint=checkpoint,
+                    checkpoint_path=checkpoint_path,
+                    reason=intent.get("reason") or pause.PAUSE_REASON,
+                    requested_at=intent.get("requested_at"),
+                    summary=str(checkpoint.get("summary") or "paused; worker crashed"),
+                )
+                state = "paused" if parked is not None else "unchanged"
+            elif restart_resume.is_active(intent):
+                now_ts = db.iso()
+                run_ids = [
+                    run["id"]
+                    for run in conn.execute(
+                        "SELECT id FROM runs WHERE message_id = ? AND status = 'running'",
+                        (message_id,),
+                    )
+                ]
                 restart_resume.requeue_for_restart(
                     conn,
                     message_id=message_id,
@@ -583,8 +742,70 @@ class Supervisor:
                     agent=row["recipient"],
                     requested_at=intent.get("requested_at"),
                 )
+                conn.execute(
+                    "UPDATE runs SET status = 'restarted', stop_cause = ?,"
+                    " error = COALESCE(NULLIF(error, ''), ?),"
+                    " ended_at = ?, heartbeat_at = COALESCE(heartbeat_at, ?)"
+                    " WHERE message_id = ? AND status = 'running'",
+                    (
+                        stop_policy.RESTART,
+                        f"worker crashed during supervisor restart: {exc}",
+                        now_ts,
+                        now_ts,
+                        message_id,
+                    ),
+                )
+                for run_id in run_ids:
+                    try:
+                        runner.record_stop_result(
+                            run_id,
+                            self.settings.out_dir / run_id,
+                            stop_policy.RESTART,
+                            cause="restart_worker_crash",
+                            status="restarted",
+                        )
+                        payload = runner._read_result_json(
+                            self.settings.out_dir / run_id / "result.json"
+                        )
+                        if isinstance(payload, dict) and runner.result_is_checkpoint(payload):
+                            conn.execute(
+                                "UPDATE runs SET result_json = ? WHERE id = ?",
+                                (db.dumps(payload), run_id),
+                            )
+                    except Exception:
+                        pass
                 state = "queued"
             else:
+                now_ts = db.iso()
+                # A crashed worker may have left its child alive; never resume
+                # that session on requeue (SessionInUseError). A fresh session
+                # under the same message is the only safe retry.
+                conn.execute(
+                    "UPDATE messages SET session_id = NULL, updated_at = ? WHERE id = ?",
+                    (now_ts, message_id),
+                )
+                db.audit(
+                    conn,
+                    "supervisor",
+                    "session.reset",
+                    message_id,
+                    {
+                        "reason": "worker crashed; starting fresh",
+                        "error": str(exc),
+                        "session": row["session_id"],
+                        "action": "fresh",
+                        "message_id": message_id,
+                    },
+                )
+                # The worker future is done: close its run row now instead of
+                # leaving it 'running' for the stale-heartbeat reaper.
+                conn.execute(
+                    "UPDATE runs SET status = 'failed',"
+                    " error = COALESCE(NULLIF(error, ''), ?),"
+                    " ended_at = ?, heartbeat_at = COALESCE(heartbeat_at, ?)"
+                    " WHERE message_id = ? AND status = 'running'",
+                    (f"worker crashed: {exc}", now_ts, now_ts, message_id),
+                )
                 state = inbox.fail(conn, row, f"worker crashed: {exc}", mailbox=self.mailbox)
             print(f"[{db.iso()}] {agent_name}: crashed -> {state} ({message_id})", file=sys.stderr)
         except Exception as fatal:
@@ -756,11 +977,32 @@ class Supervisor:
         after boot. Returns True while dispatch must stay paused because a
         request is still pending.
         """
-        self._drain_web_request(conn)
+        guarded = canary_slot.in_guarded_window()
+        if not guarded:
+            self._drain_web_request(conn)
         pending = restart_mod.pending(self.settings)
         if pending is None:
             self._restart_checkpointed_at = None
             return False
+        if guarded:
+            window = canary_slot.guarded_window_at()
+            marker = canary_slot.iso(window[0]) if window else ""
+            if getattr(self, "_slot_defer_marker", None) != marker:
+                self._slot_defer_marker = marker
+                until = canary_slot.iso(window[1]) if window else ""
+                print(
+                    f"[{db.iso()}] restart deferred by gate-day canary slot guard until {until}",
+                    file=sys.stderr,
+                )
+            with self._lock:
+                active = self._active
+            if active:
+                try:
+                    restart_resume.ensure_live_intents(conn, self.settings, pending)
+                except Exception:
+                    pass
+            return True
+        self._slot_defer_marker = None
         with self._lock:
             active = self._active
         if active:
@@ -1011,8 +1253,14 @@ class Supervisor:
 
         Runs are sandboxed and their `.git/worktrees` is read-only, so the
         supervisor (outside the sandbox) drains `runtime/worktree-queue` between
-        runs. Throttled: an empty queue is checked at most every 30s.
+        runs. Any active run (in-memory worker or ``runs.status='running'``)
+        defers the drain: the CLI sandbox mounts git worktree metadata and a
+        worktree removed mid-run makes bwrap fail to start the preToolUse hook
+        (CLI 1.0.129 denies the call when a hook fails to start). Throttled: an
+        empty queue is checked at most every 30s.
         """
+        if getattr(self, "_active", 0) > 0 or cleanup_store.running_runs(conn) > 0:
+            return None
         now_mono = time.monotonic()
         if now_mono < self._worktree_drain_at:
             return None

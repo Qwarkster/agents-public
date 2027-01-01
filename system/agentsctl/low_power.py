@@ -160,9 +160,9 @@ def _save(settings, state: dict) -> None:
 def _window(peak_window):
     if peak_window is not None:
         return peak_window
-    from . import metrics
+    from . import metrics_shared
 
-    return metrics._effective_peak_window()
+    return metrics_shared._effective_peak_window()
 
 
 def _legacy_percentage(agents: int, normal_cap: int) -> int:

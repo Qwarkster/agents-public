@@ -510,6 +510,11 @@ def apply_plan(settings: Settings, org: Org, plan: Plan) -> list[Step]:
             raise ProjectError(f"git init failed: {completed.stderr.strip()}")
         executed.append(Step("git-init", "create", "git init -b main"))
 
+    # A fresh project repo has no git identity; set a repo-local default when
+    # git has none configured so later plain ``git commit`` calls succeed.
+    if plan.path.is_dir() and worktree_store.repo_root(plan.path) is not None:
+        worktree_store.ensure_git_identity(plan.path)
+
     if status["seed"] == "create":
         # A previous run may have written the files but died before committing;
         # re-seeding would overwrite them, so only fill in what is missing.

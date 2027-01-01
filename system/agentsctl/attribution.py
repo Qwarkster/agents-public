@@ -23,11 +23,10 @@ project when a run is dispatched, so it is never independent evidence about it.
 from __future__ import annotations
 
 import re
-import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db
+from . import backup_area, db
 
 #: ``refs_json`` key recording how the stored project was decided.
 SOURCE_KEY = "project_source"
@@ -468,21 +467,13 @@ SAMPLE_SIZE = 10
 
 
 def snapshot_db(settings, label: str = "project-backfill") -> Path:
-    """Copy the live database with SQLite's backup API before a write run."""
-    destination = (
-        settings.runtime_dir
-        / "backups"
-        / f"{settings.db_path.name}.pre-{label}-{db.utcnow().strftime('%Y%m%d-%H%M%S')}.sqlite"
-    )
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(str(settings.db_path), timeout=15)
-    target = sqlite3.connect(str(destination))
-    try:
-        source.backup(target)
-    finally:
-        target.close()
-        source.close()
-    return destination
+    """Copy the live database into the common backup area and prune old ones.
+
+    Writes through :mod:`backup_area` so the snapshot lands in
+    ``runtime/backups/agents/`` and the per-series retention keeps the newest
+    ``AGENTS_BACKUP_KEEP`` (default 2) snapshots plus drops stale WAL/SHM sidecars.
+    """
+    return backup_area.snapshot_store(settings, "agents", label)
 
 
 def _rows(conn, limit: int | None):

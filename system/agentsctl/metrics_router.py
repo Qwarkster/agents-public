@@ -12,7 +12,9 @@ CLI and ``/api/metrics`` / ``/metrics`` in the web panel:
   subjects or message bodies), so a host-day shadow can compare without
   flipping behaviour.
 * ``on``: the v2 snapshot over the SQL views in
-  :mod:`agentsctl.metrics_views` answers; a v2 exception falls back to legacy.
+  :mod:`agentsctl.metrics_views` answers; a v2 exception falls back to legacy
+  and appends one bounded ``router_fallback`` line to
+  ``runtime/usage/shadow/router_fallback.jsonl``.
 
 The router is the only place the flag is read; no ``org.json`` key is added and
 the legacy metrics module stays in the tree until a later retire PR.
@@ -109,7 +111,13 @@ def decide(
     if mode == MODE_ON:
         try:
             return candidate_call()
-        except Exception:
+        except Exception as exc:
+            shadow.record_router_fallback(
+                home,
+                router="metrics",
+                shadow_stage=STAGE,
+                error=type(exc).__name__,
+            )
             return legacy_call()
     legacy = legacy_call()
     error = ""

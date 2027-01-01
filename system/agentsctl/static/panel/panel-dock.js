@@ -10,10 +10,29 @@ function loadDock() {
       // The seed also includes the panels introduced after 1.0 that a stored
       // payload has to opt into (Notes); see applyDefaultBoxes().
       dock.notesSeen = true;
-      dock.projectServicesSeen = true;
+      dock.projectServicesSeen = true; dock.routinesSeen = true;
       if (applyDefaultBoxes()) saveDock();
       return;
     }
+    // The Projects panel is retired: its id is no longer a known panel, so the
+    // normalisers below drop it from order, placement, boxParent, hidden and
+    // hiddenWs, and a container that held only it is pruned. Flag the rewrite
+    // explicitly so the cleaned payload is saved even when the retired id
+    // appeared only in placement or a hide map.
+    const retiredProjects = "projects";
+    const retiredKeys = (raw.selected === retiredProjects) ||
+      (Array.isArray(raw.order) && raw.order.indexOf(retiredProjects) >= 0) ||
+      (raw.placement && typeof raw.placement === "object" &&
+        Object.prototype.hasOwnProperty.call(raw.placement, retiredProjects)) ||
+      (raw.boxParent && typeof raw.boxParent === "object" &&
+        Object.prototype.hasOwnProperty.call(raw.boxParent, retiredProjects)) ||
+      (raw.hidden && typeof raw.hidden === "object" &&
+        Object.prototype.hasOwnProperty.call(raw.hidden, retiredProjects)) ||
+      (raw.hiddenWs && typeof raw.hiddenWs === "object" &&
+        WORKSPACES.some((ws) => raw.hiddenWs[ws] &&
+          typeof raw.hiddenWs[ws] === "object" &&
+          Object.prototype.hasOwnProperty.call(raw.hiddenWs[ws], retiredProjects)));
+    if (retiredKeys) migrated = true;
     if (WORKSPACES.indexOf(raw.workspace) >= 0) {
       dock.workspace = raw.workspace;
     } else if (raw.workspace) { dock.workspace = "w1"; migrated = true; }
@@ -95,9 +114,9 @@ function loadDock() {
       }
     });
     // A saved payload can name a panel this build retired (the Result dock
-    // panel). normaliseBoxParents() drops the unknown id; if the container
-    // held nothing else, drop the now-empty container too instead of painting
-    // an empty pane in the dock.
+    // panel, later Projects). normaliseBoxParents() drops the unknown id; if
+    // the container held nothing else, drop the now-empty container too
+    // instead of painting an empty pane in the dock.
     if (raw.boxParent && typeof raw.boxParent === "object") {
       const rawBoxes = {};
       Object.keys(raw.boxParent).forEach((pid) => {
@@ -169,6 +188,8 @@ function loadDock() {
     // Add Panel menu until it is added.
     dock.toolsSeen = raw.toolsSeen === true ||
                      !!(raw.boxParent && raw.boxParent.tools);
+    dock.routinesSeen = raw.routinesSeen === true || // same opt-in as tools
+                        !!(raw.boxParent && raw.boxParent.routines);
     // A stored selection is never restored. Choosing a chip paints the panel,
     // so a persisted id could only re-mark a chip after the panel moved away
     // from this workspace: History is off workspace 1 by default, so a stale
@@ -236,6 +257,16 @@ function panelVisible(hidden, id, workspace) {
 function panelPaintsHere(id) {
   if (!panelVisible(dock.hidden, id)) return false;
   return id === COMPOSE || !!boxForPanel(id);
+}
+// A panel whose data loaders may run now: painted on the active workspace, or
+// the selected page while the mobile swipe shell is active.
+function panelOnScreen(id) {
+  try {
+    if (typeof mobileShell !== "undefined" && mobileShell && mobileShell.on) {
+      return mobileShell.selected === id;
+    }
+  } catch (e) { /* mobileShell is still in its TDZ during early boot */ }
+  return panelPaintsHere(id);
 }
 // ---- Layout containers ("boxes") ---------------------------------------
 // A box is a dock section that stacks other sections in a column. Boxes are
@@ -393,7 +424,7 @@ function applyDefaultBoxes() {
       id !== COMPOSE && !(id === "logs" && !dock.logsSeen) &&
       !(id === "notes" && !dock.notesSeen) &&
       !(id === "project-services" && !dock.projectServicesSeen) &&
-      !(id === "tools" && !dock.toolsSeen) &&
+      !(id === "tools" && !dock.toolsSeen) && !(id === "routines" && !dock.routinesSeen) &&
       panelWorkspace(id) === ws && !boxForPanel(id));
     if (!members.length) return;
     const id = nextBoxId();
@@ -446,7 +477,7 @@ function movePanelIntoBox(panelId, boxId) {
     ensureLogsLoaded();
   }
   if (panelId === "project-services") dock.projectServicesSeen = true;
-  if (panelId === "tools") dock.toolsSeen = true;
+  if (panelId === "tools") dock.toolsSeen = true; if (panelId === "routines") dock.routinesSeen = true;
   saveDock();
   applyDock();
   return true;
@@ -531,7 +562,6 @@ function boxVisible(boxId) {
          boxWorkspace(boxId) === workspaceById(dock.workspace);
 }
 // --8<-- end dock-boxes
-
 // --8<-- end dock-state
 
 // Send work lives outside #left (it is the left column in tabs mode), so its
@@ -929,7 +959,7 @@ function startChipDrag(e, id, chip) {
   // opt-in, exactly like showPanelOn's keyboard path.
   if (id === "logs") dock.logsSeen = true;
   if (id === "project-services") dock.projectServicesSeen = true;
-  if (id === "tools") dock.toolsSeen = true;
+  if (id === "tools") dock.toolsSeen = true; if (id === "routines") dock.routinesSeen = true;
   chipDragId = id;
   chipDragEl = chip || null;
   dockDragId = id;
@@ -1699,6 +1729,7 @@ function setWorkspace(id) {
 }
 // A workspace that reveals a lazy panel gets one fresh page, not a poll.
 function loadWorkspacePanels(wsId) {
+  if (typeof syncVisiblePanelsSoon === "function") { syncVisiblePanelsSoon(); return; }
   const panels = workspacePanels(wsId);
   if (panels.indexOf("artifacts") !== -1) loadArtifacts({ reset: true });
   if (panels.indexOf("metrics") !== -1) loadMetrics({ force: true });
@@ -1726,7 +1757,7 @@ function assignPanel(id, wsId) {
   // render there (the default for a workspace that never opted in is none).
   if (id === "logs") dock.logsSeen = true;
   if (id === "project-services") dock.projectServicesSeen = true;
-  if (id === "tools") dock.toolsSeen = true;
+  if (id === "tools") dock.toolsSeen = true; if (id === "routines") dock.routinesSeen = true;
   // The moved panel appears in its new home; drop any stale hide flag so the
   // assignment is visible immediately.
   WORKSPACES.forEach((other) => { delete dock.hiddenWs[other][id]; });
@@ -1787,7 +1818,7 @@ function showPanelOn(id, wsId) {
     if (typeof ensureLogsLoaded === "function") ensureLogsLoaded();
   }
   if (id === "project-services") dock.projectServicesSeen = true;
-  if (id === "tools") dock.toolsSeen = true;
+  if (id === "tools") dock.toolsSeen = true; if (id === "routines") dock.routinesSeen = true;
   if (panelWorkspace(id) !== ws) { assignPanel(id, ws); return; }
   delete (dock.hiddenWs[ws] || {})[id];
   delete dock.hidden[id];
@@ -1847,7 +1878,7 @@ function selectDockPanel(id) {
     if (typeof ensureLogsLoaded === "function") ensureLogsLoaded();
   }
   if (id === "project-services") dock.projectServicesSeen = true;
-  if (id === "tools") dock.toolsSeen = true;
+  if (id === "tools") dock.toolsSeen = true; if (id === "routines") dock.routinesSeen = true;
   if (panelWorkspace(id) !== ws) {
     assignPanel(id, ws);
   } else {
@@ -1926,13 +1957,15 @@ function setPanelMenuOpen(open) {
 // workspaces 2-4, so it is offered by the same paint rule now (human
 // 2026-11-29). A hidden Send work is a menu chip too - never a standalone
 // restore control - so the menu is the only panel badge surface
-// in the header and '+ Box' is the only other control (human 2026-12-03).
+// in the header; '+ Dashboard' is a separate control for project dashboards
+// (human 2027-01-01). Dynamic project-dash:* panels are never chips here:
+// the header +Dashboard menu is the only dashboard selector outside the
+// layouts they already sit in.
 function renderPullTabs() {
   const box = $("#dock-pull");
   if (!box) return;
   const seq = typeof dockOrder === "function" ? dockOrder() : dock.order;
-  const panels = seq.filter((id) => WORKSPACE_PANELS.indexOf(id) >= 0 ||
-    (typeof isProjectDashId === "function" && isProjectDashId(id)));
+  const panels = seq.filter((id) => WORKSPACE_PANELS.indexOf(id) >= 0);
   const paints = typeof panelPaintsHere === "function"
     ? panelPaintsHere
     : (id) => panelVisible(dock.hidden, id) &&
@@ -1976,6 +2009,17 @@ function renderDock() {
   if (typeof markDockSelection === "function") markDockSelection(dock.selected);
   applyOutboxAttention();
   if (typeof applyRespondAttention === "function") applyRespondAttention();
+}
+let syncVisibleQueued = false;
+// applyDock runs on every layout change (workspace switch, show/hide, drag);
+// coalesce to one microtask so one gesture never fires a load twice.
+function syncVisiblePanelsSoon() {
+  if (syncVisibleQueued) return;
+  syncVisibleQueued = true;
+  Promise.resolve().then(() => {
+    syncVisibleQueued = false;
+    if (typeof syncVisiblePanels === "function") syncVisiblePanels();
+  });
 }
 function applyDock() {
   const left = $("#left");
@@ -2058,6 +2102,7 @@ function applyDock() {
   renderDock();
   syncPanelPoller();
   if (typeof syncPrPoller === "function") syncPrPoller();
+  if (typeof syncVisiblePanelsSoon === "function") syncVisiblePanelsSoon();
   if ((reordered || boxMoved) && keepFocus && keepFocus.isConnected) keepFocus.focus({ preventScroll: true });
 }
 function initDock() {
@@ -2407,13 +2452,14 @@ function renderAnswerBox(m, result) {
   const form = answerFormElement(m, result, {
     onSent: (answeredId) => {
       answerFocus = null;
-      // Keep the sent entry in the Respond tab: the answered message drops
-      // out of the pending list at once, so the tab must remember which
-      // message just sent an answer instead of falling back to its empty
-      // state and wiping the confirmation.
       respondSelectedId = answeredId;
       respondSelectedMessage = m;
+      // Show the confirmation in the still-open Respond tab, then refresh
+      // the tab before the next poll: other waiting items keep it open with
+      // the decremented count, while the last answer hides it and falls
+      // back to New at once instead of persisting until a reload.
       renderAnsweredEntry(answeredId);
+      if (typeof applyRespondAttention === "function") applyRespondAttention();
       loadOverview();
       // Adopt the server state once, and only while this message is still the
       // one on screen. A delayed re-open used to pull the human back to the
@@ -2733,7 +2779,7 @@ function answerFormElement(m, result, opts) {
 // The Respond tab hosts the needs-input question and the shared answer form
 // (answerFormElement) the Outbox panel also uses. The Send work tab is the
 // unchanged composer.
-const COMPOSE_TABS = ["send", "respond"];
+const COMPOSE_TABS = ["send", "respond", "review", "answer"];
 let composeTab = "send";
 let respondSelectedId = "";
 // The needs_input message a task click selected, kept so the Respond tab can
@@ -2792,21 +2838,15 @@ function respondActiveMessage() {
   const waiting = respondWaiting();
   if (respondSelectedId) {
     const hit = waiting.filter((m) => m.id === respondSelectedId)[0];
-    if (hit) return { m: hit, answered: false };
-    // The message was just answered from this tab: keep its sent entry up
-    // while nothing else is waiting, instead of wiping it as soon as the poll
-    // drops it from needs_input.
-    if (!waiting.length && answeredMessages.has(respondSelectedId)) {
-      const note = answeredMessages.get(respondSelectedId);
-      return {
-        m: { id: respondSelectedId, state: "done",
-             attempts: note.attempts, body: note.body || "" },
-        answered: true,
-      };
-    }
+    if (hit) return { m: hit };
   }
-  if (waiting.length) return { m: waiting[0], answered: false };
+  if (waiting.length) return { m: waiting[0] };
   return null;
+}
+// Shown only while a question waits: the just-answered "Answer sent" entry
+// does not keep the tab alive once the last waiting item is answered.
+function respondTabVisible() {
+  return respondPendingCount() > 0;
 }
 function respondDetailFor(m) {
   const cached = respondDetails.get(m.id);
@@ -2848,11 +2888,9 @@ function applyRespondAttention() {
   const badge = $("#respond-badge");
   const cue = $("#respond-cue");
   const panel = composeEl();
-  if (badge) {
-    badge.textContent = count ? String(count) : "";
-    badge.hidden = !count;
-  }
+  if (badge) { badge.textContent = count ? String(count) : ""; badge.hidden = !count; }
   if (tab) {
+    tab.hidden = !respondTabVisible();
     tab.classList.toggle("needs", count > 0);
     if (count > 0) tab.setAttribute("aria-current", "true");
     else tab.removeAttribute("aria-current");
@@ -2862,9 +2900,7 @@ function applyRespondAttention() {
       : "Respond");
   }
   if (cue) {
-    cue.textContent = count
-      ? count + (count === 1 ? " waiting for an answer" : " waiting for an answer")
-      : "";
+    cue.textContent = count ? count + " waiting for an answer" : "";
     cue.hidden = !count;
   }
   if (panel) panel.classList.toggle("needs-alert", count > 0);
@@ -2876,9 +2912,12 @@ function applyRespondAttention() {
       !(typeof outboxVisibleHere === "function" && outboxVisibleHere());
     addButton.classList.toggle("needs", outboxHidden || respondHiddenAttention());
   }
+  if (tab && tab.hidden && composeTab === "respond" && typeof setComposeTab === "function") setComposeTab("send");
 }
 function setComposeTab(tab, opts) {
-  const next = COMPOSE_TABS.indexOf(tab) >= 0 ? tab : "send";
+  const pickEl = document.querySelector('#compose-tabs [data-compose-tab="' + tab + '"]');
+  if (tab === "respond" && pickEl) pickEl.hidden = !respondTabVisible();
+  const next = COMPOSE_TABS.indexOf(tab) >= 0 && pickEl && !pickEl.hidden ? tab : "send";
   const changed = composeTab !== next;
   composeTab = next;
   const tabs = document.querySelectorAll("#compose-tabs [data-compose-tab]");
@@ -2888,32 +2927,30 @@ function setComposeTab(tab, opts) {
     btn.setAttribute("aria-selected", on ? "true" : "false");
     btn.tabIndex = on ? 0 : -1;
   });
-  const sendPane = $("#compose-pane-send");
-  const respondPane = $("#compose-pane-respond");
-  if (sendPane) sendPane.hidden = composeTab !== "send";
-  if (respondPane) respondPane.hidden = composeTab !== "respond";
+  ["send", "respond", "review", "answer"].forEach((t) => { const pane = $("#compose-pane-" + t); if (pane) pane.hidden = composeTab !== t; });
   if (changed && composeTab === "respond") renderRespond();
+  else if (changed && composeTab !== "send" && typeof renderComposeExtra === "function") renderComposeExtra();
   else if (changed) applyRespondAttention();
   if (opts && opts.focus) {
-    const active = document.querySelector(
-      '#compose-tabs [data-compose-tab="' + composeTab + '"]');
+    const active = document.querySelector('#compose-tabs [data-compose-tab="' + composeTab + '"]');
     if (active && active.focus) active.focus();
   }
   return changed;
 }
 function initComposeTabs() {
-  const tabs = document.querySelectorAll("#compose-tabs [data-compose-tab]");
-  Array.prototype.forEach.call(tabs, (btn, index) => {
+  const tabs = Array.prototype.slice.call(document.querySelectorAll("#compose-tabs [data-compose-tab]"));
+  tabs.forEach((btn) => {
     btn.onclick = () => setComposeTab(btn.dataset.composeTab);
     btn.onkeydown = (e) => {
-      let next = index;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (index + 1) % tabs.length;
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (index - 1 + tabs.length) % tabs.length;
+      const vis = tabs.filter((b) => !b.hidden), at = vis.indexOf(btn);
+      if (at < 0) return;
+      let next = at;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (at + 1) % vis.length;
+      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (at - 1 + vis.length) % vis.length;
       else if (e.key === "Home") next = 0;
-      else if (e.key === "End") next = tabs.length - 1;
+      else if (e.key === "End") next = vis.length - 1;
       else return;
-      e.preventDefault();
-      setComposeTab(tabs[next].dataset.composeTab, { focus: true });
+      e.preventDefault(); setComposeTab(vis[next].dataset.composeTab, { focus: true });
     };
   });
   setComposeTab(composeTab);

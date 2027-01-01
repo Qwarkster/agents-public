@@ -37,13 +37,14 @@ def _feed(budget: ContextBudget, events: list[dict]) -> tuple[dict | None, dict]
     verbs: dict[str, str] = {}
     commands: dict[str, str] = {}
     paths: dict[str, str] = {}
+    arg_values: dict[str, object] = {}
     audit = None
     for event in events:
         context_budget.remember_tool(
-            event, names, digests, verbs, commands, paths
+            event, names, digests, verbs, commands, paths, arg_values
         )
         audit = context_budget.truncate_tool_event(
-            event, budget, names, digests, verbs, commands, paths
+            event, budget, names, digests, verbs, commands, paths, arg_values
         )
     return audit, events[-1]
 
@@ -115,6 +116,44 @@ class FileIdentityTests(unittest.TestCase):
                 event["data"]["result"]["content"],
                 "[same file as call 1, unchanged; lines 1-40]",
             )
+
+    def test_view_reread_with_explicit_view_range_reports_true_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path, text = self._fixture(tmp)
+            lines = text.splitlines(keepends=True)
+            range_text = "".join(lines[10:20])
+            budget = self._budget(tmp)
+            audit, _ = _feed(
+                budget,
+                [
+                    _start("c1", "view", {"path": path}),
+                    _complete("c1", text),
+                ],
+            )
+            self.assertIsNone(audit)
+            audit, event = _feed(
+                budget,
+                [
+                    _start(
+                        "c2", "view", {"path": path, "view_range": [11, 20]}
+                    ),
+                    _complete("c2", range_text),
+                ],
+            )
+            self.assertIsNotNone(audit)
+            self.assertEqual(
+                event["data"]["result"]["content"],
+                "[same file as call 1, unchanged; lines 11-20]",
+            )
+
+    def test_view_range_clamps_to_returned_lines_not_slice_length(self) -> None:
+        range_text = "".join(f"line {i}\n" for i in range(31, 41))
+        self.assertEqual(
+            context_budget.read_line_range(
+                "view", {"view_range": [31, 60]}, range_text
+            ),
+            (31, 40),
+        )
 
     def test_changing_one_byte_disables_the_stub(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

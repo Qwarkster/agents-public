@@ -329,6 +329,7 @@ CASE_REF = re.compile(r"\b(?:run_|dev_)[0-9A-Za-z_]{6,}\b")
 # States a read-back must show before a note artifact counts as a mutation.
 MUTATED_STATES = frozenset({"cancelled"})
 COMMIT_URL = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/commit/([0-9a-f]{7,40})")
+COMMIT_SHA = re.compile(r"^[0-9a-f]{7,40}$")
 REPO_REF = re.compile(r"^[\w.-]+/[\w.-]+$")
 GITHUB_REMOTE = re.compile(
     r"github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.IGNORECASE
@@ -713,7 +714,7 @@ def _verified_state_mutation(conn, result: Any) -> str | None:
     return None
 
 
-OPEN_MESSAGE_STATES = frozenset({"queued", "pending", "claimed", "running"})
+OPEN_MESSAGE_STATES = frozenset({"queued", "pending", "claimed", "running", "paused"})
 
 
 def _cited_open_message(conn, result: Any) -> str | None:
@@ -1055,6 +1056,29 @@ def _commit_exists(sha: str, repo: Path | None = None) -> bool | None:
     if completed.returncode == 0:
         return True
     return False if completed.returncode in (1, 128) else None
+
+
+def _commit_resolves(
+    sha: str,
+    slug: str | None,
+    repo: Path,
+    commit_checker=None,
+) -> bool | None:
+    """Whether ``sha`` resolves as a commit locally, after a fetch, or on GitHub.
+
+    Shared by commit-URL citations and the SHA-shaped ``type: branch`` fallback:
+    ``None`` means unverifiable and must never be read as a miss.
+    """
+    exists = _commit_exists(sha, repo)
+    if exists is False:
+        _fetch_main_once(repo)
+        exists = _commit_exists(sha, repo)
+    if exists is True:
+        return True
+    if not slug:
+        return exists
+    verifier = commit_checker or _remote_commit_exists
+    return verifier(slug, sha)
 
 
 def _fetch_main_once(repo: Path | None = None) -> None:
@@ -1937,14 +1961,7 @@ def _missing_outputs(
         commit = COMMIT_URL.search(url)
         if commit:
             slug, sha = commit.group(1), commit.group(2)
-            exists = _commit_exists(sha, repo)
-            if exists is False:
-                _fetch_main_once(repo)
-                exists = _commit_exists(sha, repo)
-            if exists is not True:
-                verifier = commit_checker or _remote_commit_exists
-                exists = verifier(slug, sha)
-            if exists is False:
+            if _commit_resolves(sha, slug, repo, commit_checker) is False:
                 missing.append(f"commit missing: {url}")
             continue
         pr = PR_URL.search(url)
@@ -1978,6 +1995,16 @@ def _missing_outputs(
                 )
                 is False
             ):
+                if COMMIT_SHA.fullmatch(bare_branch) and (
+                    _commit_resolves(
+                        bare_branch,
+                        probe_slug or None,
+                        repo,
+                        commit_checker,
+                    )
+                    is True
+                ):
+                    continue
                 if not _merged_pr_head(
                     result,
                     bare_branch,

@@ -31,6 +31,9 @@ class ClaimEnqueueStageTests(unittest.TestCase):
         cases = [
             ({"result_status": "done", "message_type": "task", "current_state": "running", "error": None}, "done", "set_state", False, None),
             ({"result_status": "done", "message_type": "report", "current_state": "running", "error": None}, "user_review", "set_state", False, None),
+            ({"result_status": "done", "message_type": "question", "current_state": "running", "error": None}, "user_answer", "set_state", False, None),
+            ({"result_status": "done", "message_type": "task", "current_state": "running", "error": None, "has_answer": True}, "user_answer", "set_state", False, None),
+            ({"result_status": "done", "message_type": "task", "current_state": "running", "error": None, "has_answer": False}, "done", "set_state", False, None),
             ({"result_status": "needs_input", "message_type": "task", "current_state": "running", "error": None}, "needs_input", "set_state", False, None),
             ({"result_status": "blocked", "message_type": "task", "current_state": "running", "error": None}, "needs_input", "set_state", False, None),
             ({"result_status": "failed", "message_type": "task", "current_state": "running", "error": "boom"}, "failed", "fail", False, "boom"),
@@ -129,15 +132,30 @@ class ResultValidationStageTests(unittest.TestCase):
         self.assertIsNone(parse.result)
         self.assertIn("cannot parse result.json", parse.errors[0])
 
+        missing_answer = v2.validate_result(valid, message_type="question")
+        self.assertIsNone(missing_answer.result)
+        self.assertIn("answer is required", missing_answer.errors[0])
+        answered = json.dumps({**_valid_result(), "answer": {"body": "42"}})
+        ok_answer = v2.validate_result(answered, message_type="question")
+        self.assertEqual(ok_answer.errors, ())
+        self.assertEqual(ok_answer.result.answer["body"], "42")
+        # An answer on a non-question result is accepted (implied question).
+        self.assertEqual(v2.validate_result(answered).errors, ())
+
         for kwargs in (
             {},
             {"result_schema": schema},
             {"repo_work": True, "verify_enforced": True},
+            {"message_type": "question"},
         ):
             self.assertEqual(
                 v2.validate_result(valid, **kwargs),
                 legacy.validate_result(valid, **kwargs),
             )
+        self.assertEqual(
+            v2.validate_result(answered, message_type="question"),
+            legacy.validate_result(answered, message_type="question"),
+        )
 
 
 class ResultClassificationStageTests(unittest.TestCase):
@@ -334,6 +352,16 @@ class QuestionAnswerResumeStageTests(unittest.TestCase):
             "user_review",
         )
         self.assertEqual(
+            v2.question_event(**self._event(message_state="user_answer")),
+            "user_answer",
+        )
+        self.assertEqual(
+            v2.question_event(
+                **self._event(message_state="user_answer", answer_notified=True)
+            ),
+            "",
+        )
+        self.assertEqual(
             v2.question_event(**self._event(message_state="dead")), "failed"
         )
         self.assertEqual(
@@ -365,6 +393,8 @@ class QuestionAnswerResumeStageTests(unittest.TestCase):
             self._event(result_status="needs_input", has_questions=True, question_asked=True),
             self._event(result_status="needs_input", has_questions=False),
             self._event(message_state="user_review"),
+            self._event(message_state="user_answer"),
+            self._event(message_state="user_answer", answer_notified=True),
             self._event(message_state="dead"),
             self._event(message_type="escalation"),
             self._event(external_sender=True),
@@ -452,6 +482,54 @@ class RunnerRouterTests(unittest.TestCase):
             records = shadow.read_records(home, shadow.STAGE_RUNNER_STAGES_V2)
             self.assertEqual(records[-1]["error"], "RuntimeError")
             self.assertFalse(records[-1]["matched"])
+
+    def test_on_fallback_records_bounded_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertEqual(
+                runner_router.decide(
+                    "claim_enqueue",
+                    lambda: "legacy",
+                    lambda: "v2",
+                    home=home,
+                    agent="ops",
+                    run_id="run_on",
+                    op="claim",
+                    env={"AGENTS_RUNNER_STAGES_V2": "on"},
+                ),
+                "v2",
+            )
+            self.assertEqual(
+                shadow.read_records(home, shadow.STAGE_ROUTER_FALLBACK), []
+            )
+
+            def boom():
+                raise RuntimeError("boom")
+
+            self.assertEqual(
+                runner_router.decide(
+                    "claim_enqueue",
+                    lambda: "legacy",
+                    boom,
+                    home=home,
+                    agent="ops",
+                    run_id="run_on",
+                    op="claim",
+                    env={"AGENTS_RUNNER_STAGES_V2": "on"},
+                ),
+                "legacy",
+            )
+            records = shadow.read_records(home, shadow.STAGE_ROUTER_FALLBACK)
+            self.assertEqual(len(records), 1)
+            record = records[0]
+            self.assertEqual(record["event"], "on_fallback")
+            self.assertEqual(record["router"], "runner")
+            self.assertEqual(record["shadow_stage"], shadow.STAGE_RUNNER_STAGES_V2)
+            self.assertEqual(record["error"], "RuntimeError")
+            self.assertEqual(record["agent"], "ops")
+            self.assertEqual(record["run_id"], "run_on")
+            self.assertEqual(record["op"], "claim")
+            self.assertIn(shadow.STAGE_ROUTER_FALLBACK, shadow.KNOWN_STAGES)
 
     def test_on_returns_candidate_and_falls_back_on_error(self) -> None:
         self.assertEqual(

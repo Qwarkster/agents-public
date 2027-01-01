@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from . import db, inbox
-from .models import PRIORITIES, Envelope
+from .models import PRIORITIES, Envelope, normalize_answer
 
 ENVELOPE_VERSION = "0"
 TASK_CLASSES = ("task", "question", "report", "review_request", "escalation")
@@ -627,7 +627,7 @@ def reap_deadlines(
                 # cannot run (and later resolve) for an expired task.
                 conn.execute(
                     "UPDATE messages SET state = 'cancelled', last_error = ?, updated_at = ?"
-                    " WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running')",
+                    " WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running', 'paused')",
                     (error, now_ts, row["id"]),
                 )
             inbox.set_state(conn, row["id"], "dead", error=error, mailbox=mailbox, actor="supervisor")
@@ -694,12 +694,13 @@ def deadline_at_for(row) -> str | None:
 def public_state(row) -> str:
     """Map an internal message state to the caller-facing v0 state.
 
-    ``user_review`` is a successful ``done`` carrying the review flag; ``dead``
-    with ``refs.reason == "expired"`` is ``expired``; ``claimed``/``running``/
-    ``waiting`` are all in-progress ``running``.
+    ``user_review``/``user_answer`` are a successful ``done`` carrying the
+    human-attention flag; ``dead`` with ``refs.reason == "expired"`` is
+    ``expired``; ``claimed``/``running``/``waiting`` are all in-progress
+    ``running``.
     """
     state = row["state"]
-    if state == "user_review":
+    if state in {"user_review", "user_answer"}:
         return "done"
     if state == "dead" and _row_refs(row).get("reason") == "expired":
         return "expired"
@@ -804,6 +805,7 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
     artifacts = _artifact_list(run_payload.get("artifacts"))
     questions = _question_list(run_payload.get("questions"))
     recommendation = str(run_payload.get("recommendation") or "").strip()
+    answer, _answer_warnings = normalize_answer(run_payload.get("answer"))
     detail = str(row["last_error"] or "").strip()
     if row["state"] == "cancelled":
         detail = detail or str(row["cancel_reason"] or "")
@@ -834,13 +836,17 @@ def terminal_payload(conn: sqlite3.Connection, task_id: str) -> dict:
         }
         if recommendation:
             result_block["recommendation"] = recommendation
+        if answer:
+            result_block["answer"] = answer
 
     failure = _failure_block(state, refs, detail)
     question = None
     if state == "needs_input":
         question = {"text": question_text or "agent requested input", "resume": {"thread_id": row["root_id"]}}
 
-    requires_review = row["state"] == "user_review" or bool(run_payload.get("requires_human_review"))
+    requires_review = row["state"] in {"user_review", "user_answer"} or bool(
+        run_payload.get("requires_human_review")
+    )
 
     return {
         "task_id": row["id"],

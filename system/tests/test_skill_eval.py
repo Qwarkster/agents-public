@@ -197,7 +197,7 @@ class SkillTriggerChangeTests(unittest.TestCase):
 
         self.assertTrue(report["ok"], report["results"])
         stats = self._stats(report)
-        self.assertEqual(18, report["tasks"])
+        self.assertEqual(21, report["tasks"])
         self.assertNotIn("godot", stats)
         self.assertNotIn("worktree-pr-loop", stats)
         self.assertNotIn(

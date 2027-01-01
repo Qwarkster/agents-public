@@ -39,13 +39,14 @@ def _feed(budget: ContextBudget, events: list[dict]) -> tuple[dict | None, dict]
     verbs: dict[str, str] = {}
     commands: dict[str, str] = {}
     paths: dict[str, str] = {}
+    arg_values: dict[str, object] = {}
     audit = None
     for event in events:
         context_budget.remember_tool(
-            event, names, digests, verbs, commands, paths
+            event, names, digests, verbs, commands, paths, arg_values
         )
         audit = context_budget.truncate_tool_event(
-            event, budget, names, digests, verbs, commands, paths
+            event, budget, names, digests, verbs, commands, paths, arg_values
         )
     return audit, events[-1]
 

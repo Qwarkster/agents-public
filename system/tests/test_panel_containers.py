@@ -362,6 +362,8 @@ class ContainerRenderTests(unittest.TestCase):
     def test_add_control_and_container_builder_exist(self) -> None:
         self.assertIn('id="dock-add-box"', self.html)
         self.assertIn("class=\"box-add\"", self.html)
+        self.assertIn('id="dock-add-dashboard-btn"', self.html)
+        self.assertIn(">+ Dashboard</button>", self.html)
         for fragment in ("function buildBoxEl(", "function syncBoxes(",
                          "function applyBoxMembership(", "function wireBoxDrop("):
             self.assertIn(fragment, self.html)
@@ -998,7 +1000,7 @@ class MobileDockChromeTests(unittest.TestCase):
     """
 
     HIDDEN = ("#dock-workspaces", "#dock-add-panel", "#dock-pull",
-              "#dock-add-box")
+              "#dock-add-box", "#dock-add-dashboard")
 
     @classmethod
     def setUpClass(cls) -> None:

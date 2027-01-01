@@ -22,7 +22,7 @@ from pathlib import Path
 
 INDEX = Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "index.html"
 PANEL_QUEUE = Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "panel" / "panel-queue.js"
-PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox", "outbox", "artifacts", "prs", "projects", "metrics", "history", "logs", "notes", "providers", "tools", "project-services"]
+PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox", "outbox", "artifacts", "prs", "metrics", "history", "logs", "notes", "providers", "tools", "project-services", "routines"]
 NODE = shutil.which("node")
 
 
@@ -240,7 +240,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn('api("/api/state")', self.html)
         self.assertIn("data.restart_pending", self.html)
         self.assertIn("loadState();", self.html)
-        self.assertIn("setInterval(loadState, 3000);", self.html)
+        self.assertIn("setInterval(() => { if (!document.hidden) loadState(); }, 10000);", self.html)
         # No new control-plane affordance: an indicator, not a button.
         self.assertNotIn('<button id="restart-indicator"', self.html)
         chip = self._block("// --8<-- restart-chip:pure",
@@ -425,7 +425,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn('api("/api/state")', self.html)
         self.assertIn("renderDeployRelease(data && data.deploy);", self.html)
         self.assertIn("loadState();", self.html)
-        self.assertIn("setInterval(loadState, 3000);", self.html)
+        self.assertIn("setInterval(() => { if (!document.hidden) loadState(); }, 10000);", self.html)
         rules = re.search(r"#deploy-release \{([^}]*)\}", self.html).group(1)
         for rule in ("flex: 0 1 auto;", "min-width: 0;", "white-space: nowrap;",
                      "overflow: hidden;", "text-overflow: ellipsis;"):
@@ -655,6 +655,118 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn("openRun(run.run_id, { trigger: row })", self.html)
         self.assertIn("openMessage(m.id, { trigger: el })", self.html)
 
+    def test_projects_panel_is_retired_from_the_dock(self):
+        # Human 2027-01-01 (msg_17988119803840b09db): the Projects panel is
+        # gone; its only job (spawning a project dashboard) now lives behind
+        # the header + Dashboard control.
+        left = self._block('<section id="left"', "</section>")
+        self.assertNotIn('id="projects-panel"', self.html)
+        self.assertNotIn('data-panel="projects"', self.html)
+        self.assertNotIn('data-panel="projects"', left)
+        self.assertNotIn('"projects"', s_panels(self.html))
+        self.assertNotIn('projects: "w2"', self.html)
+        self.assertNotIn("initProjects();", self.html)
+        self.assertNotIn("function loadProjects(", self.html)
+        for gone in ('id="projects-count"', 'id="pb-project"', 'id="pb-doc"',
+                     'id="pb-doc-body"', 'id="pb-refresh"', 'id="pb-status"',
+                     'id="pb-dash"', 'id="pb-dash-chip"', 'id="pb-dash-dests"',
+                     ".project-browser", ".pb-controls", ".pb-dash-chip"):
+            self.assertNotIn(gone, self.html, gone)
+        # The replacement header control and menu markup exist.
+        header = self._block("<header>", "</header>")
+        self.assertIn('id="dock-add-dashboard-btn"', header)
+        self.assertIn(">+ Dashboard</button>", header)
+        self.assertIn('id="dock-dash-menu"', header)
+        self.assertIn('id="dock-dash-projects"', header)
+        self.assertIn('id="dock-dash-dests"', header)
+        self.assertIn("function refreshDashProjects(", self.html)
+        self.assertIn("function renderDashProjects(", self.html)
+        self.assertIn("function activateDashProject(", self.html)
+        self.assertIn('api("/api/projects")', self.html)
+        self.assertNotIn("aria-haspopup", header)
+
+    @unittest.skipUnless(NODE, "node is required to render the pull strip")
+    def test_add_panel_menu_excludes_project_dash_ids(self):
+        prelude = ("const __store = {};\n"
+                   "const localStorage = { getItem: (k) => (k in __store ? __store[k] : null),"
+                   " setItem: (k, v) => { __store[k] = String(v); },"
+                   " removeItem: (k) => { delete __store[k]; } };\n"
+                   "function saveDock() {}\n"
+                   "function applyDock() {}\n"
+                   "function loadArtifacts() {}\n"
+                   "function loadMetrics() {}\n"
+                   "function isProjectDashId(id) {\n"
+                   "  return /^project-dash:[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(id || ''));\n"
+                   "}\n"
+                   "const pull = { innerHTML: 'stale', hidden: true, children: [],\n"
+                   "  appendChild(child) { this.children.push(child); } };\n"
+                   "globalThis.document = { querySelector: () => null,\n"
+                   "  createElement: (tag) => ({ tag, attrs: {}, dataset: {},\n"
+                   "    textContent: '', listeners: {},\n"
+                   "    setAttribute(k, v) { this.attrs[k] = v; },\n"
+                   "    addEventListener(t, fn) { this.listeners[t] = fn; } }) };\n"
+                   "function $(sel) { return sel === '#dock-pull' ? pull : null; }\n")
+        body = (
+            "loadDock();\n"
+            "dock.order.push('project-dash:agents');\n"
+            "dock.boxParent['project-dash:agents'] = 'box1';\n"
+            "dock.placement['project-dash:agents'] = 'w1';\n"
+            "dock.hiddenWs.w1['project-dash:agents'] = true;\n"
+            "renderPullTabs();\n"
+            "const ids = pull.children.map((el) => el.dataset.panel).filter(Boolean);\n"
+            "console.log(JSON.stringify({ ids: ids,\n"
+            "  dash: ids.filter((id) => String(id).indexOf('project-dash:') === 0) }));\n"
+        )
+        report = json.loads(self._dock_js(
+            "const PANELS =", "// --8<-- end dock-order", prelude,
+            self._block("function renderPullTabs", "function renderDock") + body))
+        self.assertEqual(report["dash"], [])
+        self.assertNotIn("project-dash:agents", report["ids"])
+        # Regular unpainted panels are still offered.
+        self.assertIn("agents", report["ids"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the saved dock payload")
+    def test_saved_dock_payload_purges_the_removed_projects_panel(self):
+        binder = ("const __store = {};\n"
+                  "const localStorage = { getItem: (k) => (k in __store ? __store[k] : null),"
+                  " setItem: (k, v) => { __store[k] = String(v); },"
+                  " removeItem: (k) => { delete __store[k]; } };\n")
+        out = self._dock_js(
+            "const PANELS =", "// --8<-- end dock-state", binder,
+            'localStorage.setItem("agents.dock.v1", JSON.stringify({\n'
+            '  rev: 8, workspace: "w2", selected: "projects",\n'
+            '  order: ["projects", "inbox", "result"],\n'
+            '  placement: { projects: "w1", inbox: "w1" },\n'
+            '  boxes: ["box1", "box2"],\n'
+            '  boxPlacement: { box1: "w2", box2: "w1" },\n'
+            '  boxParent: { inbox: "box1", projects: "box2" },\n'
+            '  hidden: { projects: true },\n'
+            '  hiddenWs: { w1: { projects: true }, w2: { projects: true },'
+            ' w3: {}, w4: {} } }));\n'
+            "loadDock();\n"
+            "saveDock();\n"
+            "const saved = JSON.parse(localStorage.getItem(\"agents.dock.v1\"));\n"
+            "console.log(JSON.stringify({ order: dock.order, boxes: dock.boxes,\n"
+            "  placement: Object.keys(dock.placement), parent: dock.boxParent,\n"
+            "  hiddenW1: Object.keys(dock.hiddenWs.w1), hiddenW2: Object.keys(dock.hiddenWs.w2),\n"
+            "  selected: dock.selected, savedOrder: saved.order, savedBoxes: saved.boxes,\n"
+            "  savedParent: Object.keys(saved.boxParent || {}), savedSelected: saved.selected }));\n",
+        )
+        report = json.loads(out)
+        self.assertNotIn("projects", report["order"])
+        self.assertNotIn("result", report["order"])
+        self.assertIn("inbox", report["order"])
+        self.assertEqual(report["boxes"], ["box1"])
+        self.assertNotIn("projects", report["placement"])
+        self.assertEqual(report["parent"], {"inbox": "box1"})
+        self.assertEqual(report["hiddenW1"], [])
+        self.assertEqual(report["hiddenW2"], [])
+        self.assertEqual(report["selected"], "")
+        self.assertNotIn("projects", report["savedOrder"])
+        self.assertEqual(report["savedBoxes"], ["box1"])
+        self.assertEqual(report["savedParent"], ["inbox"])
+        self.assertEqual(report["savedSelected"], "")
+
     def test_follow_panel_has_width_control(self):
         # The Following panel uses the shared flex/30/40/50 control; Send work
         # no longer carries its own leftover width row.
@@ -779,7 +891,9 @@ class StaticIndexTests(unittest.TestCase):
         # it reads as the panel showing through rather than a separate bar.
         self.assertIn("background: var(--panel);", sticky)
         self.assertNotIn("background: var(--bg);", sticky)
-        self.assertIn("body.mode-columns #left > .panel { padding-top: 0; }", sticky)
+        self.assertIn(
+            "body.mode-columns #left > .panel, body.mode-columns .composer "
+            "{ padding-top: 0; }", sticky)
         self.assertIn("padding: 10px 0 8px;", sticky)
         # The head must sit above scrolling rows and close flush: no collapsed
         # bottom margin can leave an 8px strip where rows show through.
@@ -798,6 +912,25 @@ class StaticIndexTests(unittest.TestCase):
         media = self._block("@media (max-width: 900px)", "@media (max-width: 420px)")
         self.assertNotIn("position: sticky", media)
 
+    def test_composer_panel_drops_top_padding_under_its_sticky_head(self):
+        # Send work is not a child of #left, so it kept .panel's 10px top
+        # padding while its sticky .compose-head starts at top: 0. That left
+        # an uncovered strip above the head where scrolled rows (Review tab)
+        # peeped through, and the head sat 10px lower than every other panel.
+        panel_css = (PANEL_QUEUE.parent / "panel.css").read_text(encoding="utf-8")
+        legacy_style = self.html[self.html.index("<style>") + len("<style>"):
+                                 self.html.index("</style>")]
+        for label, source in (("legacy", legacy_style), ("panel.css", panel_css)):
+            css = re.sub(r"\s+", " ", source)
+            with self.subTest(style=label):
+                self.assertIn(
+                    "body.mode-columns #left > .panel, body.mode-columns .composer "
+                    "{ padding-top: 0; }", css)
+                self.assertIn(
+                    "body.mode-columns .composer > .compose-head { position: sticky; "
+                    "top: 0; z-index: 2; margin: 0 -12px 8px; padding: 10px 12px 8px; "
+                    "background: var(--panel); }", css)
+
     def test_queue_totals_ride_the_header_strip(self):
         # Human decision 2026-11-22: queue counts left the queue panel head and
         # now sit centered in the open strip between the dock controls and
@@ -812,7 +945,26 @@ class StaticIndexTests(unittest.TestCase):
         # The Help entry point (from the help panel) still rides the header.
         self.assertIn('id="help-open"', header)
         # Relocated, not rewired: the existing JS write path still targets the id.
-        self.assertIn('$("#queue-total").textContent = parts.join(" · ");', self.html)
+        # The visible strip is DOM-built chips (no "queued"/"running" words);
+        # the plain-language meaning rides the title and aria-label.
+        self.assertIn('totalEl.textContent = "";', self.html)
+        self.assertIn('if (index) totalEl.append(" · ");', self.html)
+        self.assertIn('totalEl.append(part);', self.html)
+        self.assertIn('totalEl.setAttribute("aria-label", labels.join(" · "));', self.html)
+        self.assertIn('totalEl.title = labels.join(" · ");', self.html)
+        self.assertIn('const parts = [qcount(counts.total, "queued", QCOUNT_LABEL.queued)];',
+                      self.html)
+        self.assertNotIn('parts = [counts.total + " queued"]', self.html)
+        render = self._block("function renderQueue", "async function loadQueue")
+        self.assertNotIn('parts.push(counts.running + " running")', render)
+        self.assertIn('parts.push(qcount(counts.running, "running", QCOUNT_LABEL.running, false));',
+                      render)
+        # Review/needs-input/dead totals ride the same chip helper only when
+        # nonzero (the loop skips zero counts).
+        for marker in ('["review", counts.review]', '["warn", counts.attention]',
+                       '["bad", counts.dead]', "if (!n) return;",
+                       "parts.push(qcount(n, cls, QCOUNT_LABEL[cls] || cls));"):
+            self.assertIn(marker, render)
         # Capacity counts agent slots, not tasks: it rides the /api/queue
         # payload but never the task-unit header strip or the mirrored title.
         self.assertNotIn('parts.push("capacity "', self.html)
@@ -839,6 +991,133 @@ class StaticIndexTests(unittest.TestCase):
         self.assertNotIn("width: 8.75rem;", clock)
         self.assertNotIn("width: 6.5rem;", clock)
 
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_total_strip_shows_colored_counts_and_status_chips(self):
+        body = (
+            "renderQueue({ agents: [{ name: \"busy\", queued: 3, running: 1,\n"
+            "  needs_input: 2, user_review: 4, dead: 1, items: [] }] });\n"
+            "const strip = nodes[\"#queue-total\"];\n"
+            "console.log(JSON.stringify({\n"
+            "  text: strip.textContent || \"\",\n"
+            "  kids: (strip.children || []).map((k) => ({ cls: k.className || \"\",\n"
+            "    text: k.textContent || \"\", title: k.title || \"\",\n"
+            "    label: (k.attrs || {})[\"aria-label\"] || \"\",\n"
+            "    inner: (k.children || []).map((c) => ({ cls: c.className || \"\",\n"
+            "      text: c.textContent || \"\",\n"
+            "      hidden: (c.attrs || {})[\"aria-hidden\"] || \"\" })) })),\n"
+            "  title: strip.title || \"\",\n"
+            "  label: (strip.attrs || {})[\"aria-label\"] || \"\",\n"
+            "  docTitle: document.title\n"
+            "}));\n"
+        )
+        quiet_body = (
+            "renderQueue({ agents: [{ name: \"alpha\", queued: 2, running: 0, items: [] }] });\n"
+            "const strip = nodes[\"#queue-total\"];\n"
+            "console.log(JSON.stringify({\n"
+            "  text: strip.textContent || \"\",\n"
+            "  kids: (strip.children || []).filter((k) => k.className).map((k) => k.className),\n"
+            "  title: strip.title || \"\",\n"
+            "  label: (strip.attrs || {})[\"aria-label\"] || \"\" }));\n"
+        )
+        idle_body = (
+            "renderQueue({ agents: [] });\n"
+            "const strip = nodes[\"#queue-total\"];\n"
+            "console.log(JSON.stringify({\n"
+            "  text: strip.textContent || \"\",\n"
+            "  kids: (strip.children || []).filter((k) => k.className).map((k) => ({\n"
+            "    cls: k.className, text: k.textContent || \"\" })),\n"
+            "  title: strip.title || \"\",\n"
+            "  label: (strip.attrs || {})[\"aria-label\"] || \"\",\n"
+            "  docTitle: document.title }));\n"
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                # Queued and running are bare colored numbers: the page-header
+                # strip keeps the running number with no spinner child.
+                self.assertEqual(report["kids"][0], {
+                    "cls": "q-count queued", "text": "3", "title": "3 queued",
+                    "label": "3 queued", "inner": []})
+                self.assertEqual(report["kids"][2], {
+                    "cls": "q-count running", "text": "1", "title": "1 running",
+                    "label": "1 running", "inner": []})
+                # Review/needs-input/dead reuse qcount()'s icon chips in order.
+                self.assertEqual([k["cls"] for k in report["kids"] if k["cls"]], [
+                    "q-count queued", "q-count running", "q-count review",
+                    "q-count warn", "q-count bad"])
+                review, warn, bad = report["kids"][4], report["kids"][6], report["kids"][8]
+                self.assertEqual((review["title"], review["label"]),
+                                 ("4 review", "4 review"))
+                self.assertEqual(review["inner"], [
+                    {"cls": "q-count-icon", "text": "◆", "hidden": "true"},
+                    {"cls": "", "text": "4", "hidden": ""}])
+                self.assertEqual((warn["title"], warn["label"]),
+                                 ("2 needs input", "2 needs input"))
+                self.assertEqual([c["text"] for c in warn["inner"]], ["⚠", "2"])
+                self.assertEqual((bad["title"], bad["label"]), ("1 dead", "1 dead"))
+                self.assertEqual([c["text"] for c in bad["inner"]], ["✕", "1"])
+                self.assertEqual([k["text"] for k in report["kids"] if not k["cls"]],
+                                 [" · "] * 4)
+                self.assertEqual(report["text"], "3 · 1 · ◆4 · ⚠2 · ✕1")
+                self.assertEqual(
+                    report["title"],
+                    "3 queued · 1 running · 4 review · 2 needs input · 1 dead")
+                self.assertEqual(report["label"], report["title"])
+                self.assertEqual(report["docTitle"],
+                                 "Agent Supervisor - 3 queued · 1 running · 2 needs input")
+
+                quiet = json.loads(self._render_queue_js(quiet_body, source))
+                self.assertEqual(quiet["text"], "2")
+                self.assertEqual(quiet["kids"], ["q-count queued"])
+                self.assertEqual(quiet["title"], "2 queued")
+                self.assertEqual(quiet["label"], "2 queued")
+
+                idle = json.loads(self._render_queue_js(idle_body, source))
+                self.assertEqual(idle["text"], "0")
+                self.assertEqual(idle["kids"], [{"cls": "q-count queued", "text": "0"}])
+                self.assertEqual(idle["title"], "0 queued")
+                self.assertEqual(idle["label"], "0 queued")
+                self.assertEqual(idle["docTitle"], "Agent Supervisor")
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_header_oldest_ignores_deferred_rows(self):
+        body = (
+            'Date.now = () => Date.parse("2026-11-28T12:00:00Z");\n'
+            'const held = { id: "h", subject: "held", state: "queued", deferred: true,\n'
+            '  deferred_until: "2026-11-29T00:00:00Z", created_at: "2026-11-19T12:00:00Z" };\n'
+            'const ready = { id: "r", subject: "ready", state: "queued",\n'
+            '  created_at: "2026-11-28T11:00:00Z" };\n'
+            'state.metrics = { raw: { oldest_queued_seconds: null } };\n'
+            'renderQueue({ agents: [{ name: "alpha", queued: 2, running: 0,\n'
+            '  items: [held, ready] }] });\n'
+            'const mixed = nodes["#queue-total"].textContent || "";\n'
+            'state.metrics = { raw: { oldest_queued_seconds: null } };\n'
+            'renderQueue({ agents: [{ name: "alpha", queued: 1, running: 0,\n'
+            '  items: [held] }] });\n'
+            'const onlyHeld = nodes["#queue-total"].textContent || "";\n'
+            'state.metrics = { raw: {} };\n'
+            'renderQueue({ agents: [{ name: "alpha", queued: 1, running: 0,\n'
+            '  items: [held] }] });\n'
+            'const absent = nodes["#queue-total"].textContent || "";\n'
+            'console.log(JSON.stringify({ mixed, onlyHeld, absent }));\n'
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                self.assertEqual(report["mixed"], "2 · oldest 1h")
+                # A queue with only deferred rows keeps the count, drops "oldest".
+                self.assertEqual(report["onlyHeld"], "1")
+                self.assertNotIn("oldest", report["onlyHeld"])
+                self.assertEqual(report["absent"], "1")
+                self.assertNotIn("oldest", report["absent"])
 
     def test_tabs_mode_is_gone_not_just_hidden(self):
         # Columns is the only layout: the toggle, its CSS and its state are
@@ -1163,20 +1442,26 @@ class StaticIndexTests(unittest.TestCase):
             'const cue = nodes["#respond-cue"];\n'
             'const panel = nodes["#compose-panel"];\n'
             'const after = { badge: badge.textContent, badgeHidden: badge.hidden,\n'
-            '  cue: cue.textContent, cueHidden: cue.hidden,\n'
+            '  cue: cue.textContent, cueHidden: cue.hidden, tabHidden: tab.hidden,\n'
             '  needs: tab.classList.contains("needs"), current: tab.attrs["aria-current"],\n'
             '  label: tab.attrs["aria-label"], alert: panel.classList.contains("needs-alert") };\n'
             'answeredMessages.set("m2", { text: "yes", attempts: 1 });\n'
             'const answered = { count: respondPendingCount(), waiting: respondWaiting().map((m) => m.id) };\n'
             'applyRespondAttention();\n'
-            'const quiet = { badge: badge.textContent, hidden: badge.hidden,\n'
+            'const quiet = { badge: badge.textContent, hidden: badge.hidden, tabHidden: tab.hidden,\n'
             '  needs: tab.classList.contains("needs"), current: tab.attrs["aria-current"] };\n'
             'state.overview.messages = [];\n'
+            'respondSelectedId = "m2";\n'
+            'applyRespondAttention();\n'
+            'const answeredOnly = { count: respondPendingCount(), tabHidden: tab.hidden,\n'
+            '  badgeHidden: badge.hidden, needs: tab.classList.contains("needs") };\n'
+            'respondSelectedId = "";\n'
             'answeredMessages.clear();\n'
             'applyRespondAttention();\n'
-            'console.log(JSON.stringify({ before, after, answered, quiet,\n'
+            'console.log(JSON.stringify({ before, after, answered, quiet, answeredOnly,\n'
             '  empty: { badge: badge.textContent, hidden: badge.hidden, cue: cue.textContent,\n'
-            '           cueHidden: cue.hidden, alert: panel.classList.contains("needs-alert") } }));\n'
+            '           cueHidden: cue.hidden, tabHidden: tab.hidden,\n'
+            '           alert: panel.classList.contains("needs-alert") } }));\n'
         )
         out = self._dock_js(
             "function answerCollapse", "// ---- outbox panel",
@@ -1186,6 +1471,7 @@ class StaticIndexTests(unittest.TestCase):
                                             "waiting": ["m2", "m1"]})
         self.assertEqual(report["after"]["badge"], "2")
         self.assertFalse(report["after"]["badgeHidden"])
+        self.assertFalse(report["after"]["tabHidden"])
         self.assertIn("2 waiting", report["after"]["cue"])
         self.assertFalse(report["after"]["cueHidden"])
         self.assertTrue(report["after"]["needs"])
@@ -1195,11 +1481,227 @@ class StaticIndexTests(unittest.TestCase):
         # A locally answered message drops out of the pending count at once.
         self.assertEqual(report["answered"], {"count": 1, "waiting": ["m1"]})
         self.assertTrue(report["quiet"]["needs"])
+        self.assertFalse(report["quiet"]["tabHidden"])
         self.assertEqual(report["quiet"]["current"], "true")
-        # No needs_input message: the badge, cue and panel highlight go quiet,
-        # while the Respond tab itself stays present with its empty state.
+        # With no waiting question, a just-answered entry selected does not
+        # keep the tab alive: it hides just like a fresh zero-waiting load.
+        self.assertEqual(report["answeredOnly"], {"count": 0, "tabHidden": True,
+                                                  "badgeHidden": True, "needs": False})
+        # No needs_input message and no sent entry: the badge, cue, panel
+        # highlight and the empty Respond tab itself all go quiet.
         self.assertEqual(report["empty"], {"badge": "", "hidden": True, "cue": "",
-                                           "cueHidden": True, "alert": False})
+                                           "cueHidden": True, "tabHidden": True,
+                                           "alert": False})
+
+    @unittest.skipUnless(NODE, "node is required to exercise compose tab visibility")
+    def test_respond_tab_falls_back_to_new_and_refreshes_a_stale_hidden_pick(self):
+        prelude = (
+            'function makeEl(tag) {\n'
+            '  const el = { tag, className: "", textContent: "", children: [], hidden: false,\n'
+            '    dataset: {}, attrs: {}, tabIndex: 0, innerHTML: "",\n'
+            '    classList: { _c: {}, toggle(cls, on) { this._c[cls] = !!on; },\n'
+            '      contains(cls) { return !!this._c[cls]; } },\n'
+            '    setAttribute(k, v) { this.attrs[k] = String(v); },\n'
+            '    removeAttribute(k) { delete this.attrs[k]; },\n'
+            '    appendChild(c) { this.children.push(c); return c; },\n'
+            '    querySelector() { return null; }, focus() {} };\n'
+            '  return el;\n'
+            '}\n'
+            'const tabSend = makeEl("button"); tabSend.dataset.composeTab = "send";\n'
+            'const tabRespond = makeEl("button"); tabRespond.dataset.composeTab = "respond";\n'
+            'const tabReview = makeEl("button"); tabReview.dataset.composeTab = "review";\n'
+            'tabReview.hidden = true;\n'
+            'const tabAnswer = makeEl("button"); tabAnswer.dataset.composeTab = "answer";\n'
+            'tabAnswer.hidden = true;\n'
+            'const tabs = [tabSend, tabRespond, tabReview, tabAnswer];\n'
+            'const nodes = { "#compose-tab-respond": tabRespond,\n'
+            '  "#respond-badge": makeEl("span"), "#respond-cue": makeEl("span"),\n'
+            '  "#compose-panel": makeEl("section"), "#dock-add-panel": makeEl("button") };\n'
+            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));\n'
+            'const document = { createElement: makeEl, activeElement: null,\n'
+            '  querySelector(sel) {\n'
+            '    const m = /data-compose-tab="(\\w+)"/.exec(sel);\n'
+            '    if (m) return tabs.filter((t) => t.dataset.composeTab === m[1])[0] || null;\n'
+            '    if (sel.indexOf(".on") >= 0) return tabs.filter((t) => t.classList.contains("on"))[0] || null;\n'
+            '    return null;\n'
+            '  },\n'
+            '  querySelectorAll(sel) { return sel === "#compose-tabs [data-compose-tab]" ? tabs : []; } };\n'
+            'const COMPOSE = "compose";\n'
+            'const answerDetails = new Map();\n'
+            'const answeredMessages = new Map();\n'
+            'let answerMessageId = null;\n'
+            'const dock = { workspace: "w1", hidden: {} };\n'
+            'function panelWorkspace() { return "w1"; }\n'
+            'function workspaceById(id) { return id; }\n'
+            'function answerEntry(m) { return answeredMessages.get(m.id) || null; }\n'
+            'function renderAnswerBox() {}\n'
+            'function clearAnswerPanel() {}\n'
+            'function outboxUnseenNeeds() { return []; }\n'
+            'function outboxVisibleHere() { return true; }\n'
+            'function api() { return Promise.resolve({}); }\n'
+            'function rememberAnswerDetail() {}\n'
+            'const state = { overview: { messages: [] } };\n'
+        )
+        body = (
+            'composeTab = "respond";\n'
+            'applyRespondAttention();\n'
+            'const fellBack = { tab: composeTab, respondHidden: tabRespond.hidden,\n'
+            '  sendOn: tabSend.classList.contains("on"), sendSelected: tabSend.attrs["aria-selected"],\n'
+            '  sendPaneHidden: $("#compose-pane-send").hidden,\n'
+            '  respondPaneHidden: $("#compose-pane-respond").hidden };\n'
+            'state.overview.messages = [\n'
+            '  { id: "m1", state: "needs_input", subject: "q", created_at: "2026-12-26T01:00:00Z" } ];\n'
+            'tabRespond.hidden = true;\n'
+            'composeTab = "respond";\n'
+            'setComposeTab("respond");\n'
+            'const refreshed = { tab: composeTab, respondHidden: tabRespond.hidden,\n'
+            '  sendOn: tabSend.classList.contains("on"),\n'
+            '  respondOn: tabRespond.classList.contains("on") };\n'
+            'console.log(JSON.stringify({ fellBack, refreshed }));\n'
+        )
+        out = self._dock_js("function answerCollapse", "// ---- outbox panel", prelude, body)
+        report = json.loads(out)
+        self.assertEqual(report["fellBack"], {
+            "tab": "send", "respondHidden": True, "sendOn": True,
+            "sendSelected": "true", "sendPaneHidden": False,
+            "respondPaneHidden": True})
+        self.assertEqual(report["refreshed"], {
+            "tab": "respond", "respondHidden": False,
+            "sendOn": False, "respondOn": True})
+
+    @unittest.skipUnless(NODE, "node is required to exercise the answer submit")
+    def test_last_answer_hides_the_respond_tab_while_other_items_keep_it(self):
+        m1 = ('m1', 'first')
+        m2 = ('m2', 'second')
+        prelude = (
+            'function makeEl(tag) {\n'
+            '  const el = { tag, className: "", textContent: "", value: "", hidden: false,\n'
+            '    dataset: {}, attrs: {}, tabIndex: 0, children: [], disabled: false, type: "",\n'
+            '    placeholder: "", scrollTop: 0, selectionStart: 0, selectionEnd: 0, _html: "",\n'
+            '    classList: { _c: {}, toggle(cls, on) { this._c[cls] = !!on; },\n'
+            '      contains(cls) { return !!this._c[cls]; } },\n'
+            '    set innerHTML(v) { this._html = v; if (!v) this.children = []; },\n'
+            '    get innerHTML() { return this._html; },\n'
+            '    addEventListener(t, fn) { this.listeners = this.listeners || {}; this.listeners[t] = fn; },\n'
+            '    setAttribute(k, v) { this.attrs[k] = String(v); },\n'
+            '    removeAttribute(k) { delete this.attrs[k]; },\n'
+            '    appendChild(c) { this.children.push(c); return c; },\n'
+            '    append(...cs) { this.children.push(...cs); },\n'
+            '    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },\n'
+            '    focus() { document.activeElement = this; },\n'
+            '    querySelector(sel) { return descendants(this).find((n) => matches(n, sel)) || null; },\n'
+            '    querySelectorAll(sel) { return descendants(this).filter((n) => matches(n, sel)); } };\n'
+            '  return el;\n'
+            '}\n'
+            'function descendants(el) { return el.children.flatMap((c) => [c].concat(descendants(c))); }\n'
+            'function matches(el, sel) {\n'
+            '  if (sel.charAt(0) === ".") return (" " + el.className + " ").includes(" " + sel.slice(1) + " ");\n'
+            '  return el.tag === sel;\n'
+            '}\n'
+            'const tabSend = makeEl("button"); tabSend.dataset.composeTab = "send";\n'
+            'const tabRespond = makeEl("button"); tabRespond.dataset.composeTab = "respond";\n'
+            'tabRespond.hidden = true;\n'
+            'const tabReview = makeEl("button"); tabReview.dataset.composeTab = "review";\n'
+            'tabReview.hidden = true;\n'
+            'const tabAnswer = makeEl("button"); tabAnswer.dataset.composeTab = "answer";\n'
+            'tabAnswer.hidden = true;\n'
+            'const tabs = [tabSend, tabRespond, tabReview, tabAnswer];\n'
+            'const box = makeEl("div");\n'
+            'const nodes = { "#d-answer": box, "#compose-tab-respond": tabRespond,\n'
+            '  "#respond-badge": makeEl("span"), "#respond-cue": makeEl("span"),\n'
+            '  "#compose-panel": makeEl("section"), "#dock-add-panel": makeEl("button") };\n'
+            'const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));\n'
+            'const document = { activeElement: null, createElement: makeEl,\n'
+            '  querySelector(sel) {\n'
+            '    const hit = /data-compose-tab="(\\w+)"/.exec(sel);\n'
+            '    if (hit) return tabs.filter((t) => t.dataset.composeTab === hit[1])[0] || null;\n'
+            '    return null;\n'
+            '  },\n'
+            '  querySelectorAll(sel) { return sel === "#compose-tabs [data-compose-tab]" ? tabs : []; } };\n'
+            'const COMPOSE = "compose";\n'
+            'const answeredMessages = new Map();\n'
+            'const answerDrafts = new Map();\n'
+            'const answerDetails = new Map();\n'
+            'let answerMessageId = null;\n'
+            'let answerFocus = null;\n'
+            'let posted = null;\n'
+            'let overviews = 0;\n'
+            'let reopened = 0;\n'
+            'const dock = { workspace: "w1", hidden: {} };\n'
+            'function panelWorkspace() { return "w1"; }\n'
+            'function workspaceById(id) { return id; }\n'
+            'function outboxUnseenNeeds() { return []; }\n'
+            'function outboxVisibleHere() { return true; }\n'
+            'function api() { return Promise.resolve({}); }\n'
+            'function loadOverview() { overviews += 1; }\n'
+            'function openMessage() { reopened += 1; return Promise.resolve(); }\n'
+            'function requestAnimationFrame() {}\n'
+            'function setTimeout() { return 0; }\n'
+            'async function post(path, body) { posted = { path, body }; return { id: "m1", state: "done" }; }\n'
+            f'const m1 = {{ id: "{m1[0]}", state: "needs_input", subject: "{m1[1]}",\n'
+            '  created_at: "2026-12-26T01:00:00Z", body: "First question?" };\n'
+            f'const m2 = {{ id: "{m2[0]}", state: "needs_input", subject: "{m2[1]}",\n'
+            '  created_at: "2026-12-26T02:00:00Z", body: "Second question?" };\n'
+            'const state = { messageId: null, overview: { messages: [m1] } };\n'
+        )
+        body = (
+            '(async () => {\n'
+            '  // Answering the last waiting item: the tab hides at once and Send\n'
+            '  // work takes over, then a poll settles into fresh-load parity.\n'
+            '  applyRespondAttention();\n'
+            '  composeTab = "respond";\n'
+            '  renderAnswerBox(m1, { questions: ["First question?"] });\n'
+            '  box.querySelector("textarea").value = "only answer";\n'
+            '  await box.querySelector("button").onclick();\n'
+            '  const afterLast = { tabHidden: tabRespond.hidden, tab: composeTab,\n'
+            '    sendOn: tabSend.classList.contains("on"), sendSelected: tabSend.attrs["aria-selected"],\n'
+            '    sendPaneHidden: $("#compose-pane-send").hidden,\n'
+            '    respondPaneHidden: $("#compose-pane-respond").hidden,\n'
+            '    badgeHidden: $("#respond-badge").hidden, cueHidden: $("#respond-cue").hidden,\n'
+            '    answered: answeredMessages.has("m1"), overviews, reopened };\n'
+            '  renderRespond();\n'
+            '  const settled = { entry: !!box.querySelector(".answer-box.answered"),\n'
+            '    emptyShown: !$("#respond-empty").hidden, hasTextarea: !!box.querySelector("textarea"),\n'
+            '    tabHidden: tabRespond.hidden, tab: composeTab };\n'
+            '  // Answering one of two waiting items: tab stays, badge and cue drop\n'
+            '  // to one, and the sent confirmation stays in the still-open tab.\n'
+            '  state.overview.messages = [m1, m2];\n'
+            '  answeredMessages.clear();\n'
+            '  respondSelectedId = "";\n'
+            '  respondSelectedMessage = null;\n'
+            '  applyRespondAttention();\n'
+            '  composeTab = "respond";\n'
+            '  renderAnswerBox(m1, { questions: ["First question?"] });\n'
+            '  box.querySelector("textarea").value = "first answer";\n'
+            '  await box.querySelector("button").onclick();\n'
+            '  const afterOther = { tabHidden: tabRespond.hidden, tab: composeTab,\n'
+            '    badge: $("#respond-badge").textContent, badgeHidden: $("#respond-badge").hidden,\n'
+            '    cue: $("#respond-cue").textContent, cueHidden: $("#respond-cue").hidden,\n'
+            '    needs: tabRespond.classList.contains("needs"),\n'
+            '    heading: (box.querySelector("h3") || {}).textContent,\n'
+            '    sent: (box.querySelector(".answer-sent") || {}).textContent };\n'
+            '  console.log(JSON.stringify({ afterLast, settled, afterOther }));\n'
+            '})();\n'
+        )
+        out = self._dock_js("function answerWrap", "function ago(", prelude, body)
+        report = json.loads(out)
+        # Old behaviour kept the tab visible with the just-answered entry.
+        self.assertEqual(report["afterLast"], {
+            "tabHidden": True, "tab": "send", "sendOn": True,
+            "sendSelected": "true", "sendPaneHidden": False,
+            "respondPaneHidden": True, "badgeHidden": True, "cueHidden": True,
+            "answered": True, "overviews": 1, "reopened": 0})
+        # Same resting state a fresh zero-waiting load shows.
+        self.assertEqual(report["settled"], {
+            "entry": False, "emptyShown": True, "hasTextarea": False,
+            "tabHidden": True, "tab": "send"})
+        # With another item still waiting, the tab, its count and the sent
+        # confirmation remain until the next poll renders the next question.
+        self.assertEqual(report["afterOther"], {
+            "tabHidden": False, "tab": "respond", "badge": "1",
+            "badgeHidden": False, "cue": "1 waiting for an answer",
+            "cueHidden": False, "needs": True, "heading": "Answer sent",
+            "sent": "first answer"})
 
     @unittest.skipUnless(NODE, "node is required to exercise the Respond tab")
     def test_respond_tab_keeps_a_hidden_or_off_workspace_cue_in_the_header(self):
@@ -1387,6 +1889,239 @@ class StaticIndexTests(unittest.TestCase):
         message = self._block("async function openMessage", "// --8<-- run-failure:pure")
         self.assertIn("renderRunFailure(null, []);", message)
         self.assertIn('id="d-failure"', self.html)
+
+    @unittest.skipUnless(NODE, "node is required to exercise run failure rendering")
+    def test_restarted_run_is_not_painted_as_a_failure(self):
+        # Ops #1875 contract: restart-interrupted runs carry status='restarted'
+        # and stop_cause='restart'; they must never paint the failure strip,
+        # while a genuine failed run keeps its failure class and tool errors.
+        prelude = (
+            'function makeEl(tag) {\n'
+            '  return { tag, className: "", textContent: "", children: [], hidden: false,\n'
+            '    _html: "", set innerHTML(v) { this._html = String(v);\n'
+            '      if (!v) this.children = []; },\n'
+            '    get innerHTML() { return this._html; },\n'
+            '    appendChild(c) { this.children.push(c); return c; } };\n'
+            '}\n'
+            'const box = makeEl("div"); box.hidden = true;\n'
+            'const $ = (sel) => (sel === "#d-failure" ? box : null);\n'
+            'const document = { createElement: makeEl };\n'
+        )
+        body = (
+            'const events = [\n'
+            '  { seq: 1, type: "tool.execution_start",\n'
+            '    data: { toolName: "edit", toolCallId: "c1" } },\n'
+            '  { seq: 2, type: "tool.execution_complete",\n'
+            '    data: { toolCallId: "c1", success: false,\n'
+            '            error: { code: "failure", message: "Path already exists" } } },\n'
+            '];\n'
+            'const restarted = { id: "run_r", status: "restarted", stop_cause: "restart",\n'
+            '  error: "supervisor stopped run for restart: external_sigterm",\n'
+            '  result: { status: "restarted", summary: "checkpoint saved" } };\n'
+            'const restartedCause = { id: "run_rc", status: "failed",\n'
+            '  stop_cause: "restart",\n'
+            '  error: "supervisor stopped run for restart: external_sigterm" };\n'
+            'const failed = { id: "run_f", status: "failed", stop_cause: "external_sigterm",\n'
+            '  error: "turn budget reached (80 turns, limit 80)" };\n'
+            'const snap = () => ({ hidden: box.hidden,\n'
+            '  texts: box.children.map((c) => c.textContent),\n'
+            '  classes: box.children.map((c) => c.className) });\n'
+            'const restartModel = runFailureModel(restarted, events);\n'
+            'const causeModel = runFailureModel(restartedCause, events);\n'
+            'renderRunFailure(restarted, events);\n'
+            'const restartedDom = snap();\n'
+            'renderRunFailure(failed, events);\n'
+            'const failedModel = runFailureModel(failed, events);\n'
+            'const failedDom = snap();\n'
+            'console.log(JSON.stringify({ restartModel, causeModel, restartedDom,\n'
+            '  failedModel, failedDom }));\n'
+        )
+        report = json.loads(self._dock_js(
+            "// --8<-- run-failure:pure", "async function openRun",
+            prelude, body))
+        self.assertIsNone(report["restartModel"])
+        self.assertIsNone(report["causeModel"])
+        self.assertEqual(report["restartedDom"],
+                         {"hidden": True, "texts": [], "classes": []})
+        self.assertEqual(report["failedModel"]["failureClass"], "turn_budget")
+        self.assertEqual(report["failedModel"]["toolErrors"],
+                         [{"tool": "edit", "error_class": "already_exists"}])
+        self.assertFalse(report["failedDom"]["hidden"])
+        self.assertEqual(report["failedDom"]["texts"][:2],
+                         ["turn_budget", "edit:already_exists"])
+        self.assertIn("badge failure-class", report["failedDom"]["classes"][0])
+
+    @unittest.skipUnless(NODE, "node is required to exercise restarted status rendering")
+    def test_restarted_terminal_row_shows_restart_detail_not_failure_class(self):
+        prelude = (
+            'function El(tag) { this.tagName = String(tag).toUpperCase(); this.tag = tag;\n'
+            '  this.className = ""; this.textContent = ""; }\n'
+            'const document = { createElement: (tag) => new El(tag) };\n'
+            + self._block("// --8<-- follow-activity:pure",
+                          "// --8<-- end follow-activity:pure")
+            + "\n"
+            + self._block("// --8<-- run-failure:pure",
+                          "// --8<-- end run-failure:pure")
+            + "\n"
+        )
+        body = (
+            'const restarted = followTerminalRowNode({\n'
+            '  id: "run_r", status: "restarted", stop_cause: "restart", exit_code: 143,\n'
+            '  error: "supervisor stopped run for restart: external_sigterm",\n'
+            '  result: { status: "restarted", summary: "checkpoint saved" } });\n'
+            'const byCause = followTerminalRowNode({\n'
+            '  id: "run_c", status: "failed", stop_cause: "restart", exit_code: 143,\n'
+            '  error: "supervisor stopped run for restart: external_sigterm",\n'
+            '  result: { status: "restarted", summary: "checkpoint saved" } });\n'
+            'const failed = followTerminalRowNode({\n'
+            '  id: "run_f", status: "failed", stop_cause: "external_sigterm",\n'
+            '  exit_code: 143, error: "copilot exited with code -15: tail",\n'
+            '  result: null });\n'
+            'const done = followTerminalRowNode({\n'
+            '  id: "run_d", status: "completed", exit_code: 0,\n'
+            '  result: { status: "done", summary: "shipped" } });\n'
+            'const header = progressHeaderModel({ status: "restarted",\n'
+            '  runId: "run_r", agent: "ops" });\n'
+            'console.log(JSON.stringify({\n'
+            '  info: followStatusInfo("restarted"),\n'
+            '  terminal: [followTerminalStatus("restarted"),\n'
+            '    followTerminalStatus("failed")],\n'
+            '  header: { status: header.status, cls: header.statusClass },\n'
+            '  restarted: { cls: restarted.className, text: restarted.textContent },\n'
+            '  byCause: { cls: byCause.className, text: byCause.textContent },\n'
+            '  failed: { cls: failed.className, text: failed.textContent },\n'
+            '  done: { cls: done.className, text: done.textContent }\n'
+            '}));\n'
+        )
+        report = json.loads(self._dock_js(
+            "function followTerminalRunStatus", "const FOLLOW_STREAM_RETRY_MS",
+            prelude, body))
+        self.assertEqual(report["info"], {"label": "restarted", "cls": "restarted"})
+        self.assertEqual(report["terminal"], [True, True])
+        self.assertEqual(report["header"],
+                         {"status": "restarted", "cls": "restarted"})
+        # Restarted runs close neutrally with the error as dim detail, never
+        # as a failure class; status='failed' with stop_cause='restart' maps
+        # to the same restart presentation; genuine failures keep the class.
+        self.assertEqual(report["restarted"], {
+            "cls": "ev result dim run-terminal",
+            "text": ("restarted · exit 143 · supervisor stopped run for restart: "
+                     "external_sigterm · checkpoint saved"),
+        })
+        self.assertEqual(report["byCause"], report["restarted"])
+        self.assertEqual(report["failed"], {
+            "cls": "ev result dim run-terminal",
+            "text": "failed · exit 143 · external_sigterm",
+        })
+        self.assertEqual(report["done"], {
+            "cls": "ev result dim run-terminal",
+            "text": "done · exit 0 · shipped",
+        })
+
+    @unittest.skipUnless(NODE, "node is required to exercise the live stream")
+    def test_restarted_result_event_stays_restarted_not_failed(self):
+        # A restart-interrupted run can end on a CLI result event with exit
+        # 143; when stop_cause=restart (or the run record says restarted) the
+        # header must show restarted, never failed, and the authoritative
+        # restarted run record corrects an earlier failed result event.
+        prelude = self._follow_stream_prelude()
+        body = r'''
+(() => {
+  const ev = (seq, type, data) => ({
+    seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+  });
+  const snap = () => ({
+    status: followActivity.status,
+    lastAction: followActivity.lastAction,
+    terminal: followActivity.terminal,
+    pill: progressEls["#rp-status"].textContent,
+    pillClass: progressEls["#rp-status"].className,
+  });
+  beginFollowRun({ id: "run_r", agent: "ops", status: "running",
+    started_at: "2026-01-01T00:00:00Z" });
+  appendEvents([ev(1, "result", { exitCode: 143, stop_cause: "restart" })]);
+  const restarted = snap();
+  beginFollowRun({ id: "run_f", agent: "ops", status: "running",
+    started_at: "2026-01-01T00:00:00Z" });
+  appendEvents([ev(1, "result", { exitCode: 143 })]);
+  const failed = snap();
+  beginFollowRun({ id: "run_r2", agent: "ops", status: "running",
+    started_at: "2026-01-01T00:00:00Z" });
+  appendEvents([ev(1, "result", { exitCode: 143 })]);
+  applyFollowTelemetry({ run_id: "run_r2", status: "restarted",
+    ended_at: "2026-01-01T00:05:00Z" });
+  const corrected = snap();
+  console.log(JSON.stringify({ restarted, failed, corrected }));
+})();
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        self.assertEqual(report["restarted"], {
+            "status": "restarted",
+            "lastAction": "Run restarted (exit 143)",
+            "terminal": True,
+            "pill": "restarted",
+            "pillClass": "rp-status restarted",
+        })
+        self.assertEqual(report["failed"], {
+            "status": "failed",
+            "lastAction": "Run failed (exit 143)",
+            "terminal": True,
+            "pill": "failed",
+            "pillClass": "rp-status failed",
+        })
+        self.assertEqual(report["corrected"]["status"], "restarted")
+        self.assertEqual(report["corrected"]["lastAction"], "Run restarted")
+        self.assertEqual(report["corrected"]["pill"], "restarted")
+        self.assertEqual(report["corrected"]["pillClass"], "rp-status restarted")
+
+    @unittest.skipUnless(NODE, "node is required to exercise restart status filters")
+    def test_restarted_status_has_its_own_info_filter_and_badge_style(self):
+        body = (
+            'const statuses = defaultStatuses();\n'
+            'const everyStatus = Object.assign({}, statuses, { done: true, failed: true, restarted: true });\n'
+            'const onlyRestarted = Object.assign({}, statuses, { queued: false,\n'
+            '  running: false, done: false, needs_input: false, user_review: false,\n'
+            '  user_answer: false, failed: false, restarted: true });\n'
+            'const rows = [{ state: "restarted" }, { state: "failed" },\n'
+            '  { state: "queued" }];\n'
+            'const pick = (st) => rows.filter((m) => messagePassesFilters(m, st))\n'
+            '  .map((m) => m.state);\n'
+            'console.log(JSON.stringify({\n'
+            '  key: statusKey("restarted"),\n'
+            '  failedKey: statusKey("cancelled"),\n'
+            '  defaultOn: statuses.restarted,\n'
+            '  defaultRows: pick(statuses),\n'
+            '  all: pick(everyStatus),\n'
+            '  onlyRestarted: pick(onlyRestarted)\n'
+            '}));\n'
+        )
+        report = json.loads(self._dock_js(
+            "// --8<-- inbox-status:pure", "// --8<-- end inbox-status:pure",
+            "", body))
+        self.assertEqual(report["key"], "restarted")
+        self.assertEqual(report["failedKey"], "failed")
+        self.assertFalse(report["defaultOn"])  # completed work stays in History
+        self.assertEqual(report["defaultRows"], ["queued"])
+        self.assertEqual(report["all"], ["restarted", "failed", "queued"])
+        self.assertEqual(report["onlyRestarted"], ["restarted"])
+        # Info/neutral tone for the new state, never the bad/failed colour.
+        self.assertIn(".s-restarted { color: var(--accent); }", self.html)
+        self.assertIn(".badge.restarted { color: var(--accent); border-color: var(--accent); }",
+                      self.html)
+        self.assertIn(".run-progress .rp-status.restarted { color: var(--accent); "
+                      "border-color: var(--accent); }", self.html)
+        self.assertIn("#mapp #run-progress .rp-status.restarted { color: var(--ms-accent); "
+                      "border-color: var(--ms-accent-line); "
+                      "background: var(--ms-accent-bg); }", self.html)
+        self.assertIn("#mapp .ms-state-chip.restarted { color: var(--ms-accent); "
+                      "border-color: var(--ms-accent-line); "
+                      "background: var(--ms-accent-bg); }", self.html)
+        status = self._block("const STATUS_FILTERS", "function statusKey")
+        self.assertIn('["restarted", "Restarted"]', status)
+        self.assertIn('restarted: ["restarted"]', status)
+        self.assertFalse(report["defaultOn"])  # completed work stays in History
+        # Failed still absorbs dead/cancelled only, never restarted.
+        self.assertIn('failed: ["failed", "dead", "cancelled"]', status)
 
     def test_selection_is_remembered_and_restored(self):
         self.assertIn('const SELECTION_KEY = "agents.selection.v1";', self.html)
@@ -2131,6 +2866,7 @@ class StaticIndexTests(unittest.TestCase):
             '    boxWorkspace(boxForPanel(id)) === panelWorkspace(id)),\n'
             '  composeFree: !boxForPanel(COMPOSE),\n'
             '  projectServicesUnboxed: !boxForPanel("project-services"),\n'
+            '  routinesUnboxed: !boxForPanel("routines"),\n'
             '  toolsUnboxed: !boxForPanel("tools"),\n'
             '  stored: localStorage.getItem(KEY) };\n'
             'loadDock();\n'
@@ -2141,10 +2877,11 @@ class StaticIndexTests(unittest.TestCase):
             'loadDock();\n'
             'const legacy = { rev: dock.rev, boxes: dock.boxes.length,\n'
             '  boxed: PANELS.filter((id) => id !== "logs" && id !== "notes" &&'
-            ' id !== "project-services" && id !== "tools").every((id) => !!boxForPanel(id)),\n'
+            ' id !== "project-services" && id !== "tools" && id !== "routines").every((id) => !!boxForPanel(id)),\n'
             '  logsUnboxed: !boxForPanel("logs"),\n'
             '  notesUnboxed: !boxForPanel("notes"),\n'
             '  projectServicesUnboxed: !boxForPanel("project-services"),\n'
+            '  routinesUnboxed: !boxForPanel("routines"),\n'
             '  toolsUnboxed: !boxForPanel("tools") };\n'
             'const legacyStored = JSON.parse(localStorage.getItem(KEY));\n'
             'localStorage.setItem(KEY, JSON.stringify({ rev: 3, workspace: "w1",\n'
@@ -2166,6 +2903,7 @@ class StaticIndexTests(unittest.TestCase):
             'console.log(JSON.stringify({ fresh: { rev: fresh.rev, boxes: fresh.boxes,\n'
             '  boxed: fresh.boxed, logsUnboxed: fresh.logsUnboxed,\n'
             '  projectServicesUnboxed: fresh.projectServicesUnboxed,\n'
+            '  routinesUnboxed: fresh.routinesUnboxed,\n'
             '  toolsUnboxed: fresh.toolsUnboxed,\n'
             '  homes: fresh.homes,\n'
             '  composeFree: fresh.composeFree }, same: again === fresh.stored,\n'
@@ -2178,6 +2916,7 @@ class StaticIndexTests(unittest.TestCase):
         self.assertTrue(report["fresh"]["boxed"])
         self.assertTrue(report["fresh"]["logsUnboxed"])
         self.assertFalse(report["fresh"]["projectServicesUnboxed"])
+        self.assertFalse(report["fresh"]["routinesUnboxed"])
         self.assertTrue(report["fresh"]["toolsUnboxed"])
         self.assertTrue(report["fresh"]["homes"])
         # Send work keeps its own dock slot; it is the one non-panel section.
@@ -2188,6 +2927,7 @@ class StaticIndexTests(unittest.TestCase):
                                            "logsUnboxed": True,
                                            "notesUnboxed": True,
                                            "projectServicesUnboxed": True,
+                                           "routinesUnboxed": True,
                                            "toolsUnboxed": True})
         self.assertEqual(report["legacyStoredRev"], 8)
         # A payload that already has a container is not re-seeded: the unboxed
@@ -2265,10 +3005,38 @@ class StaticIndexTests(unittest.TestCase):
         self.assertIn('id="compose-pane-respond"', compose)
         self.assertIn('aria-labelledby="compose-tab-send"', compose)
         self.assertIn('aria-labelledby="compose-tab-respond"', compose)
-        # The Respond tab exists even when nothing is waiting: its empty state
-        # is part of the served markup, not a JS-only branch.
+        # Interact rename: panel name/head/tablist and the New composer tab.
+        self.assertIn('data-name="Interact"', compose)
+        self.assertIn("<h2>Interact</h2>", compose)
+        self.assertIn('aria-label="Interact sections"', compose)
+        send_tab = self._block('id="compose-tab-send"', "</button>")
+        self.assertIn(">New", send_tab)
+        self.assertIn('data-compose-tab="send"', send_tab)
+        # Review and Answer tabs sit to the right of Respond, hidden at zero.
+        self.assertIn('id="compose-tab-review"', compose)
+        self.assertIn('id="compose-tab-answer"', compose)
+        self.assertIn('id="compose-pane-review"', compose)
+        self.assertIn('id="compose-pane-answer"', compose)
+        self.assertIn('aria-controls="compose-pane-review"', compose)
+        self.assertIn('aria-controls="compose-pane-answer"', compose)
+        self.assertIn('aria-labelledby="compose-tab-review"', compose)
+        self.assertIn('aria-labelledby="compose-tab-answer"', compose)
+        self.assertIn('id="review-badge"', compose)
+        self.assertIn('id="answer-badge"', compose)
+        # Respond also starts hidden: the resting header shows New alone.
+        for tab_id in ("compose-tab-respond", "compose-tab-review", "compose-tab-answer"):
+            tab = self._block('id="%s"' % tab_id, "</button>")
+            self.assertIn(" hidden", tab)
+        self.assertLess(compose.index('id="compose-tab-respond"'),
+                        compose.index('id="compose-tab-review"'))
+        self.assertLess(compose.index('id="compose-tab-review"'),
+                        compose.index('id="compose-tab-answer"'))
+        # The Respond pane and its empty state remain served markup even though
+        # the empty tab itself is hidden.
         self.assertIn('id="respond-empty"', compose)
         self.assertIn("Nothing waiting on you.", compose)
+        self.assertIn('id="review-empty"', compose)
+        self.assertIn('id="answer-empty"', compose)
         self.assertIn('id="respond-badge"', compose)
         self.assertIn('id="respond-cue"', compose)
         self.assertIn('role="status"', compose)
@@ -2282,6 +3050,450 @@ class StaticIndexTests(unittest.TestCase):
                         compose.index('id="compose-pane-send"'))
         self.assertLess(compose.index('id="respond-cue"'),
                         compose.index('id="compose-pane-respond"'))
+
+    def test_interact_rename_is_mirrored_in_both_shells(self):
+        panel_shell = (PANEL_QUEUE.parent / "index.html").read_text(encoding="utf-8")
+        for name, doc in (("legacy", self.html), ("panel", panel_shell)):
+            self.assertIn('data-name="Interact"', doc, name)
+            self.assertIn("<h2>Interact</h2>", doc, name)
+            self.assertIn('aria-label="Interact sections"', doc, name)
+            self.assertIn('id="mobile-send">Interact</button>', doc, name)
+            self.assertIn('id="ms-send" class="ms-screen" aria-label="Interact"', doc, name)
+            self.assertNotIn('data-name="Send work"', doc, name)
+            self.assertNotIn(">Send work</h2>", doc, name)
+            self.assertNotIn('aria-label="Send work sections"', doc, name)
+            self.assertNotIn('id="mobile-send">Send work</button>', doc, name)
+            self.assertIn("<span>Send</span>", doc, name)
+        mobile_js = (PANEL_QUEUE.parent / "panel-notes-mobile.js").read_text(encoding="utf-8")
+        self.assertIn('composing ? "Send" : "Interact"', mobile_js)
+        self.assertIn('<span>Interact<span class="ms-q-sub">New task</span>', mobile_js)
+        self.assertNotIn("Send work", mobile_js)
+
+    def test_compose_review_and_answer_tabs_wire_the_contract(self):
+        queue_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        # Review pane lists reviewRows with per-row Done and bulk Clear.
+        review_pane = self._block("function renderReviewPane", "function renderAnswerPane")
+        self.assertNotIn("textarea", review_pane)
+        self.assertIn("reviewDoneButton(m.id)", review_pane)
+        self.assertIn("reviewClearButton(rows.map((m) => m.id))", review_pane)
+        # The Review header carries no hint text and rows carry no redundant
+        # user_review badge; the Answer header keeps its hint. Check both the
+        # legacy mirror and the served split asset.
+        panel_text = PANEL_QUEUE.read_text(encoding="utf-8")
+        for label, src in (("legacy", self.html), ("split", panel_text)):
+            with self.subTest(pane=label):
+                pane = src[src.index("function renderReviewPane"):
+                           src.index("function renderAnswerPane")]
+                self.assertNotIn("badge user_review", pane)
+                self.assertNotIn("user_review", pane)
+                self.assertNotIn("no reply needed", pane)
+                head = pane[pane.index('head.className = "review-head";'):
+                            pane.index("box.append(head);")]
+                self.assertNotIn("hint", head)
+                answer = src[src.index("function renderAnswerPane"):
+                             src.index("function composeTabCountText")]
+                self.assertIn('hint.textContent = "no reply needed · press Done";', answer)
+        # Row click expands the inline summary instead of opening the transcript.
+        self.assertNotIn("openMessage(m.id", review_pane)
+        self.assertIn('aria-expanded', review_pane)
+        self.assertIn('aria-controls', review_pane)
+        self.assertIn('toggleReviewRow(key)', review_pane)
+        self.assertIn("review-summary", review_pane)
+        # Lazy summary fetch: /api/messages/<id>, cached per message id.
+        review_helpers = self._block("// --8<-- review-expand:pure",
+                                     "// --8<-- end review-expand:pure")
+        self.assertIn('api("/api/messages/" + encodeURIComponent(key))', review_helpers)
+        self.assertIn("runs[runs.length - 1].result", review_helpers)
+        self.assertIn("reviewSummaryCache[key]", review_helpers)
+        self.assertIn("No summary recorded for this review", review_helpers)
+        self.assertIn("Loading summary…", review_helpers)
+        self.assertIn("Could not load summary: ", review_helpers)
+        self.assertIn("artifactMarkdownHtml", review_helpers)
+        self.assertIn("escHtml(body).replace(/\\n/g, \"<br>\")", review_helpers)
+        self.assertIn("reviewPrune(reviews);", queue_js)
+        # Answer pane presents subject/agent/project/context/body, no reply box.
+        answer_pane = self._block("function renderAnswerPane", "function composeTabCountText")
+        self.assertNotIn("textarea", answer_pane)
+        self.assertIn("answerDoneButton(m.id)", answer_pane)
+        self.assertIn("answerClearButton(rows.map((m) => m.id))", answer_pane)
+        self.assertIn("title.textContent = m.subject", answer_pane)
+        self.assertIn("context.textContent = m.body", answer_pane)
+        self.assertIn("answerBodyHtml(m.answer)", answer_pane)
+        self.assertIn("openMessage(m.id", answer_pane)
+        # Contract endpoints and idempotent mark-as-read.
+        self.assertIn('api("/api/messages?state=user_answer&limit=50")', queue_js)
+        self.assertIn('"/answer/read", {}', queue_js)
+        self.assertIn("if (typeof loadAnswers === \"function\") loadAnswers();", queue_js)
+        self.assertIn("if (typeof syncComposeExtraTabs === \"function\") syncComposeExtraTabs();", queue_js)
+        # Detail view keeps Done for a pending answer too.
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
+        self.assertIn("detailAnswerDoneButton(m.id)", message)
+        run = self._block("async function openRun", '$("#send").addEventListener')
+        self.assertIn("detailAnswerDoneButton(m.message.id)", run)
+        # No confirm dialog on bulk clear, busy/error states present.
+        clear = self._block("async function clearAnswers", "async function loadAnswers")
+        self.assertNotIn("confirm(", clear)
+        self.assertIn('btn.setAttribute("aria-busy", "true")', clear)
+        self.assertIn("Cleared ", clear)
+
+    @unittest.skipUnless(NODE, "node is required to exercise answer rendering")
+    def test_answer_body_formatting_escapes_html_and_normalizes_shape(self):
+        extra = (self._block("const esc = (s)", "const num =") + "\n" +
+                 self._block("function answerData", "function answerPointsNode") + "\n")
+        body = extra + (
+            "const md = answerBodyHtml({ body: '**bold** <script>x</script> " +
+            "[ok](https://e/x) [bad](javascript:alert)', format: 'markdown' });\n"
+            "const txt = answerBodyHtml({ body: 'a <b>\\nline2', format: 'text' });\n"
+            "const str = answerData('plain **str**');\n"
+            "const pts = answerData({ body: 'b', format: 'TEXT', key_points: [' p1 ', '', 2, '3', '4', '5', '6', '7', '8', '9', '10', '11'] });\n"
+            "console.log(JSON.stringify({ md, txt, str, pts }));\n"
+        )
+        out = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                       "// --8<-- end artifacts:pure",
+                                       "const TOKEN = '';\n", body))
+        self.assertIn("<strong>bold</strong>", out["md"])
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", out["md"])
+        self.assertNotIn("<script", out["md"])
+        self.assertIn('href="https://e/x"', out["md"])
+        self.assertNotIn("javascript:", out["md"])
+        self.assertIn("a &lt;b&gt;<br>line2", out["txt"])
+        self.assertEqual(out["str"], {"body": "plain **str**", "format": "markdown", "key_points": []})
+        self.assertEqual(out["pts"]["format"], "text")
+        self.assertEqual(out["pts"]["key_points"][0], "p1")
+        self.assertEqual(len(out["pts"]["key_points"]), 10)
+
+    @unittest.skipUnless(NODE, "node is required to exercise answer acknowledgement")
+    def test_mark_answer_read_and_clear_answers_are_idempotent(self):
+        body = (
+            "const posted = []; const refreshed = [];\n"
+            "let release; const gate = new Promise((r) => { release = r; });\n"
+            "const post = async (url, payload) => { posted.push([url, payload]); await gate; };\n"
+            "const loadAnswers = async () => { refreshed.push('answers'); };\n"
+            "const loadQueue = async () => { refreshed.push('queue'); };\n"
+            "const loadOverview = () => { refreshed.push('overview'); };\n"
+            "const state = { messageId: 'msg_1' };\n"
+            "const openMessage = async (id, opts) => { refreshed.push('open:' + id + ':' + String(!!(opts && opts.keepRun))); };\n"
+            "const btn = { disabled: false, textContent: 'Done', title: '', setAttribute() {}, removeAttribute() {} };\n"
+            "(async () => {\n"
+            "  const pending = markAnswerRead('msg_1', btn);\n"
+            "  const inFlight = { disabled: btn.disabled, text: btn.textContent };\n"
+            "  release(); await pending;\n"
+            "  console.log(JSON.stringify({ posted, refreshed, inFlight }));\n"
+            "})();\n"
+        )
+        out = self._dock_js("function answerDoneButton", "function answerClearButton", "", body)
+        report = json.loads(out)
+        self.assertEqual(report["posted"], [["/api/messages/msg_1/answer/read", {}]])
+        self.assertEqual(report["inFlight"], {"disabled": True, "text": "…"})
+        self.assertEqual(report["refreshed"], ["answers", "queue", "overview", "open:msg_1:true"])
+
+        clear_body = (
+            "globalThis.window = { confirm: () => { confirmed += 1; return false; } };\n"
+            "let confirmed = 0; const posted = []; let refreshed = 0;\n"
+            "const post = async (url, payload) => { posted.push([url, payload]); };\n"
+            "const loadAnswers = async () => { refreshed += 1; };\n"
+            "const loadQueue = async () => { refreshed += 1; };\n"
+            "const loadOverview = () => { refreshed += 1; };\n"
+            "const document = { createElement: () => ({ setAttribute() {}, removeAttribute() {} }) };\n"
+            "(async () => {\n"
+            "  const btn = answerClearButton(['a', 'b'], 'Clear answers');\n"
+            "  await btn.onclick({});\n"
+            "  const empty = answerClearButton([], 'Clear answers');\n"
+            "  await empty.onclick({});\n"
+            "  console.log(JSON.stringify({ confirmed, posted, refreshed }));\n"
+            "})();\n"
+        )
+        report = json.loads(self._dock_js("function answerClearButton", "async function loadAnswers", "", clear_body))
+        self.assertEqual(report["confirmed"], 0)
+        self.assertEqual(report["posted"], [
+            ["/api/messages/a/answer/read", {}], ["/api/messages/b/answer/read", {}]])
+        self.assertEqual(report["refreshed"], 3)
+
+    @unittest.skipUnless(NODE, "node is required to exercise compose tab visibility")
+    def test_review_and_answer_tabs_are_hidden_at_zero_with_count_badges(self):
+        prelude = self._block("// --8<-- user-review:pure", "// --8<-- end user-review") + "\n"
+        body = (
+            "const mk = (tab) => ({ hidden: true, textContent: '', attrs: {}, dataset: { composeTab: tab },\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); } });\n"
+            "const nodes = { '#compose-tab-review': mk('review'), '#compose-tab-answer': mk('answer'),\n"
+            "  '#review-badge': { textContent: '', hidden: true }, '#answer-badge': { textContent: '', hidden: true } };\n"
+            "const $ = (sel) => nodes[sel] || null;\n"
+            "const sendTab = mk('send'); let active = sendTab; const tabCalls = [];\n"
+            "const setComposeTab = (t) => { tabCalls.push(t); active = t === 'send' ? sendTab : sendTab; };\n"
+            "const document = { querySelector: (sel) => sel.indexOf('.on') >= 0 ? active : null };\n"
+            "const state = { queueRaw: { agents: [{ name: 'ops', items: [\n"
+            "  { id: 'r1', subject: 'R1', state: 'user_review' }, { id: 'r2', subject: 'R2', state: 'user_review' }] }] } };\n"
+            "syncComposeExtraTabs();\n"
+            "const withReviews = { reviewHidden: nodes['#compose-tab-review'].hidden,\n"
+            "  badge: nodes['#review-badge'].textContent, badgeHidden: nodes['#review-badge'].hidden,\n"
+            "  label: nodes['#compose-tab-review'].attrs['aria-label'], answerHidden: nodes['#compose-tab-answer'].hidden };\n"
+            "composeAnswerRows = [{ id: 'a1', subject: 'A1', answer: { body: 'x', format: 'text', key_points: [] } }];\n"
+            "syncComposeExtraTabs();\n"
+            "const withAnswer = { answerHidden: nodes['#compose-tab-answer'].hidden,\n"
+            "  badge: nodes['#answer-badge'].textContent, label: nodes['#compose-tab-answer'].attrs['aria-label'] };\n"
+            "state.queueRaw = { agents: [] }; composeAnswerRows = []; active = nodes['#compose-tab-review'];\n"
+            "syncComposeExtraTabs();\n"
+            "const zero = { reviewHidden: nodes['#compose-tab-review'].hidden,\n"
+            "  answerHidden: nodes['#compose-tab-answer'].hidden, badgeHidden: nodes['#review-badge'].hidden,\n"
+            "  tabCalls: tabCalls.slice() };\n"
+            "console.log(JSON.stringify({ withReviews, withAnswer, zero }));\n"
+        )
+        out = self._dock_js("// ---- Interact Review and Answer tabs",
+                            "// Status counts in a card header", prelude, body)
+        report = json.loads(out)
+        self.assertFalse(report["withReviews"]["reviewHidden"])
+        self.assertEqual(report["withReviews"]["badge"], "2")
+        self.assertFalse(report["withReviews"]["badgeHidden"])
+        self.assertIn("2 reviews waiting", report["withReviews"]["label"])
+        self.assertTrue(report["withReviews"]["answerHidden"])
+        self.assertFalse(report["withAnswer"]["answerHidden"])
+        self.assertEqual(report["withAnswer"]["badge"], "1")
+        self.assertIn("1 answer waiting", report["withAnswer"]["label"])
+        self.assertTrue(report["zero"]["reviewHidden"])
+        self.assertTrue(report["zero"]["answerHidden"])
+        self.assertTrue(report["zero"]["badgeHidden"])
+        self.assertIn("send", report["zero"]["tabCalls"])
+
+    def test_answer_card_styles_and_user_answer_state_are_mirrored(self):
+        panel_dir = PANEL_QUEUE.parent
+        panel_css = (panel_dir / "panel.css").read_text(encoding="utf-8")
+        core_js = (panel_dir / "panel-core.js").read_text(encoding="utf-8")
+        queue_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        legacy_style = self.html[self.html.index("<style>") + len("<style>"):
+                                 self.html.index("</style>")]
+        for label, source in (("legacy", legacy_style), ("panel.css", panel_css)):
+            css = re.sub(r"\s+", " ", source)
+            with self.subTest(style=label):
+                for selector in (
+                    ".badge.user_answer { color: var(--accent); }",
+                    ".msg.user-answer { border-left: 3px solid var(--accent); }",
+                    ".q-count.answer { color: var(--accent); }",
+                    ".answer-pane {", ".answer-card {", ".answer-card + .answer-card {",
+                    ".answer-subject {", ".answer-context {", ".answer-body {",
+                    ".answer-points {", ".answer-error {",
+                    ".answer-card .q-done {", '.answer-card .q-done[data-read="true"]',
+                ):
+                    self.assertIn(selector, css, selector)
+                self.assertIn("font-size: 11px; padding: 1px 8px;", css)
+                self.assertIn("@media (max-width: 600px) { .answer-card { padding: 8px; }",
+                              css)
+        split_js = core_js + "\n" + queue_js
+        markers = (
+            '["user_answer", "Answer"]',
+            'user_answer: ["user_answer"]',
+            "user_answer: true",
+            'const QUEUE_NON_RUNNABLE = ["needs_input", "user_review", "user_answer", "dead", "claimed"];',
+            'if (!["queued", "claimed", "needs_input", "user_review", "user_answer"].includes(m.state)) return;',
+            "user_answer: a.user_answer || 0,",
+            "const answer = Number(a && a.user_answer) || 0;",
+            'if (answer) parts.push(["answer", answer]);',
+            'answer: sum("user_answer"),',
+            '["answer", counts.answer],',
+            'if (m.state === "user_answer" && m.id) meta.append(answerDoneButton(m.id));',
+            'btn.textContent = "Read";',
+            'btn.setAttribute("data-read", "true");',
+            'const err = composeAnswerError ? String(composeAnswerError) : "";',
+            'alert.className = "answer-error bad";',
+            'alert.setAttribute("role", "alert");',
+            'alert.textContent = "Could not load answers: " + err;',
+            "const answerError = Boolean(composeAnswerError);",
+            'tab.hidden = !count && !(name === "answer" && answerError);',
+        )
+        for label, source in (("legacy", self.html), ("split", split_js)):
+            with self.subTest(js=label):
+                for marker in markers:
+                    self.assertIn(marker, source, marker)
+
+    @unittest.skipUnless(NODE, "node is required to exercise user_answer filters and counts")
+    def test_user_answer_inbox_filter_and_queue_counts_match(self):
+        panel_dir = PANEL_QUEUE.parent
+        core_js = (panel_dir / "panel-core.js").read_text(encoding="utf-8")
+        queue_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        num_match = re.search(r"const num = \(value, floor\) => \{.*?\n\};", core_js, re.S)
+        self.assertIsNotNone(num_match)
+        sources = {
+            "legacy": self.html,
+            "split": core_js + "\n" + queue_js,
+        }
+        body = (
+            "const payload = { agents: [{ name: \"alpha\", queued: 1, user_answer: 2,"
+            " user_review: 0, needs_input: 0, dead: 0, items: [] }] };\n"
+            "const overview = { agents: [{ name: \"alpha\", queued: 1, user_answer: 2,"
+            " needs_input: 0, dead: 0 }], active: [], messages: [\n"
+            "  { id: \"q1\", recipient: \"alpha\", state: \"queued\" },\n"
+            "  { id: \"a1\", recipient: \"alpha\", state: \"user_answer\" },\n"
+            "  { id: \"a2\", recipient: \"alpha\", state: \"user_answer\" }] };\n"
+            "const derived = queueFromOverview(overview);\n"
+            "const answerOnly = { queued: false, running: false, done: false,"
+            " user_review: false, user_answer: true, needs_input: false,"
+            " failed: false, restarted: false };\n"
+            "const rows = [{ state: \"user_answer\" }, { state: \"done\" },"
+            " { state: \"user_review\" }];\n"
+            "console.log(JSON.stringify({\n"
+            "  key: statusKey(\"user_answer\"),\n"
+            "  defaultOn: defaultStatuses().user_answer,\n"
+            "  answerOnlyRows: rows.filter((m) => messagePassesFilters(m, answerOnly))"
+            "    .map((m) => m.state),\n"
+            "  answerQuery: inboxQuery(answerOnly, {}, INBOX_CAP),\n"
+            "  fetchStates: inboxFetchStates(answerOnly),\n"
+            "  derivedAnswer: derived.agents[0].user_answer,\n"
+            "  derivedItems: derived.agents[0].items.map((m) => m.state).sort(),\n"
+            "  countsAnswer: queueCounts(payload).answer,\n"
+            "  derivedCountsAnswer: queueCounts(derived).answer,\n"
+            "  parts: queueStatusParts({ user_answer: 2, queued: 0 }),\n"
+            "}));\n"
+        )
+        for label, text in sources.items():
+            with self.subTest(source=label):
+                def block(start_marker, end_marker):
+                    start = text.index(start_marker)
+                    return text[start:text.index(end_marker, start)]
+                js = (
+                    "const INBOX_CAP = 150;\n"
+                    "function activeLiveRows() { return []; }\n"
+                    + num_match.group(0) + "\n"
+                    + block("// --8<-- inbox-status:pure", "// --8<-- end inbox-status:pure") + "\n"
+                    + block("// --8<-- inbox-category:pure", "// --8<-- end inbox-category:pure") + "\n"
+                    + block("// --8<-- inbox-slice:pure", "// --8<-- end inbox-slice:pure") + "\n"
+                    + block("// --8<-- queue-summary:pure", "// --8<-- end queue-summary") + "\n"
+                    + block("// --8<-- queue-count:pure", "// --8<-- end queue-count") + "\n"
+                    + block("function queueFromOverview", "// --8<-- queue-run-order:pure") + "\n"
+                    + body
+                )
+                out = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                                     text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                self.assertEqual(report["key"], "user_answer")
+                self.assertTrue(report["defaultOn"])
+                self.assertEqual(report["answerOnlyRows"], ["user_answer"])
+                self.assertEqual(report["answerQuery"],
+                                 "/api/messages?state=user_answer&limit=150")
+                self.assertEqual(report["fetchStates"], ["user_answer"])
+                self.assertEqual(report["derivedAnswer"], 2)
+                self.assertEqual(report["derivedItems"],
+                                 ["queued", "user_answer", "user_answer"])
+                self.assertEqual(report["countsAnswer"], 2)
+                self.assertEqual(report["derivedCountsAnswer"], 2)
+                self.assertIn(["answer", 2], report["parts"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise inline answer Done")
+    def test_queue_inline_answer_done_posts_answer_read_and_shows_read_state(self):
+        prelude = (
+            "const posted = []; const refreshed = [];\n"
+            "const post = async (url, payload) => { posted.push([url, payload]); };\n"
+            "const loadAnswers = async () => { refreshed.push('answers'); };\n"
+            "const loadQueue = async () => { refreshed.push('queue'); };\n"
+            "const loadOverview = () => { refreshed.push('overview'); };\n"
+            "const state = { messageId: null };\n"
+            "const document = { createElement: (tag) => ({ tag, className: '',"
+            " textContent: '', attrs: {}, disabled: false,"
+            " setAttribute(k, v) { this.attrs[k] = String(v); },"
+            " removeAttribute(k) { delete this.attrs[k]; } }) };\n"
+        )
+        body = (
+            "(async () => {\n"
+            "  const btn = answerDoneButton('msg_a');\n"
+            "  const before = { cls: btn.className, text: btn.textContent,"
+            "    label: btn.attrs['aria-label'] };\n"
+            "  await btn.onclick({ stopPropagation() {} });\n"
+            "  console.log(JSON.stringify({ before, posted, refreshed, after: {"
+            "    text: btn.textContent, disabled: btn.disabled,"
+            "    read: btn.attrs['data-read'],"
+            "    busy: btn.attrs['aria-busy'] || null, title: btn.title } }));\n"
+            "})();\n"
+        )
+        out = self._dock_js("function answerDoneButton", "function answerClearButton",
+                            prelude, body)
+        report = json.loads(out)
+        self.assertEqual(report["before"], {
+            "cls": "q-done", "text": "Done", "label": "Mark msg_a answer read"})
+        self.assertEqual(report["posted"], [["/api/messages/msg_a/answer/read", {}]])
+        self.assertEqual(report["refreshed"], ["answers", "queue", "overview"])
+        self.assertEqual(report["after"], {
+            "text": "Read", "disabled": True, "read": "true", "busy": None,
+            "title": "Marked read"})
+
+    @unittest.skipUnless(NODE, "node is required to exercise answer load errors")
+    def test_answer_load_error_surfaces_in_pane_and_keeps_tab_visible(self):
+        prelude = (
+            "const box = { hidden: true, innerHTML: '', children: [],"
+            " append(el) { this.children.push(el); } };\n"
+            "const empty = { hidden: false, textContent: '', className: '' };\n"
+            "const nodes = { '#answer-pane-list': box, '#answer-empty': empty };\n"
+            "const $ = (sel) => nodes[sel] || null;\n"
+            "const document = { createElement: (tag) => ({ tag, className: '',"
+            " textContent: '', attrs: {},"
+            " setAttribute(k, v) { this.attrs[k] = String(v); } }) };\n"
+            "let composeAnswerRows = [];\n"
+            "let composeAnswerError = '';\n"
+            "function composeAnswerList() { return composeAnswerRows; }\n"
+        )
+        body = (
+            "composeAnswerError = 'network down';\n"
+            "renderAnswerPane();\n"
+            "const failed = { boxHidden: box.hidden, emptyHidden: empty.hidden,"
+            " alerts: box.children.map((c) => ({ cls: c.className,"
+            " role: c.attrs && c.attrs.role, text: c.textContent })) };\n"
+            "box.innerHTML = ''; box.children = []; composeAnswerError = '';\n"
+            "renderAnswerPane();\n"
+            "const cleared = { boxHidden: box.hidden, emptyHidden: empty.hidden,"
+            " children: box.children.length };\n"
+            "console.log(JSON.stringify({ failed, cleared }));\n"
+        )
+        out = self._dock_js("function renderAnswerPane", "function composeTabCountText",
+                            prelude, body)
+        report = json.loads(out)
+        self.assertFalse(report["failed"]["boxHidden"])
+        self.assertTrue(report["failed"]["emptyHidden"])
+        self.assertEqual(report["failed"]["alerts"], [{
+            "cls": "answer-error bad", "role": "alert",
+            "text": "Could not load answers: network down"}])
+        self.assertEqual(report["cleared"], {
+            "boxHidden": True, "emptyHidden": False, "children": 0})
+
+        tab_prelude = (self._block("// --8<-- user-review:pure",
+                                   "// --8<-- end user-review") + "\n")
+        tab_body = (
+            "const mk = (tab) => ({ hidden: true, textContent: '', attrs: {},"
+            " dataset: { composeTab: tab },"
+            " setAttribute(k, v) { this.attrs[k] = String(v); } });\n"
+            "const nodes = { '#compose-tab-review': mk('review'),"
+            " '#compose-tab-answer': mk('answer'),"
+            " '#review-badge': { textContent: '', hidden: true },"
+            " '#answer-badge': { textContent: '', hidden: true } };\n"
+            "const $ = (sel) => nodes[sel] || null;\n"
+            "const sendTab = mk('send'); let active = sendTab; const tabCalls = [];\n"
+            "const setComposeTab = (t) => { tabCalls.push(t); active = t === 'answer'"
+            " ? nodes['#compose-tab-answer'] : sendTab; };\n"
+            "const document = { querySelector: (sel) =>"
+            " sel.indexOf('.on') >= 0 ? active : null };\n"
+            "const state = { queueRaw: { agents: [] } };\n"
+            "composeAnswerRows = [];\n"
+            "composeAnswerError = 'network down';\n"
+            "syncComposeExtraTabs();\n"
+            "const errorShown = { answerHidden: nodes['#compose-tab-answer'].hidden,"
+            " label: nodes['#compose-tab-answer'].attrs['aria-label'],"
+            " badgeHidden: nodes['#answer-badge'].hidden, tabCalls: tabCalls.slice() };\n"
+            "active = nodes['#compose-tab-answer']; syncComposeExtraTabs();\n"
+            "const stays = { answerHidden: nodes['#compose-tab-answer'].hidden,"
+            " tabCalls: tabCalls.slice() };\n"
+            "composeAnswerError = ''; syncComposeExtraTabs();\n"
+            "const cleared = { answerHidden: nodes['#compose-tab-answer'].hidden,"
+            " tabCalls: tabCalls.slice() };\n"
+            "console.log(JSON.stringify({ errorShown, stays, cleared }));\n"
+        )
+        out = self._dock_js("// ---- Interact Review and Answer tabs",
+                            "// Status counts in a card header", tab_prelude, tab_body)
+        report = json.loads(out)
+        self.assertFalse(report["errorShown"]["answerHidden"])
+        self.assertEqual(report["errorShown"]["label"], "Answer")
+        self.assertTrue(report["errorShown"]["badgeHidden"])
+        self.assertEqual(report["errorShown"]["tabCalls"], [])
+        self.assertFalse(report["stays"]["answerHidden"])
+        self.assertEqual(report["stays"]["tabCalls"], [])
+        self.assertTrue(report["cleared"]["answerHidden"])
+        self.assertEqual(report["cleared"]["tabCalls"], ["send"])
 
     def test_mobile_pinned_width_fills_the_swipe_page(self):
         self.assertIn("flex: 0 0 100%; width: 100%; max-width: 100%;", self.html)
@@ -2305,7 +3517,7 @@ class StaticIndexTests(unittest.TestCase):
             ' composeShown: panelVisible({}, "compose", "w1"),'
             ' composeHidden: panelVisible({ compose: true }, "compose", "w1"),'
             ' composeForeign: panelVisible({}, "compose", "w2"),'
-            ' w2: panelVisible({}, "projects", "w2") }));',
+            ' w2: panelVisible({}, "artifacts", "w2") }));',
         )
         self.assertEqual(json.loads(out), {
             "hidden": False, "shown": True, "foreign": False,
@@ -2700,12 +3912,14 @@ class StaticIndexTests(unittest.TestCase):
         # Default order keeps History last, and it is a persisted dock section.
         self.assertEqual(report["initial"],
                          ["follow", "agents", "queue", "backlog", "active", "inbox",
-                          "outbox", "artifacts", "prs", "projects", "metrics", "history",
-                          "logs", "notes", "providers", "tools", "project-services"])
+                          "outbox", "artifacts", "prs", "metrics", "history",
+                          "logs", "notes", "providers", "tools", "project-services",
+                          "routines"])
         self.assertEqual(report["moved"],
                          ["follow", "agents", "queue", "backlog", "active", "inbox",
-                          "outbox", "artifacts", "prs", "projects", "history", "metrics",
-                          "logs", "notes", "providers", "tools", "project-services"])
+                          "outbox", "artifacts", "prs", "history", "metrics",
+                          "logs", "notes", "providers", "tools", "project-services",
+                          "routines"])
         # movePanel writes the new order straight into agents.dock.v1.
         self.assertEqual(report["storedAfterMove"], report["moved"])
         # Right moves it back; logs sits after History, so the first step lands
@@ -2713,8 +3927,9 @@ class StaticIndexTests(unittest.TestCase):
         self.assertEqual(report["movedBack"], report["initial"])
         self.assertEqual(report["clamped"],
                          ["follow", "agents", "queue", "backlog", "active", "inbox",
-                          "outbox", "artifacts", "prs", "projects", "metrics", "logs",
-                          "history", "notes", "providers", "tools", "project-services"])
+                          "outbox", "artifacts", "prs", "metrics", "logs",
+                          "history", "notes", "providers", "tools", "project-services",
+                          "routines"])
 
     def test_hiding_history_keeps_it_pollable_and_restorable(self):
         # Hide/show only toggles a class: the panel content, the polling path
@@ -3362,6 +4577,10 @@ console.log(JSON.stringify(out));
         # section - not the PANELS list that predated the general menu and
         # left Send work unofferable on workspaces 2-4 (human 2026-11-29).
         self.assertIn("WORKSPACE_PANELS.indexOf(id) >= 0", render)
+        # Project dashboards are spawned/revealed from the header +Dashboard
+        # control only: a dynamic project-dash:* id is never offered as a chip.
+        self.assertNotIn("isProjectDashId", render)
+        self.assertNotIn("projectDashPanelIds", render)
         # The filter is the paint condition, not just the hide flag: a panel
         # already on screen is not offered again, and Send work is no
         # exception - a hidden composer is a menu chip too (2026-12-03).
@@ -3414,7 +4633,7 @@ console.log(JSON.stringify(out));
     def test_switching_workspace_swaps_the_visible_panel_set(self):
         prelude = (
             'const PANELS = ["agents", "queue", "backlog", "active", "inbox",'
-            ' "artifacts", "projects", "metrics", "history"];\n'
+            ' "artifacts", "metrics", "history"];\n'
             'const dock = { workspace: "w1", order: PANELS.slice(), composeAt: 0,'
             ' hidden: {}, hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} },\n'
             '  composeWidth: "flex", followPlace: "top", followSide: "left" };\n'
@@ -3463,6 +4682,475 @@ console.log(JSON.stringify(out));
         self.assertIn("FINISHED_MESSAGE_STATES", summary)
         # The derived queue path must not count finished runs as running work.
         self.assertNotIn("(o.active || []).filter((r) => r.agent === a.name).length", self.html)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the active list filter")
+    def test_paused_active_runs_stay_visible_in_active_list(self):
+        body = (
+            'const after = "2026-11-22T20:40:00Z";\n'
+            'const rows = [\n'
+            '  { agent: "ops", run_id: "r1", status: "paused", paused: true, message_id: "m1",\n'
+            '    heartbeat_at: "2026-11-22T20:20:00Z" },\n'
+            '  { agent: "main", run_id: "r2", status: "running", message_id: "m2",\n'
+            '    heartbeat_at: "2026-11-22T20:41:00Z" },\n'
+            '  { agent: "pm", run_id: "r3", status: "completed", message_id: "m3" }\n'
+            '];\n'
+            'const messages = [{ id: "m1", state: "paused" }, { id: "m2", state: "running" },\n'
+            '  { id: "m3", state: "done" }];\n'
+            'console.log(JSON.stringify({\n'
+            '  live: activeLiveRows(rows, after, messages).map((r) => r.run_id),\n'
+            '  summary: activeSummary(rows, after, messages)\n'
+            '}));\n'
+        )
+        report = json.loads(self._dock_js(
+            "// --8<-- active-summary:pure", "// --8<-- end active-summary:pure", "", body))
+        # A paused run keeps its slot and stays in Active despite an old heartbeat.
+        self.assertEqual(report["live"], ["r1", "r2"])
+        self.assertEqual(report["summary"], "2 runs \u00b7 2 agents \u00b7 1 finished")
+
+    @unittest.skipUnless(NODE, "node is required to exercise active run controls")
+    def test_active_run_cards_offer_pause_resume_controls_and_post_to_run_routes(self):
+        prelude = r"""
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "", innerHTML: "",
+    children: [], dataset: {}, attrs: {}, options: [], tabIndex: 0, disabled: false,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; },
+    querySelector() { return null; }, querySelectorAll() { return []; } };
+}
+const nodes = {};
+const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));
+const document = { createElement: (tag) => makeEl(tag) };
+const escHtml = (v) => String(v == null ? "" : v)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;");
+const state = { messageId: null, statuses: {}, categories: {}, inbox: { rows: null },
+  overview: { supervisor: { pid: 1 }, stale_after: "2026-12-27T00:00:00Z",
+    agents: [{ name: "ops" }], active: [], messages: [], categories: [] } };
+const activeLiveRows = (active) => active;
+const activeSummary = () => "";
+const renderAgentRow = () => makeEl("div");
+const renderFilters = () => {};
+const anyStatusOn = () => true;
+const inboxStatusesNarrowed = () => false;
+const inboxUsesFetched = () => false;
+const inboxSource = (messages) => messages;
+const messagePassesFilters = () => true;
+const messagePassesCategory = () => true;
+const categoryKey = (c) => c || "work";
+const categoryOn = () => true;
+const saveCategoryFilters = () => {};
+const allCategoriesOn = () => true;
+const inboxSliceNote = () => "";
+const ensureTimeTicker = () => {};
+const badge = (text) => { const el = makeEl("span"); el.textContent = text; return el; };
+function stampAgo(el, iso, suffix) { el.textContent = (iso || "") + (suffix || ""); return el; }
+const posts = [];
+function post(url, body) { posts.push({ url, body }); return Promise.resolve({}); }
+let refreshed = 0;
+function loadOverview() { refreshed += 1; }
+function loadQueue() {}
+const openMessage = () => {};
+const openRun = () => {};
+const historyProject = () => "";
+const alert = () => {};
+"""
+        body = r"""
+state.overview.active = [
+  { run_id: "run_run", agent: "ops", subject: "Running <b>task</b>",
+    started_at: "2026-12-27T00:00:00Z", status: "running", paused: false, pausing: false,
+    turns: 60, turn_limit: 120 },
+  { run_id: "run_paused", agent: "main", subject: "Paused task",
+    started_at: "2026-12-27T00:00:00Z", status: "paused", paused: true, pausing: false,
+    turns: 99, turn_limit: 120 },
+  { run_id: "run_pausing", agent: "pm", subject: "Pausing task",
+    started_at: "2026-12-27T00:00:00Z", status: "running", paused: false, pausing: true }
+];
+renderOverview();
+const findBtn = (el) => {
+  if (el.tag === "button") return el;
+  for (const c of el.children || []) { const b = findBtn(c); if (b) return b; }
+  return null;
+};
+const rows = nodes["#active"].children.map((el) => {
+  const ctl = findBtn(el);
+  const ctls = (el.children || []).find((c) => c.className === "run-ctls") || null;
+  const tile = ctls ? (ctls.children || []).find((c) =>
+    (c.className || "").indexOf("turn-tile") === 0) || null : null;
+  return { cls: el.className, html: el.innerHTML,
+    label: ctl && ctl.attrs["aria-label"], title: ctl && ctl.title,
+    ctlCls: ctl && ctl.className, disabled: !!(ctl && ctl.disabled),
+    order: ctls ? ctls.children.map((c) => c.tag) : [],
+    tile: tile ? { text: tile.textContent, cls: tile.className,
+      fill: (tile.attrs || {})["data-fill"], title: (tile.attrs || {})["title"],
+      aria: (tile.attrs || {})["aria-label"] } : null };
+});
+const ctlRun = findBtn(nodes["#active"].children[0]);
+const ctlPaused = findBtn(nodes["#active"].children[1]);
+ctlRun.onclick({ stopPropagation() {} });
+ctlPaused.onclick({ stopPropagation() {} });
+setTimeout(() => console.log(JSON.stringify({ rows, posts, refreshed })), 0);
+"""
+        cases = {
+            "legacy": self.html,
+            "split": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        core_source = (PANEL_QUEUE.parent / "panel-core.js").read_text(encoding="utf-8")
+        for label, source in cases.items():
+            with self.subTest(source=label):
+                block = source[source.index("function renderOverview"):
+                                source.index("function renderFilters")]
+                core_text = self.html if label == "legacy" else core_source
+                tile_pure = core_text[
+                    core_text.index("// --8<-- turn-tile:pure"):
+                    core_text.index("// --8<-- end turn-tile:pure")]
+                helper = source[source.index("function liveTurnTile"):
+                               source.index("async function loadQueue")]
+                out = subprocess.run([NODE, "-"],
+                                     input=prelude + block + "\n" + tile_pure + "\n" +
+                                       helper + "\n" + body,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                rows = report["rows"]
+                # Running card: escaped subject plus an icon pause control.
+                self.assertEqual(rows[0]["cls"], "active-run")
+                self.assertIn("Running &lt;b&gt;task&lt;/b&gt;", rows[0]["html"])
+                self.assertNotIn("<b>", rows[0]["html"])
+                self.assertEqual(rows[0]["label"], "Pause run")
+                self.assertEqual(rows[0]["title"], "Pause run")
+                self.assertEqual(rows[0]["ctlCls"], "active-ctl pause")
+                self.assertFalse(rows[0]["disabled"])
+                # The pause control comes first and the turn tile sits to its
+                # right, filled proportionally from the continuous ramp.
+                self.assertEqual(rows[0]["order"], ["button", "span"])
+                self.assertEqual(rows[0]["tile"], {
+                    "text": "60", "cls": "turn-tile", "fill": "50",
+                    "title": "60/120 turns", "aria": "Turn 60 of 120"})
+                # Paused card: play/resume control, paused class; 99/120 = 82.5%
+                # lands between orange and red, not on a hard cutoff.
+                self.assertEqual(rows[1]["cls"], "active-run paused")
+                self.assertEqual(rows[1]["label"], "Resume run")
+                self.assertEqual(rows[1]["ctlCls"], "active-ctl play")
+                self.assertEqual(rows[1]["tile"]["text"], "99")
+                self.assertEqual(rows[1]["tile"]["fill"], "83")
+                self.assertEqual(rows[1]["tile"]["title"], "99/120 turns")
+                # Pausing: disabled pause button with the pending label; no
+                # turn data means no tile.
+                self.assertEqual(rows[2]["label"], "Pausing\u2026")
+                self.assertTrue(rows[2]["disabled"])
+                self.assertIsNone(rows[2]["tile"])
+                self.assertEqual(rows[2]["order"], ["button"])
+                # Clicking posts the matching run endpoint and refreshes.
+                self.assertEqual([p["url"] for p in report["posts"]],
+                                 ["/api/runs/run_run/pause", "/api/runs/run_paused/resume"])
+                self.assertEqual(report["refreshed"], 2)
+
+    @unittest.skipUnless(NODE, "node is required to cancel queued desktop rows")
+    def test_queued_rows_offer_cancel_control_and_post_to_message_cancel(self):
+        body = (
+            "const items = [\n"
+            "  { id: \"q1\", subject: \"queued one\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" },\n"
+            "  { id: \"r1\", subject: \"running one\", state: \"running\", created_at: \"2026-11-21T01:00:00Z\" },\n"
+            "  { id: \"rev1\", subject: \"review one\", state: \"user_review\", created_at: \"2026-11-21T02:00:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 1, running: 1, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "const report = rows.map((r) => {\n"
+            "  const c = r.children.find((k) => k.tag === \"button\");\n"
+            "  return { cls: r.className, hasCancel: !!c, clsCtl: c && c.className,\n"
+            "    title: c && c.title, label: c && (c.attrs || {})[\"aria-label\"],\n"
+            "    msgId: c && (c.attrs || {})[\"data-msg-id\"], svg: !!(c && /<svg/.test(c.innerHTML)) };\n"
+            "});\n"
+            "const queued = rows.find((r) => r.children.some((k) => k.tag === \"button\"));\n"
+            "queued.children.find((k) => k.tag === \"button\").onclick({ stopPropagation() {} });\n"
+            "setTimeout(() => console.log(JSON.stringify({ report, posts: __posts, loaded: __loaded })), 0);\n"
+        )
+        cases = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in cases.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                rows = report["report"]
+                queued = [r for r in rows if r["hasCancel"]]
+                self.assertEqual(len(queued), 1)
+                self.assertIn("q-cancellable", queued[0]["cls"])
+                self.assertEqual(queued[0]["clsCtl"], "q-cancel")
+                self.assertEqual(queued[0]["title"], "Cancel queued task")
+                self.assertEqual(queued[0]["label"], "Cancel queued task")
+                self.assertEqual(queued[0]["msgId"], "q1")
+                self.assertTrue(queued[0]["svg"])
+                # Only the unstarted queued row carries the cancel control;
+                # running (without a run_id) and review rows keep their shape.
+                running = [r for r in rows if "q-running" in r["cls"]]
+                review = [r for r in rows if "user_review" in r["cls"]]
+                self.assertEqual(len(running), 1)
+                self.assertEqual(len(review), 1)
+                self.assertFalse(running[0]["hasCancel"])
+                self.assertFalse(review[0]["hasCancel"])
+                self.assertEqual([p["url"] for p in report["posts"]],
+                                 ["/api/messages/q1/cancel"])
+                self.assertEqual(report["posts"][0]["body"],
+                                 {"reason": "cancelled from panel", "reason_code": "operator"})
+                self.assertEqual(report["loaded"], ["queue", "overview"])
+
+    @unittest.skipUnless(NODE, "node is required to pause queue rows")
+    def test_running_queue_rows_offer_pause_resume_control_and_post_to_run_routes(self):
+        body = (
+            "let opened = [];\n"
+            "openMessage = (id) => { opened.push(id); };\n"
+            "const items = [\n"
+            "  { id: \"q1\", subject: \"queued one\", state: \"queued\", created_at: \"2026-11-21T00:00:00Z\" },\n"
+            "  { id: \"r1\", subject: \"Running task\", state: \"running\", run_id: \"run_run\",\n"
+            "    paused: false, pausing: false, turns: 90, turn_limit: 120,\n"
+            "    created_at: \"2026-11-21T01:00:00Z\" },\n"
+            "  { id: \"r2\", subject: \"Pausing task\", state: \"running\", run_id: \"run_pausing\",\n"
+            "    paused: false, pausing: true, created_at: \"2026-11-21T01:01:00Z\" },\n"
+            "  { id: \"r3\", subject: \"Paused task\", state: \"paused\", run_id: \"run_paused\",\n"
+            "    paused: true, pausing: false, created_at: \"2026-11-21T01:02:00Z\" },\n"
+            "  { id: \"r4\", subject: \"Overview run\", state: \"running\",\n"
+            "    created_at: \"2026-11-21T01:03:00Z\" }\n"
+            "];\n"
+            "state.overview = { active: [{ run_id: \"run_ov\", message_id: \"r4\", agent: \"busy\",\n"
+            "  paused: false, pausing: true, turns: 30, turn_limit: 120 }] };\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 1, running: 3, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "const ctlOf = (r) => {\n"
+            "  const walk = (n) => {\n"
+            "    if (n.tag === \"button\" && (n.className || \"\").indexOf(\"active-ctl\") >= 0) return n;\n"
+            "    for (const c of n.children || []) { const hit = walk(c); if (hit) return hit; }\n"
+            "    return null;\n"
+            "  };\n"
+            "  return walk(r);\n"
+            "};\n"
+            "const wrapOf = (r) => (r.children || []).find((k) => k.className === \"q-row-ctls\") || null;\n"
+            "const tileOf = (r) => {\n"
+            "  const wrap = wrapOf(r);\n"
+            "  const tile = wrap ? (wrap.children || []).find((k) =>\n"
+            "    (k.className || \"\").indexOf(\"turn-tile\") === 0) || null : null;\n"
+            "  return tile ? { text: tile.textContent, cls: tile.className,\n"
+            "    fill: (tile.attrs || {})[\"data-fill\"], title: (tile.attrs || {})[\"title\"],\n"
+            "    aria: (tile.attrs || {})[\"aria-label\"] } : null;\n"
+            "};\n"
+            "const report = rows.map((r) => {\n"
+            "  const ctl = ctlOf(r);\n"
+            "  const wrap = wrapOf(r);\n"
+            "  return { cls: r.className, text: r.children[0].textContent,\n"
+            "    badges: r.children[1].children.filter((c) =>\n"
+            "      (c.className || \"\").indexOf(\"badge \") === 0).map((c) => c.className),\n"
+            "    order: wrap ? wrap.children.map((c) => c.tag) : [],\n"
+            "    tile: tileOf(r),\n"
+            "    ctl: ctl ? { cls: ctl.className, title: ctl.title,\n"
+            "      label: (ctl.attrs || {})[\"aria-label\"], disabled: !!ctl.disabled,\n"
+            "      svg: ctl.innerHTML } : null };\n"
+            "});\n"
+            "const rowOf = (t) => rows[report.findIndex((r) => r.text === t)];\n"
+            "const clickCtl = (t) => ctlOf(rowOf(t)).onclick({ stopPropagation() {} });\n"
+            "const tileEl = wrapOf(rowOf(\"Running task\")).children.find((k) =>\n"
+            "  (k.className || \"\").indexOf(\"turn-tile\") === 0);\n"
+            "tileEl.onclick({ stopPropagation() {} });\n"
+            "clickCtl(\"Running task\");\n"
+            "clickCtl(\"Paused task\");\n"
+            "setTimeout(() => console.log(JSON.stringify({ report, posts: __posts,\n"
+            "  loaded: __loaded, opened })), 0);\n"
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                rows = report["report"]
+                running = next(r for r in rows if r["text"] == "Running task")
+                pausing = next(r for r in rows if r["text"] == "Pausing task")
+                paused = next(r for r in rows if r["text"] == "Paused task")
+                overview = next(r for r in rows if r["text"] == "Overview run")
+                queued = next(r for r in rows if r["text"] == "queued one")
+                self.assertIn("q-running", running["cls"])
+                self.assertIn("q-pausable", running["cls"])
+                self.assertEqual(running["ctl"]["cls"], "active-ctl q-pause-ctl pause")
+                self.assertEqual(running["ctl"]["title"], "Pause run")
+                self.assertEqual(running["ctl"]["label"], "Pause run")
+                self.assertFalse(running["ctl"]["disabled"])
+                self.assertIn("<rect", running["ctl"]["svg"])
+                # Tile sits directly right of the pause button in its wrapper.
+                self.assertEqual(running["order"], ["button", "span"])
+                self.assertEqual(running["tile"], {
+                    "text": "90", "cls": "turn-tile", "fill": "75",
+                    "title": "90/120 turns", "aria": "Turn 90 of 120"})
+                self.assertEqual(pausing["ctl"]["label"], "Pausing\u2026")
+                self.assertTrue(pausing["ctl"]["disabled"])
+                self.assertIsNone(pausing["tile"])
+                self.assertIn("q-paused", paused["cls"])
+                self.assertEqual(paused["badges"], ["badge paused"])
+                self.assertEqual(paused["ctl"]["cls"], "active-ctl q-pause-ctl play")
+                self.assertEqual(paused["ctl"]["label"], "Resume run")
+                self.assertIn("<path", paused["ctl"]["svg"])
+                self.assertIsNone(paused["tile"])
+                # Overview merge supplies run_id, pausing and turn progress when
+                # the queue row itself predates the pause request / lacks turns.
+                self.assertEqual(overview["ctl"]["label"], "Pausing\u2026")
+                self.assertTrue(overview["ctl"]["disabled"])
+                self.assertEqual(overview["order"], ["button", "span"])
+                self.assertEqual(overview["tile"], {
+                    "text": "30", "cls": "turn-tile", "fill": "25",
+                    "title": "30/120 turns", "aria": "Turn 30 of 120"})
+                self.assertIsNone(queued["ctl"])
+                self.assertIsNone(queued["tile"])
+                # The control never opens the message; clicks post the run
+                # route and refresh overview plus queue.
+                self.assertEqual(report["opened"], [])
+                self.assertEqual([p["url"] for p in report["posts"]],
+                                 ["/api/runs/run_run/pause", "/api/runs/run_paused/resume"])
+                self.assertEqual(report["loaded"],
+                                 ["overview", "queue", "overview", "queue"])
+
+    @unittest.skipUnless(NODE, "node is required to pause from a collapsed queue card")
+    def test_collapsed_queue_card_header_shows_pause_control_for_running_item(self):
+        body = (
+            "let opened = [];\n"
+            "openMessage = (id) => { opened.push(id); };\n"
+            "let toggles = [];\n"
+            "const _toggleQueueAgent = toggleQueueAgent;\n"
+            "toggleQueueAgent = (name) => { toggles.push(name); _toggleQueueAgent(name); };\n"
+            "queuePrefs.collapsed = { busy: true, paused: true, pausing: true };\n"
+            "const items = [\n"
+            "  { id: \"r1\", subject: \"Running task\", state: \"running\", run_id: \"run_run\",\n"
+            "    paused: false, pausing: false, turns: 5, turn_limit: 10,\n"
+            "    created_at: \"2026-11-21T01:00:00Z\" },\n"
+            "  { id: \"q1\", subject: \"queued one\", state: \"queued\",\n"
+            "    created_at: \"2026-11-21T00:00:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [\n"
+            "  { name: \"busy\", queued: 1, running: 1, items },\n"
+            "  { name: \"paused\", queued: 0, running: 0, items: [\n"
+            "    { id: \"r3\", subject: \"Paused task\", state: \"paused\", run_id: \"run_paused\",\n"
+            "      paused: true, pausing: false, created_at: \"2026-11-21T01:02:00Z\" }] },\n"
+            "  { name: \"pausing\", queued: 0, running: 1, items: [\n"
+            "    { id: \"r5\", subject: \"Pausing task\", state: \"running\", run_id: \"run_pausing\",\n"
+            "      paused: false, pausing: true, created_at: \"2026-11-21T01:03:00Z\" }] },\n"
+            "  { name: \"norun\", queued: 0, running: 1, items: [\n"
+            "    { id: \"r6\", subject: \"No run id\", state: \"running\",\n"
+            "      created_at: \"2026-11-21T01:04:00Z\" }] },\n"
+            "  { name: \"open\", queued: 1, running: 1, items: [\n"
+            "    { id: \"r7\", subject: \"Open running\", state: \"running\", run_id: \"run_open\",\n"
+            "      paused: false, pausing: false, created_at: \"2026-11-21T01:05:00Z\" }] }\n"
+            "]});\n"
+            "const cards = nodes[\"#queue\"].querySelectorAll(\".q-agent\");\n"
+            "const cardOf = (name) => cards.find((c) => c.dataset.agent === name);\n"
+            "const snap = (name) => {\n"
+            "  const card = cardOf(name);\n"
+            "  if (!card) return null;\n"
+            "  const head = card.children[0];\n"
+            "  const toggle = head.children[0];\n"
+            "  const ctl = head.children.find((k) => k.tag === \"button\" && k !== toggle) || null;\n"
+            "  const tile = head.children.find((k) =>\n"
+            "    (k.className || \"\").indexOf(\"turn-tile\") === 0) || null;\n"
+            "  return { cls: card.className, headKids: head.children.map((c) => c.className),\n"
+            "    toggleKids: toggle.children.map((c) => c.className),\n"
+            "    inToggle: toggle.children.indexOf(ctl) >= 0,\n"
+            "    rowCtls: card.querySelectorAll(\".q-pause-ctl\").length,\n"
+            "    tile: tile ? { text: tile.textContent, cls: tile.className,\n"
+            "      fill: (tile.attrs || {})[\"data-fill\"], title: (tile.attrs || {})[\"title\"] } : null,\n"
+            "    ctl: ctl ? { cls: ctl.className, title: ctl.title,\n"
+            "      label: (ctl.attrs || {})[\"aria-label\"], disabled: !!ctl.disabled } : null };\n"
+            "};\n"
+            "const busy = snap(\"busy\");\n"
+            "const paused = snap(\"paused\");\n"
+            "const pausing = snap(\"pausing\");\n"
+            "const norun = snap(\"norun\");\n"
+            "const open = snap(\"open\");\n"
+            "const headCtl = (name) => cardOf(name).children[0].children\n"
+            "  .find((k) => k.tag === \"button\" && k.className.indexOf(\"q-head-ctl\") >= 0);\n"
+            "headCtl(\"busy\").onclick({ stopPropagation() {} });\n"
+            "headCtl(\"paused\").onclick({ stopPropagation() {} });\n"
+            "setTimeout(() => console.log(JSON.stringify({ busy, paused, pausing, norun, open,\n"
+            "  posts: __posts, loaded: __loaded, toggles, opened })), 0);\n"
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                busy = report["busy"]
+                self.assertIn("collapsed", busy["cls"])
+                self.assertEqual(busy["headKids"],
+                                 ["q-toggle", "q-counts", "active-ctl q-head-ctl pause",
+                                  "turn-tile"])
+                self.assertEqual(busy["tile"], {
+                    "text": "5", "cls": "turn-tile", "fill": "50",
+                    "title": "5/10 turns"})
+                self.assertEqual(busy["toggleKids"], ["q-chev", "q-name"])
+                self.assertFalse(busy["inToggle"])
+                self.assertEqual(busy["rowCtls"], 1)
+                self.assertEqual(busy["ctl"]["cls"], "active-ctl q-head-ctl pause")
+                self.assertEqual(busy["ctl"]["title"], "Pause run")
+                self.assertEqual(busy["ctl"]["label"], "Pause run")
+                paused = report["paused"]
+                self.assertEqual(paused["ctl"]["cls"], "active-ctl q-head-ctl play")
+                self.assertEqual(paused["ctl"]["label"], "Resume run")
+                pausing = report["pausing"]
+                self.assertEqual(pausing["ctl"]["label"], "Pausing\u2026")
+                self.assertTrue(pausing["ctl"]["disabled"])
+                # No known run id -> no header control; expanded cards keep the
+                # control on the running row only.
+                self.assertIsNone(report["norun"]["ctl"])
+                self.assertNotIn("collapsed", report["open"]["cls"])
+                self.assertIsNone(report["open"]["ctl"])
+                self.assertEqual(report["open"]["rowCtls"], 1)
+                self.assertEqual([p["url"] for p in report["posts"]],
+                                 ["/api/runs/run_run/pause", "/api/runs/run_paused/resume"])
+                self.assertEqual(report["loaded"],
+                                 ["overview", "queue", "overview", "queue"])
+                self.assertEqual(report["toggles"], [])
+                self.assertEqual(report["opened"], [])
+
+    def test_queue_pause_controls_markup_in_both_shells(self):
+        css = (PANEL_QUEUE.parent / "panel.css").read_text(encoding="utf-8")
+        for label, source in (("legacy", self.html), ("panel-queue.js",
+                               PANEL_QUEUE.read_text(encoding="utf-8"))):
+            with self.subTest(source=label):
+                for marker in ("function queueLiveRun", "function queueRunControl",
+                               "function liveTurnTile", "q-pause-ctl", "q-head-ctl",
+                               "q-row-ctls", "q-pausable", "q-paused", "turn-tile",
+                               "/api/runs/", "/pause", "/resume"):
+                    self.assertIn(marker, source, marker)
+        for rule in (".q-item.q-pausable {", ".q-item .q-pause-ctl {",
+                     ".q-head .q-pause-ctl {", ".badge.paused {",
+                     ".q-item.q-paused {", ".q-item.q-paused .t {",
+                     ".q-row-ctls {", ".q-item .q-row-ctls .q-pause-ctl {",
+                     ".q-head .turn-tile {"):
+            self.assertIn(rule, css, rule)
+            self.assertIn(rule, self.html, rule)
+
+    def test_desktop_pause_resume_and_queued_cancel_markup_in_both_shells(self):
+        css = (PANEL_QUEUE.parent / "panel.css").read_text(encoding="utf-8")
+        views = (PANEL_QUEUE.parent / "panel-views.js").read_text(encoding="utf-8")
+        for label, source in (("legacy", self.html), ("panel-queue.js",
+                               PANEL_QUEUE.read_text(encoding="utf-8"))):
+            with self.subTest(source=label):
+                for marker in ("active-ctl", "Pause run", "Resume run", "Pausing…",
+                               "/pause", "/resume", "q-cancel", "Cancel queued task",
+                               "q-cancellable", "/api/messages/"):
+                    self.assertIn(marker, source, marker)
+        for label, source in (("legacy", self.html), ("panel-views.js", views)):
+            with self.subTest(views=label):
+                for marker in ('paused ? "/resume" : "/pause"',
+                               'paused ? "Resume" : (run.pausing ? "Pausing…" : "Pause")'):
+                    self.assertIn(marker, source, marker)
+        for rule in (".active-ctl {", ".active-ctl.play {", ".active-ctl.pause {",
+                     ".run-ctls {", ".run-ctls .active-ctl {",
+                     ".active-run.paused {", ".q-item.q-cancellable {", ".q-cancel {",
+                     ".q-cancel svg {", ".turn-tile {"):
+            self.assertIn(rule, css, rule)
+            self.assertIn(rule, self.html, rule)
 
     @unittest.skipUnless(NODE, "node is required to exercise the active list filter")
     def test_active_list_drops_stale_and_finished_runs(self):
@@ -3827,11 +5515,20 @@ console.log(JSON.stringify(out));
         header = self._block("<header>", "</header>")
         self.assertIn('id="dock-add-box"', header)
         self.assertIn(">+ Box</button>", header)
+        self.assertIn('id="dock-add-dashboard-btn"', header)
+        self.assertIn(">+ Dashboard</button>", header)
+        self.assertLess(header.index('id="dock-add-box"'),
+                        header.index('id="dock-add-dashboard-btn"'))
+        self.assertIn('aria-controls="dock-dash-menu"', header)
+        self.assertIn('id="dock-dash-menu"', header)
+        self.assertIn('id="dock-dash-projects"', header)
+        self.assertIn('class="box-add"', header)
         self.assertIn("function addBox(", self.html)
         gate = re.search(
             r"@media \(max-width: 900px\), \(pointer: coarse\) and "
             r"\(max-width: 1024px\) \{[^@]*?"
-            r"#dock-workspaces, #dock-pull, #dock-add-box \{ display: none; \}",
+            r"#dock-workspaces, #dock-pull, #dock-add-box, #dock-add-dashboard "
+            r"\{ display: none; \}",
             self.html)
         self.assertIsNotNone(gate)
         self.assertIn("#dock-add, #dock-add-panel { display: none; }", self.html)
@@ -4009,7 +5706,9 @@ console.log(JSON.stringify(out));
             "console.log(JSON.stringify({\n"
             "  names: cards.map((n) => n.dataset.agent),\n"
             "  texts: flatten(nodes[\"#queue\"], []).map((n) => n.text),\n"
-            "  chips: cards.map((n) => n.querySelectorAll(\".q-count\").map((c) => c.textContent)),\n"
+            "  chips: cards.map((n) => n.querySelectorAll(\".q-count\").map((c) => ({\n"
+            "    cls: c.className, text: c.textContent,\n"
+            "    kids: (c.children || []).map((k) => k.className || k.textContent) }))),\n"
             "  toggles: nodes[\"#queue\"].querySelectorAll(\".q-toggle\").length,\n"
             "  headKids: cards.map((n) => n.children[0].children.map((c) => c.className)),\n"
             "  toggleKids: cards.map((n) => n.children[0].children[0].children.map((c) => c.className)),\n"
@@ -4023,11 +5722,20 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["names"], ["alpha", "busy"])
         self.assertNotIn("idle", report["texts"])
         self.assertNotIn("Queue is empty", report["texts"])
-        # Counts, rows and the card controls are exactly as before.
-        self.assertIn("2 queued", report["texts"])
+        # Counts are bare numbers/icons: no "queued"/"running" label text and
+        # no pill outline; the running chip is the spinner alone, with its
+        # count kept in the title/aria-label. The agent name + rows are
+        # unchanged.
+        self.assertIn("2", report["texts"])
         self.assertIn("do it", report["texts"])
-        self.assertIn("1 running", report["texts"])
-        self.assertEqual(report["chips"], [["2 queued"], ["1 running", "0 queued"]])
+        self.assertNotIn("1", report["texts"])
+        self.assertNotIn("2 queued", report["texts"])
+        self.assertNotIn("1 running", report["texts"])
+        self.assertEqual(report["chips"], [
+            [{"cls": "q-count queued", "text": "2", "kids": []}],
+            [{"cls": "q-count running", "text": "", "kids": ["q-spinner"]},
+             {"cls": "q-count zero", "text": "0", "kids": []}],
+        ])
         self.assertEqual(report["toggles"], 2)
         # Header rows show chevron + agent name + counts only: no role label,
         # and no up/down arrow controls.
@@ -4068,6 +5776,99 @@ console.log(JSON.stringify(out));
         self.assertIn("state.queueRaw = data;", render)
         self.assertIn('queuePrefs.order).filter(queueAgentHasWork)', render)
 
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_count_chips_are_bare_numbers_spinner_and_status_icons(self):
+        body = (
+            "const items = [\n"
+            "  { id: \"n1\", subject: \"a\", state: \"queued\", priority: 1 },\n"
+            "  { id: \"n2\", subject: \"b\", state: \"queued\", priority: 2 },\n"
+            "  { id: \"n3\", subject: \"c\", state: \"queued\", priority: 0 },\n"
+            "  { id: \"u1\", subject: \"d\", state: \"queued\", priority: 3 },\n"
+            "  { id: \"r1\", subject: \"e\", state: \"running\", priority: 3 }\n"
+            "];\n"
+            "renderQueue({ agents: [\n"
+            "  { name: \"alpha\", queued: 4, running: 2, needs_input: 1,\n"
+            "    user_review: 2, dead: 1, items },\n"
+            "  { name: \"beta\", queued: 1, running: 0,\n"
+            "    items: [{ id: \"bu\", subject: \"urgent\", state: \"queued\", priority: 3 }] }\n"
+            "]});\n"
+            "const cards = nodes[\"#queue\"].querySelectorAll(\".q-agent\");\n"
+            "const chips = cards.map((n) => n.querySelectorAll(\".q-count\").map((c) => ({\n"
+            "  cls: c.className, text: c.textContent, title: c.title || \"\",\n"
+            "  label: (c.attrs || {})[\"aria-label\"] || \"\",\n"
+            "  kids: (c.children || []).map((k) => ({ cls: k.className, text: k.textContent }))\n"
+            "})));\n"
+            "const headers = cards.map((n) => flatten(n.children[0], []).map((x) => x.text));\n"
+            "console.log(JSON.stringify({ chips, headers }));\n"
+        )
+        report = json.loads(self._render_queue_js(body))
+        alpha, beta = report["chips"]
+        # Running is the spinner alone (no digit/text node), with the count
+        # carried only by the title/aria-label.
+        self.assertEqual(alpha[0]["cls"], "q-count running")
+        self.assertEqual(alpha[0]["text"], "")
+        self.assertEqual(alpha[0]["kids"], [{"cls": "q-spinner", "text": ""}])
+        self.assertEqual(alpha[0]["title"], "2 running")
+        self.assertEqual(alpha[0]["label"], "2 running")
+        # Queued is the non-urgent remainder; urgent is its own bare number.
+        self.assertEqual(alpha[1], {"cls": "q-count queued", "text": "3",
+                                    "title": "3 queued", "label": "3 queued", "kids": []})
+        self.assertEqual(alpha[2], {"cls": "q-count urgent", "text": "1",
+                                    "title": "1 urgent", "label": "1 urgent", "kids": []})
+        # Review / needs_input / dead carry an icon plus the bare count.
+        self.assertEqual(alpha[3]["cls"], "q-count warn")
+        self.assertEqual([k["text"] for k in alpha[3]["kids"]], ["⚠", "1"])
+        self.assertEqual(alpha[3]["label"], "1 needs input")
+        self.assertEqual(alpha[4]["cls"], "q-count review")
+        self.assertEqual([k["text"] for k in alpha[4]["kids"]], ["◆", "2"])
+        self.assertEqual(alpha[4]["label"], "2 review")
+        self.assertEqual(alpha[5]["cls"], "q-count bad")
+        self.assertEqual([k["text"] for k in alpha[5]["kids"]], ["✕", "1"])
+        self.assertEqual(alpha[5]["label"], "1 dead")
+        # An all-urgent queue shows only the urgent number, never a leading 0.
+        self.assertEqual([c["text"] for c in beta], ["1"])
+        self.assertEqual(beta[0]["cls"], "q-count urgent")
+        # No visible status words appear in the card headers (labels live in
+        # the title / aria-label only).
+        visible = " ".join(" ".join(h) for h in report["headers"])
+        for word in ("queued", "running", "needs input", "dead", "review"):
+            self.assertNotIn(word, visible)
+
+    def test_queue_count_chips_have_no_badge_outline_and_keep_status_tokens(self):
+        panel_css = (PANEL_QUEUE.parent / "panel.css").read_text(encoding="utf-8")
+        for label, source in (("legacy", self.html), ("panel.css", panel_css)):
+            css = re.sub(r"\s+", " ", source)
+            with self.subTest(source=label):
+                counts = re.search(r"\.q-counts \{([^}]*)\}", css).group(1)
+                self.assertIn("gap: 4px 10px;", counts)
+                chip = re.search(r"\.q-count \{([^}]*)\}", css).group(1)
+                for rule in ("padding: 0;", "border: 0;", "border-radius: 0;"):
+                    self.assertIn(rule, chip)
+                for selector, token in (
+                    (".q-count.running", "var(--accent)"),
+                    (".q-count.queued", "var(--ok)"),
+                    (".q-count.urgent", "var(--pri-urgent)"),
+                    (".q-count.warn", "var(--warn)"),
+                    (".q-count.review", "var(--review)"),
+                    (".q-count.bad", "var(--bad)"),
+                ):
+                    rule = re.search(re.escape(selector) + r" \{[^}]*\}", css).group(0)
+                    self.assertIn("color: " + token + ";", rule)
+                for rule in re.findall(r"\.q-count(?:\.[a-z]+)? \{[^}]*\}", css):
+                    self.assertNotIn("border-color", rule)
+                    self.assertNotIn("border: 1px", rule)
+                spinner = re.search(r"\.q-spinner \{([^}]*)\}", css).group(1)
+                self.assertIn("animation: follow-model-spin", spinner)
+                self.assertIn("border-top-color: var(--accent);", spinner)
+                self.assertIn(".q-spinner { animation: none; border-top-color: var(--accent); }", css)
+                # Header chips reuse those classes at the strip's type size;
+                # only the running number keeps the instrument glow.
+                header_chip = re.search(r"#queue-total \.q-count \{([^}]*)\}", css).group(1)
+                self.assertIn("font-size: inherit;", header_chip)
+                self.assertIn("#queue-total .q-count:not(.running) { text-shadow: none; }",
+                              css)
+                self.assertIn("#queue-total .q-count-icon { font-size: 11px; }", css)
+
     def _render_queue_js(self, body: str, source: str | None = None) -> str:
         text = self.html if source is None else source
 
@@ -4082,15 +5883,24 @@ console.log(JSON.stringify(out));
         num_def = num_match.group(0)
         summary = block("// --8<-- queue-summary:pure", "// --8<-- end queue-summary")
         order = block("// --8<-- queue-order:pure", "// --8<-- end queue-order")
+        mbt_start = "// --8<-- mbt:pure"
+        mbt_end = "// --8<-- end mbt:pure"
+        mbt = self.html[self.html.index(mbt_start):self.html.index(mbt_end, self.html.index(mbt_start))]
+        tile_start = "// --8<-- turn-tile:pure"
+        tile_end = "// --8<-- end turn-tile:pure"
+        tile_pure = self.html[self.html.index(tile_start):self.html.index(tile_end, self.html.index(tile_start))]
+        defer = block("// --8<-- queue-defer:pure", "// --8<-- end queue-defer:pure")
         age = block("// --8<-- queue-age:pure", "// --8<-- end queue-age")
+        badge = block("function queueDeferredBadge", "// Queue visibility panel")
         order_run = block("// --8<-- queue-run-order:pure", "// --8<-- end queue-run-order")
+        qcount_block = block("// --8<-- queue-count:pure", "// --8<-- end queue-count")
         render = block("function renderQueue", "async function loadQueue")
         # Expand/collapse and drop reorder redraw through queueRedraw, so the
         # harness needs the card lookup, focus fallback and toggles too.
         card = block("function queueCard(name)", "function queueNames")
         funcs = block("function queueNames", "let queueDragName")
         prelude = (
-            num_def + "\n" + summary + "\n" + order + "\n" + age + "\n" + order_run + "\n" + card + "\n" + funcs + "\n"
+            num_def + "\n" + summary + "\n" + order + "\n" + mbt + "\n" + tile_pure + "\n" + defer + "\n" + age + "\n" + badge + "\n" + order_run + "\n" + qcount_block + "\n" + card + "\n" + funcs + "\n"
             "const queuePrefs = { order: [], collapsed: {} };\n"
             "function saveQueuePrefs() {}\n"
             "let focused = null;\n"
@@ -4102,9 +5912,14 @@ console.log(JSON.stringify(out));
             "  return hit;\n"
             "}\n"
             "function makeEl(tag) {\n"
-            "  return { tag, className: \"\", textContent: \"\", style: {}, children: [],\n"
+            "  let text = \"\";\n"
+            "  return { tag, className: \"\", style: {}, children: [],\n"
             "    dataset: {}, attrs: {}, disabled: false, draggable: false,\n"
             "    _html: \"\",\n"
+            "    get textContent() {\n"
+            "      return text + this.children.map((c) => c.textContent || \"\").join(\"\");\n"
+            "    },\n"
+            "    set textContent(v) { text = String(v == null ? \"\" : v); this.children = []; },\n"
             "    classList: { add() {}, remove() {} },\n"
             "    setAttribute(k, v) { this.attrs[k] = String(v); },\n"
             "    addEventListener() {},\n"
@@ -4114,14 +5929,15 @@ console.log(JSON.stringify(out));
             "      return out;\n"
             "    },\n"
             "    focus() { focused = this; },\n"
-            "    set innerHTML(v) { this._html = v; if (v === \"\") this.children = []; },\n"
+            "    set innerHTML(v) { this._html = v; this.children = []; text = \"\"; },\n"
             "    get innerHTML() { return this._html; },\n"
             "    append(...els) { this.children.push(...els.map(toNode)); },\n"
             "    appendChild(el) { this.children.push(toNode(el)); } };\n"
             "}\n"
             "const toNode = (el) => typeof el === \"string\" ? { className: \"\", textContent: el, children: [] } : el;\n"
             "const nodes = {};\n"
-            "const document = { title: \"\", createElement: (tag) => makeEl(tag) };\n"
+            "const document = { title: \"\", createElement: (tag) => makeEl(tag),\n"
+            "  createTextNode: (text) => ({ className: \"\", textContent: String(text), children: [] }) };\n"
             "const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl(\"div\"));\n"
             "const state = {};\n"
             "function openMessage() {}\n"
@@ -4131,12 +5947,12 @@ console.log(JSON.stringify(out));
             "  el.textContent = (iso ? ago(iso) : \"\") + (suffix || \"\");\n"
             "  return el;\n"
             "}\n"
-            "function qcount(n, cls, label) {\n"
-            "  const el = document.createElement(\"span\");\n"
-            "  el.className = \"q-count \" + cls; el.textContent = n + \" \" + label;\n"
-            "  return el;\n"
-            "}\n"
             "function reviewRows() { return []; }\n"
+            "let __posts = [];\n"
+            "function post(url, body) { __posts.push({ url, body }); return Promise.resolve({}); }\n"
+            "const __loaded = [];\n"
+            "function loadQueue() { __loaded.push(\"queue\"); }\n"
+            "function loadOverview() { __loaded.push(\"overview\"); }\n"
             "function flatten(el, out) {\n"
             "  out.push({ cls: el.className, text: el.textContent, attrs: el.attrs || {} });\n"
             "  (el.children || []).forEach((c) => flatten(c, out));\n"
@@ -4182,7 +5998,8 @@ console.log(JSON.stringify(out));
         # "N items" chip is gone, and no agent role label rides the toggle.
         self.assertFalse([n for n in report["collapsed"] if "q-items" in n["cls"]])
         self.assertFalse([n for n in report["collapsed"] if "q-role" in n["cls"]])
-        self.assertIn("12 queued", [n["text"] for n in report["collapsed"]])
+        self.assertIn("12", [n["text"] for n in report["collapsed"]])
+        self.assertNotIn("12 queued", [n["text"] for n in report["collapsed"]])
         self.assertNotIn("12 items", [n["text"] for n in report["collapsed"]])
         self.assertNotIn("4 items", [n["text"] for n in report["collapsed"]])
         # The collapsed (disabled) toggle keeps aria-expanded; an idle group is
@@ -4194,14 +6011,16 @@ console.log(JSON.stringify(out));
     @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
     def test_queue_rows_render_in_run_order_and_priority_labels_are_plain(self):
         body = (
+            # Freeze the clock so the held rows stay held regardless of wall time.
+            'Date.now = () => Date.parse("2026-11-21T12:00:00Z");\n'
             "const items = [\n"
             "  { id: \"low1\", subject: \"low old\", state: \"queued\", priority: \"low\", created_at: \"2026-11-21T00:00:00Z\" },\n"
             "  { id: \"norm1\", subject: \"normal old\", state: \"queued\", priority: \"normal\", created_at: \"2026-11-21T00:01:00Z\" },\n"
             "  { id: \"urg1\", subject: \"urgent\", state: \"queued\", priority: \"urgent\", created_at: \"2026-11-21T00:03:00Z\" },\n"
             "  { id: \"high1\", subject: \"high new\", state: \"queued\", priority: \"high\", created_at: \"2026-11-21T00:04:00Z\" },\n"
             "  { id: \"high2\", subject: \"high old\", state: \"queued\", priority: \"high\", created_at: \"2026-11-21T00:02:00Z\" },\n"
-            "  { id: \"held1\", subject: \"held soon\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2027-01-01T05:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
-            "  { id: \"held2\", subject: \"held later\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2027-01-01T06:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
+            "  { id: \"held1\", subject: \"held soon\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2099-01-01T05:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
+            "  { id: \"held2\", subject: \"held later\", state: \"queued\", priority: \"urgent\", deferred: true, deferred_until: \"2099-01-01T06:00:00Z\", created_at: \"2026-11-20T00:00:00Z\" },\n"
             "  { id: \"rev1\", subject: \"review me\", state: \"user_review\", priority: \"high\", created_at: \"2026-11-20T00:00:00Z\" },\n"
             "  { id: \"run1\", subject: \"running now\", state: \"running\", priority: \"low\", created_at: \"2026-11-21T05:00:00Z\" }\n"
             "];\n"
@@ -4225,18 +6044,54 @@ console.log(JSON.stringify(out));
         for text in report["metaText"]:
             self.assertNotIn("normal priority", text)
             self.assertNotIn(" priority", text)
-        # The running row carries an explicit Running badge and tooltip.
-        self.assertEqual(report["badges"][0][0]["text"], "Running")
-        self.assertIn("running", report["badges"][0][0]["cls"])
-        self.assertIn("pinned above queued work", report["badges"][0][0]["title"])
-        self.assertIn("Running", report["badges"][0][0]["label"])
+        # Running is shown by the row's side colour alone: the running row
+        # carries no text badge, while queued and review rows keep theirs.
+        self.assertEqual(report["badges"][0], [])
+        self.assertEqual(report["badges"][1][0]["text"], "queued")
+        self.assertEqual(report["badges"][8][0]["text"], "user_review")
         # Running, runnable, deferred and non-queued rows are distinct classes.
         self.assertIn("q-running", report["classes"][0])
+        self.assertIn("state-running", report["classes"][0])
         self.assertNotIn("q-non-runnable", report["classes"][0])
         self.assertIn("q-runnable", report["classes"][1])
         self.assertIn("q-deferred", report["classes"][6])
         self.assertIn("q-non-runnable", report["classes"][8])
         self.assertNotIn("q-runnable", report["classes"][8])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_running_row_omits_badge_while_queued_row_keeps_it(self):
+        body = (
+            "const items = [\n"
+            "  { id: \"run1\", subject: \"running now\", state: \"running\", priority: \"normal\", created_at: \"2026-11-21T05:00:00Z\" },\n"
+            "  { id: \"q1\", subject: \"queued item\", state: \"queued\", priority: \"normal\", created_at: \"2026-11-21T04:00:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 1, running: 1, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "const report = rows.map((r) => ({\n"
+            "  cls: r.className,\n"
+            "  metaText: r.children[1].children.map((c) => c.textContent).join(\" | \"),\n"
+            "  badges: r.children[1].children\n"
+            "    .filter((c) => (c.className || \"\").indexOf(\"badge \") === 0)\n"
+            "    .map((c) => ({ text: c.textContent, cls: c.className }))\n"
+            "}));\n"
+            "console.log(JSON.stringify({ report }));\n"
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                self.assertNotIn("q-running-badge", source)
+                report = json.loads(self._render_queue_js(body, source))["report"]
+                # Running is conveyed by the row's side colour; no text badge.
+                self.assertIn("q-running", report[0]["cls"])
+                self.assertIn("state-running", report[0]["cls"])
+                self.assertEqual(report[0]["badges"], [])
+                self.assertNotIn("Running", report[0]["metaText"])
+                # Queued rows still render their state badge.
+                self.assertEqual(report[1]["badges"],
+                                 [{"text": "queued", "cls": "badge queued"}])
 
     @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
     def test_queue_numeric_api_priorities_render_urgent_chip_and_sort_first(self):
@@ -4618,19 +6473,19 @@ console.log(JSON.stringify(out));
         self.assertIn("title.textContent = label;", render)
         self.assertNotIn('m.id + " "', render)
         self.assertIn('ref.className = "q-id";', render)
-        self.assertIn("ref.textContent = id;", render)
+        self.assertIn("ref.appendChild(historyMsgIcon());", render)
+        self.assertNotIn("ref.textContent = id;", render)
         self.assertIn("li.title = label", render)
         self.assertIn(".q-meta .q-id", self.html)
-        # A message row with a resolved run gets a run button that opens the
-        # timeline without also opening the message row.
+        # History rows no longer render a separate run badge: the row click
+        # opens the message/run detail, and the run_id helper stays for timing.
+        row = self._block("function historyRow(m)", "// Painting is separate")
         self.assertIn("function historyRunId(", self.html)
-        self.assertIn("const runId = historyRunId(m);", render)
-        self.assertIn('run.className = "q-run";', render)
-        self.assertIn('run.textContent = "run";', render)
-        self.assertIn('run.setAttribute("data-run-id", runId);', render)
-        self.assertIn("ev.stopPropagation();", render)
-        self.assertIn("openRun(runId, { trigger: run });", render)
-        self.assertIn(".q-meta .q-run", self.html)
+        self.assertNotIn("historyRunId(m)", row)
+        self.assertNotIn("q-run", row)
+        self.assertNotIn("openRun(", row)
+        self.assertNotRegex(self.html, r"q-run\b")
+        self.assertIn("li.onclick = () => openMessage(m.id, { trigger: li });", row)
         self.assertNotRegex(render, r"innerHTML\s*=")
 
     @unittest.skipUnless(NODE, "node is required to exercise history run ids")
@@ -4692,12 +6547,12 @@ console.log(JSON.stringify(out));
         row = self._block("function historyRow", "function renderHistory")
         self.assertIn("const duration = historyDurationNode(historyRowSeconds(m));",
                       row)
-        self.assertIn("if (duration) meta.append(duration);", row)
+        self.assertIn("if (duration) details.append(duration);", row)
         self.assertNotRegex(row, r"innerHTML\s*=")
-        # Review rows get the same token when the payload supplies timing.
-        review = self._block("function renderReviewSection", "function historyPrefs")
-        self.assertIn("historyDurationNode(historyRowSeconds(m))", review)
+        # The pure review row mapper still carries its timing fields for the
+        # Interact Review tab; History itself has no review section.
         self.assertIn("duration_seconds: m.duration_seconds,", self.html)
+        self.assertNotIn("renderReviewSection", self.html)
         # The token is a theme-colour meta item, never a hard-coded colour.
         rule = re.search(r"\.q-meta \.q-duration \{([^}]*)\}", self.html)
         self.assertIsNotNone(rule)
@@ -4708,9 +6563,131 @@ console.log(JSON.stringify(out));
         self.assertIn("const HISTORY_TIMING_CONCURRENCY = 4;", self.html)
         self.assertIn('api("/api/messages/" + encodeURIComponent(job.messageId))',
                       self.html)
-        self.assertIn("if (seconds == null) return;", self.html)
+        self.assertIn("if (!entry) return;", self.html)
         self.assertIn("historyFetchTimings(shownRows);", self.html)
-        self.assertIn("historyFetchTimings(rows);", self.html)
+        self.assertNotIn("historyFetchTimings(rows);", self.html)
+
+    def test_history_rows_collapse_to_subject_and_done_badge_with_details(self):
+        # Human request 2027-01-01: History rows collapse to subject + done
+        # badge; recipient, project, timestamp, duration, attach-ref and the
+        # new total turns/tokens live in an expandable details block.
+        def cut(text, start_marker, end_marker):
+            at = text.index(start_marker)
+            return text[at:text.index(end_marker, at)]
+
+        history_js = (INDEX.parent / "panel" / "panel-history.js").read_text(
+            encoding="utf-8")
+        for label, source in (("legacy", self.html), ("split", history_js)):
+            with self.subTest(source=label):
+                row = cut(source, "function historyRow(m)",
+                                  "// Painting is separate")
+                self.assertIn('head.className = "q-history-head";', row)
+                self.assertIn('toggle.type = "button";', row)
+                self.assertIn('toggle.className = "q-history-toggle";', row)
+                self.assertIn('toggle.setAttribute("aria-expanded"', row)
+                self.assertIn('toggle.setAttribute("aria-controls", details.id);',
+                              row)
+                self.assertIn('toggle.setAttribute("aria-label"', row)
+                self.assertIn("details.hidden = !expanded;", row)
+                self.assertIn("details.hidden = !open;", row)
+                self.assertIn("ev.stopPropagation()", row)
+                self.assertIn('badge.className = "badge done";', row)
+                self.assertIn("head.append(toggle, title, badge);", row)
+                self.assertIn('details.className = "q-meta q-details";', row)
+                self.assertIn("historyExpandedIds().add(id)", row)
+                self.assertIn("historyExpandedIds().delete(id)", row)
+                for item in ("→ ", "historyProject(m)", "stampAgo(when",
+                             "historyDurationNode(historyRowSeconds(m))",
+                             "historyTurnsText(historyRowTurns(m))",
+                             "historyTokensText(historyRowTokens(m))",
+                             "historyMsgIcon()"):
+                    self.assertIn(item, row)
+                self.assertNotRegex(row, r"innerHTML\s*=")
+                # Collapsed head carries only the subject and the done badge.
+                head = row[row.index("const head = document.createElement"):
+                           row.index("const details = document.createElement")]
+                self.assertIn("title.textContent = label;", head)
+                self.assertIn("badge.textContent = m.state || \"done\";", head)
+                self.assertNotIn("recipient", head)
+                self.assertNotIn("historyProject", head)
+                self.assertNotIn("historyWhen", head)
+                self.assertNotIn("historyDurationNode", head)
+                self.assertNotIn("historyMsgIcon", head)
+                # The late-filled totals land in the details block, never the
+                # collapsed head, and stay hidden when missing.
+                apply = cut(source, "function historyApplyTiming",
+                                    "const HISTORY_MSG_SVG_NS")
+                self.assertIn('const details = li.querySelector(".q-details");',
+                              apply)
+                self.assertIn("details.insertBefore(node, ref)", apply)
+                self.assertIn("if (!node || details.querySelector(selector)) return;",
+                              apply)
+                self.assertIn('add(".q-turns", historyStatNode("q-turns",', apply)
+                self.assertIn('add(".q-tokens", historyStatNode("q-tokens",', apply)
+                fetch = cut(source, "function historyFetchTimings",
+                                    "function historyApplyTiming")
+                self.assertIn("historyMessageStats({ runs })", fetch)
+                self.assertIn("turns: stats.turns,", fetch)
+                self.assertIn("tokens: stats.tokens,", fetch)
+        # Disclosure CSS: theme variables only, hidden guard, mobile sizing.
+        css = cut(self.html, ".q-history-head",
+                          "  .q-empty { color: var(--dim)")
+        self.assertIn("display: flex;", css)
+        self.assertIn(".q-history-toggle::before { content: \"▸\"; }", css)
+        self.assertIn('.q-history-toggle[aria-expanded="true"]::before', css)
+        self.assertIn(".q-meta.q-details { margin-top: 4px; padding-left: 28px; }",
+                      css)
+        self.assertIn(".q-details[hidden] { display: none; }", css)
+        self.assertNotRegex(css, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertIn("outline: 2px solid var(--accent);", css)
+        mobile = cut(self.html, "@media (max-width: 600px) {\n    .q-meta",
+                             "  .q-toggle {")
+        self.assertIn(".q-history-toggle { width: 32px; height: 32px; }", mobile)
+        # No per-item run badge or review marker returns to History.
+        self.assertNotRegex(self.html, r"q-run\b")
+        self.assertNotIn("renderReviewSection", self.html)
+
+    @unittest.skipUnless(NODE, "node is required to exercise history stats")
+    def test_history_message_stats_turn_and_token_totals(self):
+        body = (
+            "const runs = [\n"
+            "  { turns: 5, usage: { running_total: 1000 }, tokens: {} },\n"
+            "  { turns: 8, usage: { running_total: 2500 }, tokens: {} },\n"
+            "  { turns: 0, tokens: { inputTokens: 300, outputTokens: 40,\n"
+            "      reasoningTokens: 5 } },\n"
+            "  { tokens: { models: { m1: { usage: { inputTokens: 10,\n"
+            "      outputTokens: 2, reasoningTokens: 0 } } } } },\n"
+            "  { usage: { modelMetrics: { m2: { usage: { inputTokens: 7,\n"
+            "      outputTokens: 3 } } } } },\n"
+            "  { turns: 3, tokens: { turns: 4 } }\n"
+            "];\n"
+            "console.log(JSON.stringify({\n"
+            "  resumed: historyMessageStats({ runs: runs.slice(0, 2) }),\n"
+            "  all: historyMessageStats({ runs }),\n"
+            "  single: historyMessageStats({ runs: runs.slice(0, 1) }),\n"
+            "  none: historyMessageStats({ runs: [] }),\n"
+            "  blank: historyMessageStats(null),\n"
+            "  storedTurns: historyRunTurns(runs[5]),\n"
+            "  turnsText: [0, 1, 7, null, 'x'].map(historyTurnsText),\n"
+            "  tokensText: [0, 999, 1500, 1234567, null].map(historyTokensText)\n"
+            "}));\n"
+        )
+        out = self._dock_js("// --8<-- history:pure", "// --8<-- end history:pure",
+                            "", body)
+        report = json.loads(out)
+        # A resumed run already carries its turn seed, so turns are the max;
+        # token spend adds up across runs.
+        self.assertEqual(report["resumed"], {"turns": 8, "tokens": 3500})
+        self.assertEqual(report["single"], {"turns": 5, "tokens": 1000})
+        self.assertEqual(report["all"]["turns"], 8)
+        self.assertEqual(report["all"]["tokens"], 3867)
+        self.assertEqual(report["storedTurns"], 4)
+        self.assertEqual(report["none"], {"turns": None, "tokens": None})
+        self.assertEqual(report["blank"], {"turns": None, "tokens": None})
+        self.assertEqual(report["turnsText"],
+                         ["", "1 turn", "7 turns", "", ""])
+        self.assertEqual(report["tokensText"],
+                         ["", "999 tokens", "1.5k tokens", "1.2M tokens", ""])
 
     def test_history_controls_are_structured_and_mobile_friendly(self):
         # Human request 2026-12-07: completed work must be searchable and
@@ -4740,16 +6717,16 @@ console.log(JSON.stringify(out));
         self.assertIn("const INBOX_CAP = 150;", self.html)
         # Phone width: full-width search/selects, dates share a row.
         css = self._block("/* ---- History: search, filters and paging over completed work",
-                          "/* ---- Projects: read-only markdown browser")
+                          "/* ---- Markdown (Help, project dashboard docs)")
         self.assertIn("@media (max-width: 600px)", css)
         self.assertIn(".h-q, .h-range, .h-agent, .h-project {", css)
         self.assertIn(".h-range, .h-agent, .h-project { flex: 0 1 auto;", css)
         # Inside a short docked panel the body is the scrollport: the controls
         # and the row stack must keep their natural heights. With shrinkable
-        # flex items the review block and done list collapsed and overlapped.
+        # flex items the done list collapsed and its rows overlapped.
         self.assertRegex(css, r"\.history-controls\s*\{[^}]*flex:\s*0 0 auto")
         self.assertRegex(css, r"\.history-rows\s*\{[^}]*flex:\s*0 0 auto")
-        self.assertRegex(css, r"\.history-review\s*\{[^}]*flex:\s*0 0 auto")
+        self.assertNotIn(".history-review", css)
         # Light/dark: the panel ships one dark palette, so the controls must not
         # hard-code a colour. Every colour is a theme variable, which is what
         # lets a future light palette (or forced dark mode) repaint them.
@@ -4959,12 +6936,11 @@ console.log(JSON.stringify(out));
     # ---- history controls repaint what they read ------------------------
 
     @unittest.skipUnless(NODE, "node is required to boot the panel script")
-    def test_history_controls_repopulate_review_rows_without_a_reload(self):
+    def test_history_controls_refetch_in_place_without_review_rows(self):
         # Behaviour, not structure: the real inline script boots in a DOM and
-        # the panel's own control handlers are driven. Review rows come from
-        # /api/queue and done rows from /api/messages, so a queue answer that
-        # landed after the history answer used to leave the review rows
-        # unpainted (the silent poll skips an unchanged page) until a reload.
+        # the panel's own control handlers are driven. History paints only
+        # done rows from /api/messages; the queue payload must not inject
+        # review rows or controls into it.
         harness = Path(__file__).with_name("history_controls_harness.mjs")
         proc = subprocess.run([NODE, str(harness), str(INDEX)],
                               capture_output=True, text=True, timeout=120)
@@ -4972,11 +6948,12 @@ console.log(JSON.stringify(out));
                          "history controls failed:\n" + (proc.stderr or proc.stdout))
         self.assertIn("HISTORY OK", proc.stdout)
 
-    def test_history_review_block_does_not_overlap_done_rows(self):
-        # Rendered geometry: in a docked box the History panel is short, and
-        # the review block used to collapse onto the done list. This boots the
-        # real page with a stub API and checks both row blocks at 1440x900 and
-        # 1280x720; it skips when no Chromium is installed.
+    def test_history_panel_has_no_review_block_and_rows_do_not_overlap(self):
+        # Rendered geometry: in a docked box the History panel is short, so
+        # the done list must keep its own height and never overlap its rows.
+        # This boots the real page with a stub API and checks the done block
+        # and absence of #history-review at 1440x900 and 1280x720; it skips
+        # when no Chromium is installed.
         harness = Path(__file__).with_name("history_review_overlap_check.py")
         proc = subprocess.run([sys.executable, str(harness)],
                               capture_output=True, text=True, timeout=180)
@@ -4991,17 +6968,18 @@ console.log(JSON.stringify(out));
         prelude = ""
         block = self._block("// --8<-- inbox-status:pure", "// --8<-- end inbox-status:pure")
         body = (
-            "const all = { queued: true, running: true, done: true, needs_input: true, user_review: true, failed: true };\n"
-            "const onlyQueued = { queued: true, running: false, done: false, needs_input: false, user_review: false, failed: false };\n"
-            "const onlyRunning = { queued: false, running: true, done: false, needs_input: false, user_review: false, failed: false };\n"
-            "const none = { queued: false, running: false, done: false, needs_input: false, user_review: false, failed: false };\n"
+            "const all = { queued: true, running: true, done: true, needs_input: true, user_review: true, user_answer: true, failed: true, restarted: true };\n"
+            "const onlyQueued = { queued: true, running: false, done: false, needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
+            "const onlyRunning = { queued: false, running: true, done: false, needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
+            "const none = { queued: false, running: false, done: false, needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
             "const rows = [\n"
             "  { state: \"queued\" },\n"
             "  { state: \"claimed\" },\n"
             "  { state: \"done\" },\n"
             "  { state: \"needs_input\" },\n"
             "  { state: \"dead\" },\n"
-            "  { state: \"cancelled\" }\n"
+            "  { state: \"cancelled\" },\n"
+            "  { state: \"restarted\" }\n"
             "];\n"
             "const pick = (st) => rows.filter((m) => messagePassesFilters(m, st)).map((m) => m.state);\n"
             "console.log(JSON.stringify({\n"
@@ -5016,7 +6994,7 @@ console.log(JSON.stringify(out));
         )
         out = self._dock_js("// --8<-- inbox-status:pure", "// --8<-- end inbox-status:pure", prelude, body)
         report = json.loads(out)
-        self.assertEqual(report["all"], ["queued", "claimed", "done", "needs_input", "dead", "cancelled"])
+        self.assertEqual(report["all"], ["queued", "claimed", "done", "needs_input", "dead", "cancelled", "restarted"])
         self.assertEqual(report["onlyQueued"], ["queued"])
         self.assertEqual(report["onlyRunning"], ["claimed"])
         self.assertFalse(report["noneSelected"])
@@ -5050,17 +7028,17 @@ console.log(JSON.stringify(out));
         # read its own set from /api/messages so the list and the chip agree.
         prelude = "const INBOX_CAP = 150;\n"
         body = (
-            "const all = { queued: true, running: true, done: true, needs_input: true,"
-            " user_review: true, failed: true };\n"
+            "const all = { queued: true, running: true, done: false, needs_input: true,"
+            " user_review: true, user_answer: true, failed: false, restarted: false };\n"
             "const onlyQueued = { queued: true, running: false, done: false,"
-            " needs_input: false, user_review: false, failed: false };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
             "const onlyRunning = { queued: false, running: true, done: false,"
-            " needs_input: false, user_review: false, failed: false };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
             "const onlyFailed = { queued: false, running: false, done: false,"
-            " needs_input: false, user_review: false, failed: true };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: true, restarted: false };\n"
             "const queuedAndInput = Object.assign({}, onlyQueued, { needs_input: true });\n"
             "const none = { queued: false, running: false, done: false,"
-            " needs_input: false, user_review: false, failed: false };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: false, restarted: false };\n"
             "const allCats = defaultCategories();\n"
             "const overviewRows = [];\n"
             "for (let i = 0; i < 26; i += 1) overviewRows.push({ state: \"done\", category: \"report\" });\n"
@@ -5124,7 +7102,7 @@ console.log(JSON.stringify(out));
         self.assertFalse(report["noneNarrow"])
         self.assertEqual(report["queuedQuery"], "/api/messages?state=queued&limit=150")
         self.assertEqual(report["runningQuery"],
-                         "/api/messages?state=claimed%2Crunning&limit=150")
+                         "/api/messages?state=claimed%2Crunning%2Cpaused&limit=150")
         self.assertEqual(report["failedQuery"],
                          "/api/messages?state=failed%2Cdead%2Ccancelled&limit=150")
         self.assertEqual(report["unionQuery"],
@@ -5170,9 +7148,11 @@ console.log(JSON.stringify(out));
         body = (
             "(async () => {\n"
             "  const queued = { queued: true, running: false, done: false,"
-            " needs_input: false, user_review: false, failed: false };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: false,"
+            " restarted: false };\n"
             "  const running = { queued: false, running: true, done: false,"
-            " needs_input: false, user_review: false, failed: false };\n"
+            " needs_input: false, user_review: false, user_answer: false, failed: false,"
+            " restarted: false };\n"
             "  state.categories = defaultCategories();\n"
             "  state.statuses = queued;\n"
             "  const first = loadInboxRows();\n"
@@ -5213,7 +7193,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["calls"][0],
                          "/api/messages?state=queued&limit=150")
         self.assertEqual(report["calls"][1],
-                         "/api/messages?state=claimed%2Crunning&limit=150")
+                         "/api/messages?state=claimed%2Crunning%2Cpaused&limit=150")
         self.assertTrue(report["secondOk"])
         # The queued response landed after the filters moved on; it is dropped.
         self.assertFalse(report["firstOk"])
@@ -5247,9 +7227,9 @@ console.log(JSON.stringify(out));
             "const arrayStore = normalizeCategories([false, false]);\n"
             "const unknown = normalizeCategories({ future: false, human: false });\n"
             "const statuses = { queued: true, running: true, done: true, needs_input: true,"
-            " user_review: true, failed: true };\n"
+            " user_review: true, user_answer: true, failed: true };\n"
             "const queuedOnly = { queued: true, running: false, done: false, needs_input: false,"
-            " user_review: false, failed: false };\n"
+            " user_review: false, user_answer: false, failed: false };\n"
             "const keepAll = { human: true, standup: true, triage: true, work: true, report: true, other: true };\n"
             "const hideWork = Object.assign({}, keepAll, { work: false });\n"
             "const rows = [\n"
@@ -5920,7 +7900,7 @@ console.log(JSON.stringify(out));
         self.assertIn("saveStatusFilters(state.statuses);", filters)
         self.assertIn("state.statuses[key] = !statusOn(state.statuses, key);", filters)
         # Reset path exists only while something is off.
-        self.assertIn("if (!allStatusOn(state.statuses)) {", filters)
+        self.assertIn("if (!statusesAtDefault(state.statuses)) {", filters)
         self.assertIn("state.statuses = defaultStatuses();", filters)
         self.assertIn('reset.dataset.statusReset = "all";', filters)
         # Filter gestures repaint immediately and then reconcile through the
@@ -5982,34 +7962,44 @@ console.log(JSON.stringify(out));
         out = self._dock_js("// --8<-- inbox-status:pure",
                             "// --8<-- end inbox-status:pure", prelude, body)
         report = json.loads(out)
-        keys = ["queued", "running", "done", "user_review", "needs_input", "failed"]
-        all_on = [{"key": k, "on": True} for k in keys]
-        self.assertEqual(report["def"], all_on)
-        self.assertEqual(report["corrupt"], all_on)
-        self.assertEqual(report["array"], all_on)
-        self.assertEqual(report["blank"], all_on)
-        # Saved state restores exactly; the unknown "gone" key is ignored and
-        # the reset chip appears because two filters are off.
+        keys = ["queued", "running", "done", "user_review", "user_answer",
+                "needs_input", "failed", "restarted"]
+        active_default = [{"key": k, "on": k in ("queued", "running", "user_review",
+                                                "user_answer", "needs_input")}
+                          for k in keys]
+        self.assertEqual(report["def"], active_default)
+        self.assertEqual(report["corrupt"], active_default)
+        self.assertEqual(report["array"], active_default)
+        self.assertEqual(report["blank"], active_default)
+        # Saved state restores exactly; the unknown "gone" key is ignored.
         self.assertEqual(report["saved"], [
             {"key": "queued", "on": True}, {"key": "running", "on": True},
             {"key": "done", "on": False}, {"key": "user_review", "on": True},
+            {"key": "user_answer", "on": True},
             {"key": "needs_input", "on": False},
-            {"key": "failed", "on": True}, {"key": "all", "on": False},
+            {"key": "failed", "on": False}, {"key": "restarted", "on": False},
+            {"key": "all", "on": False},
         ])
         # A toggle is written through and survives the next load.
         self.assertEqual(report["storedAfterToggle"], {
-            "queued": True, "running": True, "done": False, "user_review": True,
-            "needs_input": True, "failed": False,
+            "queued": True, "running": True, "done": True, "user_review": True,
+            "user_answer": True, "needs_input": True, "failed": False,
+            "restarted": False,
         })
-        self.assertEqual(report["reloaded"][:6], [
+        self.assertEqual(report["reloaded"][:8], [
             {"key": "queued", "on": True}, {"key": "running", "on": True},
-            {"key": "done", "on": False}, {"key": "user_review", "on": True},
+            {"key": "done", "on": True}, {"key": "user_review", "on": True},
+            {"key": "user_answer", "on": True},
             {"key": "needs_input", "on": True}, {"key": "failed", "on": False},
+            {"key": "restarted", "on": False},
         ])
-        # The reset chip turns every filter back on and is gone afterwards.
-        self.assertEqual(report["storedAfterReset"],
-                         {k: True for k in keys})
-        self.assertEqual(report["afterReset"], all_on)
+        # The reset chip restores the default active-only set and is gone after.
+        self.assertEqual(report["storedAfterReset"], {
+            "queued": True, "running": True, "done": False, "user_review": True,
+            "user_answer": True, "needs_input": True, "failed": False,
+            "restarted": False,
+        })
+        self.assertEqual(report["afterReset"], active_default)
 
 
     # ---- user_review: terminal, review-only, never part of done -------
@@ -6017,12 +8007,33 @@ console.log(JSON.stringify(out));
     def test_user_review_rows_have_a_done_only_action(self):
         section = self._block("// --8<-- user-review:pure", "// --8<-- end user-review")
         self.assertIn('m.state !== "user_review"', section)
-        # Review rows lead the panel and repaint when the queue payload
-        # changes, not only when a history read repaints the whole box.
-        self.assertIn("renderReviewSection(wrap, rows);", self.html)
-        self.assertIn("if (typeof historyPaintReviews === \"function\") "
-                      "historyPaintReviews();", self.html)
+        # History shows completed work only: no review block, no review
+        # container, and a queue update never repaints anything into it.
+        self.assertNotIn("renderReviewSection", self.html)
+        self.assertNotIn("historyPaintReviews", self.html)
+        self.assertNotIn("historyReviewNode", self.html)
+        self.assertNotIn("history-review", self.html)
+        # The Interact Review tab owns the per-row Done action and bulk clear.
+        review_pane = self._block("function renderReviewPane", "function renderAnswerPane")
+        self.assertIn("reviewDoneButton(m.id)", review_pane)
+        self.assertIn("reviewClearButton(rows.map((m) => m.id))", review_pane)
+        self.assertNotIn("badge user_review", review_pane)
+        self.assertNotIn("user_review", review_pane)
         self.assertIn("reviewDoneButton(m.id)", self.html)
+        # Per-row Done is icon-only: inline check SVG, accessible name/title,
+        # no visible "Done" text; busy keeps the icon via aria-busy.
+        for label, text in (("legacy", self.html),
+                            ("split", PANEL_QUEUE.read_text(encoding="utf-8"))):
+            with self.subTest(done=label):
+                builder = text[text.index("function reviewDoneButton"):
+                               text.index("function detailReviewDoneButton")]
+                self.assertIn('btn.className = "q-done q-ack";', builder)
+                self.assertIn("btn.innerHTML = REVIEW_ACK_SVG;", builder)
+                self.assertIn('btn.title = "Acknowledge this review";', builder)
+                self.assertIn('btn.setAttribute("aria-label", "Mark " + id + " reviewed");', builder)
+                self.assertNotIn('btn.textContent = "Done"', builder)
+                self.assertIn('<svg class="q-ack-icon"', text)
+                self.assertIn('viewBox="0 0 24 24" aria-hidden="true"', text)
         done = self._block("async function markReviewed", "function qcount")
         self.assertIn('"/review", {}', done)
         self.assertIn("await loadQueue();", done)
@@ -6030,7 +8041,8 @@ console.log(JSON.stringify(out));
         # Review rows never get an answer form.
         self.assertIn('if (!m || m.state !== "needs_input") {', self.html)
         # The queue card counts reviews next to needs_input without reusing it.
-        self.assertIn('qcount(a.user_review, "review", "review")', self.html)
+        self.assertIn('["review", review]', self.html)
+        self.assertIn('review: "review"', self.html)
 
     def test_result_panel_offers_done_for_the_open_review(self):
         # The result/detail panel is a second entry point for the same review:
@@ -6081,16 +8093,75 @@ console.log(JSON.stringify(out));
         ])
 
     def test_clear_reviews_is_one_bulk_control(self):
-        queue_head = self._block('id="queue-panel"', 'id="queue" class')
-        self.assertIn('id="queue-clear-reviews"', queue_head)
-        self.assertIn("review-clear", queue_head)
-        self.assertIn("hidden", queue_head)
-        section = self._block("function renderReviewSection", "function renderHistory")
-        self.assertIn("reviewClearButton(rows.map((m) => m.id))", section)
-        bulk = self._block("function reviewClearButton", "function qcount")
-        self.assertNotIn("window.confirm(", bulk)
-        self.assertIn('"/review", {}', bulk)
-        self.assertIn("encodeURIComponent(id)", bulk)
+        panel_dir = PANEL_QUEUE.parent
+        panel_shell = (panel_dir / "index.html").read_text(encoding="utf-8")
+        panel_css = (panel_dir / "panel.css").read_text(encoding="utf-8")
+        panel_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        legacy_style = self.html[self.html.index("<style>") + len("<style>"):
+                                 self.html.index("</style>")]
+        # Clear reviews moved to the Interact Review tab: the Queue head has
+        # no icon button and no icon-only styles left behind.
+        for label, doc in (("legacy", self.html), ("panel", panel_shell)):
+            with self.subTest(shell=label):
+                queue_head = doc[doc.index('id="queue-panel"'):doc.index('id="queue" class')]
+                self.assertNotIn("queue-clear-reviews", queue_head)
+                self.assertNotIn("review-clear", queue_head)
+                self.assertNotIn("review-clear-icon", doc)
+                self.assertNotIn("<svg", queue_head)
+        # Both styles carry the same Queue head layout: title left, legend on
+        # its own full-width row; no queue-head icon control rules remain.
+        for label, source in (("legacy", legacy_style), ("panel.css", panel_css)):
+            with self.subTest(style=label):
+                css = re.sub(r"\s+", " ", source)
+                self.assertIn(
+                    "#queue-panel > .panel-head { display: flex; flex-wrap: wrap; "
+                    "align-items: center; gap: 0 6px; min-width: 0; }", css)
+                self.assertIn(
+                    "#queue-panel > .panel-head h2 { margin: 0; flex: 1 1 auto; "
+                    "min-width: 0; }", css)
+                self.assertIn(
+                    ".review-head .review-clear { margin-left: auto; flex: none; "
+                    "white-space: nowrap; align-self: center; }", css)
+                self.assertIn(".q-legend { display: flex; flex-wrap: wrap;", css)
+                self.assertIn("flex: 1 0 100%;", css)
+                self.assertNotIn(".panel-head .review-clear", css)
+                self.assertNotIn("review-clear-icon", css)
+        # renderQueue no longer wires a panel-head bulk control.
+        for label, text in (("legacy", self.html), ("panel-queue.js", panel_js)):
+            with self.subTest(js=label):
+                render = text[text.index("function renderQueue"):
+                              text.index("async function loadQueue")]
+                self.assertNotIn("queue-clear-reviews", render)
+                self.assertNotIn("clearBtn", render)
+                self.assertNotIn("clearIds", render)
+                self.assertNotIn("The panel-head bulk control", render)
+        # Interact's Review header owns the shared text Clear button.
+        self.assertIn("reviewClearButton(rows.map((m) => m.id))", panel_js)
+        self.assertIn("reviewClearButton(rows.map((m) => m.id))", self.html)
+        for label, text in (("legacy", self.html), ("panel-queue.js", panel_js)):
+            with self.subTest(helper=label):
+                helper = text[text.index("function reviewClearButton"):
+                              text.index("async function clearReviews")]
+                # Same inline check icon as Done plus the visible "All" label;
+                # no "Clear reviews" text remains on the control.
+                self.assertIn('btn.className = "q-done review-clear q-ack";', helper)
+                self.assertIn(
+                    "btn.innerHTML = REVIEW_ACK_SVG + '<span class=\"q-ack-label\">All</span>';",
+                    helper)
+                self.assertIn('btn.title = "Acknowledge all " + list.length + " review rows";', helper)
+                self.assertIn('btn.setAttribute("aria-label", btn.title);', helper)
+                self.assertNotIn("Clear reviews", helper)
+                bulk = text[text.index("async function clearReviews"):
+                            text.index("// ---- Interact Review and Answer tabs")]
+                self.assertNotIn("window.confirm(", bulk)
+                self.assertNotIn("review-clear-icon", bulk)
+                # The [icon][All] markup is never rewritten to a busy label.
+                self.assertNotIn("textContent", bulk)
+                self.assertNotIn('"Clearing ', bulk)
+                self.assertIn('"/review", {}', bulk)
+                self.assertIn("encodeURIComponent(id)", bulk)
+                self.assertIn("btn.disabled = true;", bulk)
+                self.assertIn('btn.setAttribute("aria-busy", "true");', bulk)
         # Per-row Done stays exactly as it was; clearing never replaces it.
         self.assertIn("reviewDoneButton", self.html)
         self.assertIn("meta.append(reviewDoneButton(m.id))", self.html)
@@ -6107,19 +8178,21 @@ console.log(JSON.stringify(out));
             "const loadQueue = async () => { refreshed += 1; };\n"
             "const loadOverview = () => { refreshed += 1; };\n"
             "const loadHistory = () => { refreshed += 1; };\n"
-            "const document = { createElement: () => ({ setAttribute() {},"
-            " removeAttribute() {} }) };\n"
+            "const document = { createElement: () => ({ className: '',"
+            " innerHTML: '', attrs: {}, setAttribute() {}, removeAttribute() {} }) };\n"
             "(async () => {\n"
-            "  const btn = reviewClearButton(['a', 'b'], 'Clear reviews');\n"
+            "  const btn = reviewClearButton(['a', 'b']);\n"
+            "  const icon = btn.innerHTML;\n"
             "  await btn.onclick({});\n"
             "  const afterFirst = posted.length;\n"
-            "  const empty = reviewClearButton([], 'Clear reviews');\n"
+            "  const empty = reviewClearButton([]);\n"
             "  await empty.onclick({});\n"
             "  console.log(JSON.stringify({ confirmed, afterFirst, posted, refreshed,\n"
-            "    text: btn.textContent, disabled: btn.disabled }));\n"
+            "    cls: btn.className, icon: icon, html: btn.innerHTML, disabled: btn.disabled }));\n"
             "})();\n"
         )
-        out = self._dock_js("// Bulk acknowledgement", "function qcount", "", body)
+        prelude = self._block("const REVIEW_ACK_SVG", "function reviewDoneButton")
+        out = self._dock_js("// Bulk acknowledgement", "function qcount", prelude, body)
         report = json.loads(out)
         self.assertEqual(report["confirmed"], 0)  # no dialog on click
         self.assertEqual(report["afterFirst"], 2)  # one click clears the whole set
@@ -6127,8 +8200,166 @@ console.log(JSON.stringify(out));
             "/api/messages/a/review", "/api/messages/b/review",
         ])
         self.assertEqual(report["refreshed"], 3)
-        self.assertEqual(report["text"], "Clear reviews")
+        # Icon + visible "All" label, byte-identical before and after clearing.
+        self.assertEqual(report["cls"], "q-done review-clear q-ack")
+        self.assertIn("<svg", report["icon"])
+        self.assertIn('class="q-ack-icon"', report["icon"])
+        self.assertIn(">All</span>", report["icon"])
+        self.assertEqual(report["html"], report["icon"])
         self.assertFalse(report["disabled"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise bulk review clearing")
+    def test_clear_reviews_button_stays_busy_while_clearing(self):
+        body = (
+            "const posted = []; let refreshed = 0;\n"
+            "let release; const gate = new Promise((r) => { release = r; });\n"
+            "const post = async (url) => { posted.push(url); await gate; };\n"
+            "const loadQueue = async () => { refreshed += 1; };\n"
+            "const loadOverview = async () => { refreshed += 1; };\n"
+            "const loadHistory = async () => { refreshed += 1; };\n"
+            "const attrs = {};\n"
+            "const btn = {\n"
+            "  disabled: false, textContent: \"All\",\n"
+            "  title: \"Acknowledge all 2 review rows\",\n"
+            "  setAttribute(k, v) { attrs[k] = String(v); },\n"
+            "  removeAttribute(k) { delete attrs[k]; }\n"
+            "};\n"
+            "(async () => {\n"
+            "  const pending = clearReviews([\"a\", \"b\"], btn, {});\n"
+            "  const inFlight = { disabled: btn.disabled,\n"
+            "    busy: attrs[\"aria-busy\"] || \"\", title: btn.title,\n"
+            "    text: btn.textContent };\n"
+            "  release();\n"
+            "  await pending;\n"
+            "  const done = { disabled: btn.disabled,\n"
+            "    busy: attrs[\"aria-busy\"] || \"\", title: btn.title,\n"
+            "    text: btn.textContent };\n"
+            "  console.log(JSON.stringify({ inFlight, done, posted, refreshed }));\n"
+            "})();\n"
+        )
+        out = self._dock_js("// Bulk acknowledgement", "function qcount", "", body)
+        report = json.loads(out)
+        self.assertTrue(report["inFlight"]["disabled"])
+        self.assertEqual(report["inFlight"]["busy"], "true")
+        # The [icon][All] label stays put while busy; state is disabled + aria-busy.
+        self.assertEqual(report["inFlight"]["text"], "All")
+        self.assertEqual(report["inFlight"]["title"],
+                         "Acknowledge all 2 review rows")
+        self.assertEqual(report["posted"], [
+            "/api/messages/a/review", "/api/messages/b/review",
+        ])
+        self.assertEqual(report["refreshed"], 3)
+        self.assertFalse(report["done"]["disabled"])
+        self.assertEqual(report["done"]["busy"], "")
+        self.assertEqual(report["done"]["text"], "All")
+        self.assertEqual(report["done"]["title"],
+                         "Acknowledge all 2 review rows")
+
+    @unittest.skipUnless(NODE, "node is required to exercise review controls")
+    def test_review_done_is_icon_only_and_acknowledges_once_without_toggling(self):
+        # Per-row Done is an inline check icon (no visible "Done" text) with an
+        # accessible name; one click = one POST, propagation stops so the row
+        # does not expand, and aria-busy keeps the glyph while in flight. The
+        # bulk control reuses the same icon plus the visible label "All".
+        panel_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        prelude = r"""
+function makeEl(tag) {
+  const el = { tag: tag, className: "", textContent: "", title: "",
+    hidden: false, disabled: false, type: "", attrs: {}, children: [],
+    parent: null, innerHTML: "", onclick: null };
+  el.classList = { contains: (c) => String(el.className || "").split(/\s+/).includes(c) };
+  el.setAttribute = (k, v) => { el.attrs[k] = String(v); };
+  el.removeAttribute = (k) => { delete el.attrs[k]; };
+  el.append = (...els) => { els.forEach((c) => { c.parent = el; el.children.push(c); }); };
+  el.appendChild = (c) => { c.parent = el; el.children.push(c); return c; };
+  return el;
+}
+const document = { createElement: (tag) => makeEl(tag) };
+const posted = [];
+let gate = null;
+const post = async (url) => { posted.push(url); if (gate) await gate; };
+const loadQueue = async () => {};
+const loadOverview = () => {};
+const loadHistory = async () => {};
+const state = {};
+"""
+        body = r"""
+(async () => {
+  let stopped = false;
+  let release; gate = new Promise((r) => { release = r; });
+  const done = reviewDoneButton("m1");
+  done.onclick({ stopPropagation() { stopped = true; } });
+  const donePosted = posted.slice();
+  const busy = { disabled: done.disabled, busy: done.attrs["aria-busy"],
+    text: done.textContent, html: done.innerHTML, cls: done.className,
+    title: done.title, label: done.attrs["aria-label"], icon: REVIEW_ACK_SVG };
+  release();
+  await new Promise((r) => setTimeout(r, 0));
+  gate = null;
+  const all = reviewClearButton(["m1", "m2"]);
+  const allIcon = { cls: all.className, html: all.innerHTML,
+    title: all.title, label: all.attrs["aria-label"], icon: REVIEW_ACK_SVG };
+  let releaseAll; gate = new Promise((r) => { releaseAll = r; });
+  const pending = clearReviews(["m1", "m2"], all, { stopPropagation() {} });
+  const allBusy = { disabled: all.disabled, busy: all.attrs["aria-busy"],
+    html: all.innerHTML, title: all.title };
+  releaseAll();
+  await pending;
+  const allDone = { disabled: all.disabled, busy: all.attrs["aria-busy"] || "",
+    html: all.innerHTML, title: all.title };
+  console.log(JSON.stringify({ stopped: stopped, donePosted: donePosted,
+    posted: posted, busy: busy, allIcon: allIcon, allBusy: allBusy, allDone: allDone }));
+})();
+"""
+
+        def slice_fn(src, start, end):
+            at = src.index(start)
+            return src[at:src.index(end, at)]
+
+        for label, src in (("legacy", self.html), ("split", panel_js)):
+            with self.subTest(source=label):
+                code = (
+                    slice_fn(src, "const REVIEW_ACK_SVG", "function detailReviewDoneButton") + "\n" +
+                    slice_fn(src, "async function markReviewed",
+                             "// ---- Interact Review and Answer tabs") + "\n"
+                )
+                out = subprocess.run([NODE, "-"], input=prelude + code + "\n" + body,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                self.assertTrue(report["stopped"])
+                self.assertEqual(report["donePosted"], ["/api/messages/m1/review"])
+                self.assertEqual(report["posted"], [
+                    "/api/messages/m1/review",
+                    "/api/messages/m1/review", "/api/messages/m2/review",
+                ])
+                busy = report["busy"]
+                self.assertEqual(busy["cls"], "q-done q-ack")
+                self.assertTrue(busy["disabled"])
+                self.assertEqual(busy["busy"], "true")
+                self.assertEqual(busy["text"], "")
+                self.assertEqual(busy["html"], busy["icon"])
+                self.assertIn('<svg class="q-ack-icon"', busy["html"])
+                self.assertNotIn(">Done<", busy["html"])
+                self.assertEqual(busy["title"], "Acknowledge this review")
+                self.assertEqual(busy["label"], "Mark m1 reviewed")
+                all_icon = report["allIcon"]
+                self.assertEqual(all_icon["cls"], "q-done review-clear q-ack")
+                self.assertEqual(
+                    all_icon["html"],
+                    all_icon["icon"] + '<span class="q-ack-label">All</span>')
+                self.assertEqual(all_icon["title"], "Acknowledge all 2 review rows")
+                self.assertEqual(all_icon["label"], "Acknowledge all 2 review rows")
+                self.assertTrue(report["allBusy"]["disabled"])
+                self.assertEqual(report["allBusy"]["busy"], "true")
+                self.assertEqual(report["allBusy"]["html"], all_icon["html"])
+                self.assertEqual(report["allBusy"]["title"],
+                                 "Acknowledge all 2 review rows")
+                self.assertFalse(report["allDone"]["disabled"])
+                self.assertEqual(report["allDone"]["busy"], "")
+                self.assertEqual(report["allDone"]["html"], all_icon["html"])
+                self.assertEqual(report["allDone"]["title"],
+                                 "Acknowledge all 2 review rows")
 
     def test_done_view_and_filter_exclude_user_review(self):
         history = self._block("// --8<-- history:pure", "// --8<-- end history:pure")
@@ -6152,14 +8383,395 @@ console.log(JSON.stringify(out));
             "console.log(JSON.stringify(reviewRows(raw).map((r) => [r.id, r.agent, r.subject])));\n"
         )
         out = self._dock_js("// --8<-- user-review:pure", "// --8<-- end user-review", "", body)
-        self.assertEqual(json.loads(out), [["msg_1", "ops", "A"], ["msg_3", "pm", "msg_3"]])
+        # Dated reviews sort newest first; the undated row goes last.
+        self.assertEqual(json.loads(out), [["msg_3", "pm", "msg_3"], ["msg_1", "ops", "A"]])
+
+    @unittest.skipUnless(NODE, "node is required to render review rows")
+    def test_review_pane_renders_newest_first_from_unsorted_queue_payload(self):
+        # Human request 2027-01-01: Interact Review items must be sorted newest
+        # at the top. The /api/queue payload arrives in agent/item order, so the
+        # review block sorts by created_at descending, puts missing/unparseable
+        # stamps last, and tie-breaks equal stamps by id descending.
+        raw = (
+            '{ agents: ['
+            '  { name: "ops", items: ['
+            '    { id: "msg_old", subject: "Old", state: "user_review",'
+            '      created_at: "2026-12-20T00:00:00Z" },'
+            '    { id: "msg_no_date", subject: "No date", state: "user_review" },'
+            '    { id: "msg_tie_a", subject: "Tie A", state: "user_review",'
+            '      created_at: "2026-12-24T00:00:00Z" } ] },'
+            '  { name: "pm", items: ['
+            '    { id: "msg_new", subject: "Newest", state: "user_review",'
+            '      created_at: "2026-12-28T00:00:00Z" },'
+            '    { id: "msg_bad_date", subject: "Bad date", state: "user_review",'
+            '      created_at: "not-a-date" },'
+            '    { id: "msg_tie_b", subject: "Tie B", state: "user_review",'
+            '      created_at: "2026-12-24T00:00:00Z" } ] } ] }'
+        )
+        prelude = r"""
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "",
+    innerHTML: "", hidden: false, children: [], attrs: {},
+    classList: { add() {}, remove() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; } };
+}
+const document = { createElement: (tag) => makeEl(tag) };
+const nodes = { "#review-pane-list": makeEl("div"), "#review-empty": makeEl("div") };
+const $ = (sel) => nodes[sel] || null;
+const openMessage = () => {};
+const stampAgo = (el, iso, suffix) => { el.textContent = (iso || "") + (suffix || ""); };
+const reviewClearButton = () => makeEl("button");
+const reviewDoneButton = () => makeEl("button");
+const state = { queueRaw: RAW };
+""".replace("RAW", raw)
+        body = r"""
+renderReviewPane();
+const box = nodes["#review-pane-list"];
+const list = box.children[1];
+const ids = list.children.map((li) =>
+  li.children[0].attrs["aria-controls"].replace("review-summary-", ""));
+console.log(JSON.stringify({ ids: ids, hidden: box.hidden,
+  emptyHidden: nodes["#review-empty"].hidden }));
+"""
+        panel_dir = INDEX.parent / "panel"
+        panel_queue = (panel_dir / "panel-queue.js").read_text(encoding="utf-8")
+
+        def slice_fn(src, start, end):
+            at = src.index(start)
+            return src[at:src.index(end, at)]
+
+        cases = {
+            "legacy": self.html,
+            "split": panel_queue,
+        }
+        for label, queue_src in cases.items():
+            with self.subTest(source=label):
+                review_rows = slice_fn(queue_src, "// --8<-- user-review:pure",
+                                       "// --8<-- end user-review")
+                compose = slice_fn(queue_src, "function composeReviewList",
+                                   "function composeAnswerList")
+                helpers = slice_fn(queue_src, "// --8<-- review-expand:pure",
+                                   "// --8<-- end review-expand:pure")
+                pane = slice_fn(queue_src, "function renderReviewPane",
+                                "function renderAnswerPane")
+                out = subprocess.run(
+                    [NODE, "-"],
+                    input=(prelude + "\n" + review_rows + "\n" + compose + "\n" +
+                           helpers + "\n" + pane + "\n" + body),
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                self.assertEqual(report["ids"], [
+                    "msg_new", "msg_tie_b", "msg_tie_a", "msg_old",
+                    "msg_no_date", "msg_bad_date",
+                ])
+                self.assertFalse(report["hidden"])
+                self.assertTrue(report["emptyHidden"])
+
+    @unittest.skipUnless(NODE, "node is required to render review rows")
+    def test_interact_review_rows_show_project_chip_like_done_rows(self):
+        # Human report 2026-12-28: user_review rows were missing the project
+        # chip that done rows already render. The Interact Review tab is the
+        # single home for pending reviews now; the redundant user_review badge
+        # was dropped (2027-01-01), so meta order is agent, project, time.
+        prelude = r"""
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "",
+    innerHTML: "", hidden: false, children: [], attrs: {},
+    classList: { add() {}, remove() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; } };
+}
+const document = { createElement: (tag) => makeEl(tag) };
+const nodes = { "#review-pane-list": makeEl("div"), "#review-empty": makeEl("div") };
+const $ = (sel) => nodes[sel] || null;
+const openMessage = () => {};
+const stampAgo = (el, iso, suffix) => { el.textContent = (iso || "") + (suffix || ""); };
+const reviewClearButton = () => makeEl("button");
+const reviewDoneButton = () => makeEl("button");
+const composeReviewList = () => [
+  { id: "m1", subject: "Tagged review", agent: "ops", project: "agents",
+    created_at: "2026-12-28T00:00:00Z" },
+  { id: "m2", subject: "Untagged review", agent: "pm",
+    created_at: "2026-12-28T00:00:00Z" } ];
+"""
+        body = r"""
+renderReviewPane();
+const box = nodes["#review-pane-list"];
+const metas = box.children[1].children.map((li) =>
+  li.children[1].children.filter((el) => el.tag !== "button")
+    .map((el) => el.textContent));
+const badges = box.children[1].children.map((li) =>
+  li.children[1].children.filter((el) =>
+    String(el.className || "").split(/\s+/).includes("badge")).length);
+const head = box.children[0];
+const headHint = head.children.filter((el) =>
+  String(el.className || "").split(/\s+/).includes("dim")).length;
+console.log(JSON.stringify({ metas: metas, badges: badges, headText: head.textContent,
+  headHint: headHint, hidden: box.hidden,
+  emptyHidden: nodes["#review-empty"].hidden }));
+"""
+        panel_dir = INDEX.parent / "panel"
+        panel_queue = (panel_dir / "panel-queue.js").read_text(encoding="utf-8")
+
+        def slice_fn(src, start, end):
+            at = src.index(start)
+            return src[at:src.index(end, at)]
+
+        cases = {
+            "legacy": self.html,
+            "split": panel_queue,
+        }
+        for label, queue_src in cases.items():
+            with self.subTest(source=label):
+                helpers = slice_fn(queue_src, "// --8<-- review-expand:pure",
+                                   "// --8<-- end review-expand:pure")
+                pane = slice_fn(queue_src, "function renderReviewPane",
+                                "function renderAnswerPane")
+                out = subprocess.run(
+                    [NODE, "-"],
+                    input=prelude + "\n" + helpers + "\n" + pane + "\n" + body,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                self.assertEqual(report["metas"], [
+                    ["→ ops", "agents", "2026-12-28T00:00:00Z ago"],
+                    ["→ pm", "2026-12-28T00:00:00Z ago"],
+                ])
+                self.assertEqual(report["badges"], [0, 0])
+                self.assertEqual(report["headText"], "Review")
+                self.assertEqual(report["headHint"], 0)
+                self.assertFalse(report["hidden"])
+                self.assertTrue(report["emptyHidden"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise review expansion")
+    def test_review_row_expansion_fetches_latest_summary_lazily_and_prunes(self):
+        panel_js = PANEL_QUEUE.read_text(encoding="utf-8")
+
+        def slice_fn(src, start, end):
+            at = src.index(start)
+            return src[at:src.index(end, at)]
+
+        review_rows = slice_fn(panel_js, "// --8<-- user-review:pure",
+                               "// --8<-- end user-review")
+        compose = slice_fn(panel_js, "function composeReviewList",
+                           "function composeAnswerList")
+        helpers = slice_fn(panel_js, "// --8<-- review-expand:pure",
+                           "// --8<-- end review-expand:pure")
+        pane = slice_fn(panel_js, "function renderReviewPane",
+                        "function renderAnswerPane")
+        prelude = r"""
+const matches = (el, sel) => sel.startsWith(".")
+  ? String(el.className || "").split(/\s+/).includes(sel.slice(1))
+  : el.tag === sel;
+function makeEl(tag) {
+  const el = {
+    tag: tag, className: "", textContent: "", title: "", hidden: false,
+    id: "", type: "", attrs: {}, children: [], parent: null, onclick: null,
+    _html: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { els.forEach((c) => { c.parent = this; this.children.push(c); }); },
+    appendChild(c) { c.parent = this; this.children.push(c); return c; },
+    closest(sel) {
+      let cur = this;
+      while (cur) { if (matches(cur, sel)) return cur; cur = cur.parent; }
+      return null;
+    },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return el._html; },
+    set(v) { el._html = String(v); if (!el._html) el.children = []; },
+  });
+  return el;
+}
+const nodes = {};
+const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));
+const document = { createElement: (tag) => makeEl(tag) };
+const state = { queueRaw: null };
+const calls = [], pending = [], posted = [];
+const api = (path) => {
+  calls.push(path);
+  return new Promise((resolve, reject) => { pending.push({ path, resolve, reject }); });
+};
+const post = (path) => { posted.push(path); return Promise.resolve({}); };
+const escHtml = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (ch) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+const stampAgo = (el, iso, suffix) => { el.textContent = (iso || "") + (suffix || ""); };
+const reviewClearButton = () => makeEl("button");
+const reviewDoneButton = (id) => {
+  const b = makeEl("button"); b.className = "q-done q-ack"; return b;
+};
+"""
+        body = r"""
+(async () => {
+  const rowsOf = () => nodes["#review-pane-list"].children[1].children;
+  const toggleOf = (row) => row.children.find((c) => String(c.className).includes("review-toggle"));
+  const sectionOf = (row) => row.children.find((c) => String(c.className).includes("review-summary"));
+  const doneOf = (row) => row.children[1].children.find((c) => String(c.className).includes("q-done"));
+  const summaryText = (section) => section._html ||
+    section.children.map((c) => c.textContent).join(" ");
+  const click = (el) => {
+    let stopped = false;
+    const ev = { target: el, stopPropagation() { stopped = true; } };
+    let cur = el;
+    while (cur && !stopped) {
+      if (typeof cur.onclick === "function") cur.onclick(ev);
+      cur = cur.parent;
+    }
+  };
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const raw = { agents: [{ name: "ops", items: [
+    { id: "m1", subject: "Review one", state: "user_review" },
+    { id: "m2", subject: "Review two", state: "user_review" } ] }] };
+  state.queueRaw = raw;
+  renderReviewPane();
+  const initial = { calls: calls.slice(), rows: rowsOf().length };
+  const row0 = rowsOf()[0], row1 = rowsOf()[1];
+  const toggle0 = toggleOf(row0), section0 = sectionOf(row0);
+  const rowFlags = {
+    tag: toggle0.tag, expanded: toggle0.attrs["aria-expanded"],
+    controls: toggle0.attrs["aria-controls"], sectionId: section0.id,
+    role: section0.attrs.role, labelled: section0.attrs["aria-labelledby"],
+    hidden: section0.hidden,
+  };
+  click(toggle0);
+  const expanded = {
+    expanded: toggle0.attrs["aria-expanded"], hidden: section0.hidden,
+    label: toggle0.attrs["aria-label"], loading: summaryText(section0),
+    calls: calls.slice(),
+  };
+  pending[0].resolve({ runs: [
+    { id: "r1", result: { summary: "OLD SUMMARY" } },
+    { id: "r2", result: { summary: "## Final\n\nLine <script>alert(1)</script> & <img src=x onerror=1>" } },
+  ] });
+  await flush();
+  const rendered = summaryText(section0);
+  click(toggle0);
+  const collapsed = { expanded: toggle0.attrs["aria-expanded"], hidden: section0.hidden };
+  click(toggle0);
+  const recached = { expanded: toggle0.attrs["aria-expanded"], calls: calls.slice(),
+    rendered: summaryText(section0) };
+  const toggle1 = toggleOf(row1), section1 = sectionOf(row1);
+  click(toggle1);
+  pending[1].resolve({ runs: [{ result: {} }] });
+  await flush();
+  const fallback = summaryText(section1);
+  renderReviewPane();
+  const redrawn = rowsOf();
+  const survived = {
+    rows: redrawn.length,
+    firstExpanded: toggleOf(redrawn[0]).attrs["aria-expanded"],
+    secondExpanded: toggleOf(redrawn[1]).attrs["aria-expanded"],
+    firstSummary: summaryText(sectionOf(redrawn[0])),
+    calls: calls.slice(),
+  };
+  state.queueRaw = { agents: [{ name: "ops", items: [
+    { id: "m1", subject: "Review one", state: "user_review" },
+    { id: "m2", subject: "Review two", state: "user_review" },
+    { id: "m3", subject: "Review three", state: "user_review" } ] }] };
+  renderReviewPane();
+  const row3 = rowsOf()[2], toggle3 = toggleOf(row3), section3 = sectionOf(row3);
+  click(toggle3);
+  pending[2].reject(new Error("boom"));
+  await flush();
+  const errorText = summaryText(section3);
+  const retry = section3.children.find((c) => String(c.className).includes("review-summary-retry"));
+  click(retry);
+  const retryCalls = calls.slice();
+  pending[3].resolve({ runs: [{ result: { summary: "Recovered summary" } }] });
+  await flush();
+  const retried = summaryText(section3);
+  const nowRows = rowsOf();
+  click(doneOf(nowRows[0]));
+  const afterDone = {
+    firstExpanded: toggleOf(nowRows[0]).attrs["aria-expanded"],
+    posted: posted.slice(),
+  };
+  click(sectionOf(nowRows[0]));
+  const afterSectionClick = toggleOf(nowRows[0]).attrs["aria-expanded"];
+  state.queueRaw = { agents: [{ name: "ops", items: [
+    { id: "m2", subject: "Review two", state: "user_review" } ] }] };
+  renderReviewPane();
+  const pruned = { expanded: Object.keys(reviewExpanded).sort(),
+    cached: Object.keys(reviewSummaryCache).sort() };
+  state.queueRaw = raw;
+  renderReviewPane();
+  const readded = rowsOf()[0];
+  const reAdd = { expanded: toggleOf(readded).attrs["aria-expanded"],
+    hidden: sectionOf(readded).hidden };
+  click(toggleOf(readded));
+  const reFetched = calls.slice();
+  pending[4].resolve({ runs: [{ result: { summary: "Fresh" } }] });
+  await flush();
+  console.log(JSON.stringify({
+    initial, rowFlags, expanded, rendered, collapsed, recached, fallback, survived,
+    errorText, retryCalls, retried, afterDone, afterSectionClick, pruned, reAdd,
+    reFetched, posted, state: raw.agents[0].items.map((m) => m.state),
+    toggleTag: toggleOf(readded).tag,
+  }));
+})();
+"""
+        source = review_rows + "\n" + compose + "\n" + helpers + "\n" + pane + "\n"
+        out = subprocess.run([NODE, "-"], input=prelude + "\n" + source + "\n" + body,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        report = json.loads(out.stdout)
+        self.assertEqual(report["initial"], {"calls": [], "rows": 2})
+        self.assertEqual(report["rowFlags"], {
+            "tag": "button", "expanded": "false", "controls": "review-summary-m1",
+            "sectionId": "review-summary-m1", "role": "region",
+            "labelled": "review-toggle-m1", "hidden": True,
+        })
+        self.assertEqual(report["expanded"]["expanded"], "true")
+        self.assertFalse(report["expanded"]["hidden"])
+        self.assertEqual(report["expanded"]["loading"], "Loading summary…")
+        self.assertEqual(report["expanded"]["calls"], ["/api/messages/m1"])
+        self.assertIn("## Final", report["rendered"])
+        self.assertIn("<br><br>", report["rendered"])
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", report["rendered"])
+        self.assertIn("&amp;", report["rendered"])
+        self.assertNotIn("<script>", report["rendered"])
+        self.assertNotIn("OLD SUMMARY", report["rendered"])
+        self.assertEqual(report["collapsed"], {"expanded": "false", "hidden": True})
+        self.assertEqual(report["recached"]["expanded"], "true")
+        self.assertEqual(report["recached"]["calls"], ["/api/messages/m1"])
+        self.assertIn("&lt;script&gt;", report["recached"]["rendered"])
+        self.assertIn("No summary recorded for this review", report["fallback"])
+        self.assertEqual(report["survived"]["rows"], 2)
+        self.assertEqual(report["survived"]["firstExpanded"], "true")
+        self.assertEqual(report["survived"]["secondExpanded"], "true")
+        self.assertIn("&lt;script&gt;", report["survived"]["firstSummary"])
+        self.assertEqual(report["survived"]["calls"],
+                         ["/api/messages/m1", "/api/messages/m2"])
+        self.assertIn("Could not load summary: boom", report["errorText"])
+        self.assertEqual(report["retryCalls"], [
+            "/api/messages/m1", "/api/messages/m2",
+            "/api/messages/m3", "/api/messages/m3",
+        ])
+        self.assertIn("Recovered summary", report["retried"])
+        self.assertEqual(report["afterDone"], {"firstExpanded": "true", "posted": []})
+        self.assertEqual(report["afterSectionClick"], "true")
+        self.assertEqual(report["pruned"], {"expanded": ["m2"], "cached": ["m2"]})
+        self.assertEqual(report["reAdd"], {"expanded": "false", "hidden": True})
+        self.assertEqual(report["reFetched"], [
+            "/api/messages/m1", "/api/messages/m2",
+            "/api/messages/m3", "/api/messages/m3",
+            "/api/messages/m1",
+        ])
+        self.assertEqual(report["posted"], [])
+        self.assertEqual(report["state"], ["user_review", "user_review"])
+        self.assertEqual(report["toggleTag"], "button")
 
     # ---- artifacts panel (ARTIFACT-WORKFLOW-PLAN.md §7) -----------------
 
     def test_artifacts_panel_matches_the_frozen_contract(self):
         self.assertIn('"follow", "agents", "queue",', self.html)
-        self.assertIn('"prs", "projects", "metrics", "history",', self.html)
-        panel = self._block('id="artifacts-panel"', 'id="projects-panel"')
+        self.assertIn('"prs", "metrics", "history",', self.html)
+        panel = self._block('id="artifacts-panel"', 'id="metrics-panel"')
         self.assertIn('data-panel="artifacts"', panel)
         self.assertIn('id="artifacts" class="panel-body"', panel)
         self.assertIn("No artifacts yet — email ", self.html)
@@ -6317,7 +8929,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["countLabel"], "2")
 
     def test_artifacts_panel_has_inbox_archive_tabs_and_view_controls(self):
-        panel = self._block('id="artifacts-panel"', 'id="projects-panel"')
+        panel = self._block('id="artifacts-panel"', 'id="metrics-panel"')
         # Exactly two tabs, real ARIA tab semantics over one tabpanel.
         self.assertEqual(panel.count('role="tab"'), 2)
         self.assertIn('id="art-tabs" role="tablist"', panel)
@@ -6429,7 +9041,7 @@ console.log(JSON.stringify(out));
 
     @unittest.skipUnless(NODE, "node is required to exercise artifact helpers")
     def test_prs_panel_registers_dock_tabs_and_polling(self):
-        panel = self._block('id="prs-panel"', 'id="projects-panel"')
+        panel = self._block('id="prs-panel"', 'id="metrics-panel"')
         self.assertIn('data-panel="prs" data-name="PRs"', panel)
         self.assertIn('id="pr-tabs" role="tablist" aria-label="Project pull requests"', panel)
         self.assertIn('id="prs" class="panel-body" role="tabpanel"', panel)
@@ -6619,6 +9231,790 @@ console.log(JSON.stringify(out));
         self.assertEqual(report["view"], "list")
         self.assertEqual(report["countLabel"], "2")
 
+    @unittest.skipUnless(NODE, "node is required to exercise artifact rendering")
+    def test_artifact_raster_images_fall_back_to_download_bytes(self):
+        # Thumbnail route serves originals only under 2MB; a larger PNG 404s
+        # there, so the preview must fall back to the download route (the
+        # original bytes) instead of dropping to a glyph. SVG stays a glyph.
+        body = (
+            "const item = (mime, thumb) => ({ id: 'art-20261227-d84ab8',\n"
+            "  mime: mime, thumbnail_url: thumb });\n"
+            "const out = {\n"
+            "  png: artifactPreviewSources(item('image/png',\n"
+            "    '/api/artifacts/art-20261227-d84ab8/thumbnail')),\n"
+            "  noThumb: artifactPreviewSources(item('image/png', '')),\n"
+            "  jpeg: artifactPreviewSources(item('image/jpeg', 'https://evil/x.jpg')),\n"
+            "  gif: artifactPreviewSources(item('image/gif', '')),\n"
+            "  webp: artifactPreviewSources(item('image/webp', '')),\n"
+            "  svg: artifactPreviewSources(item('image/svg+xml',\n"
+            "    '/api/artifacts/art-20261227-d84ab8/thumbnail')),\n"
+            "  pdf: artifactPreviewSources(item('application/pdf', ''))\n"
+            "};\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        out = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                       "// --8<-- end artifacts:pure",
+                                       "const TOKEN = '';\n", body))
+        dl = "/api/artifacts/art-20261227-d84ab8/download"
+        self.assertEqual(out["png"],
+                         {"src": "/api/artifacts/art-20261227-d84ab8/thumbnail",
+                          "fallback": dl})
+        for name in ("noThumb", "jpeg", "gif", "webp"):
+            self.assertEqual(out[name], {"src": dl, "fallback": ""}, name)
+        self.assertEqual(out["svg"], {"src": "", "fallback": ""})
+        self.assertEqual(out["pdf"], {"src": "", "fallback": ""})
+
+        prelude = (
+            "const TOKEN = '';\n"
+            "class El { constructor(tag) { this.tag = tag; this.children = [];\n"
+            "  this.className = ''; this.textContent = ''; this.attrs = {}; this.listeners = {};\n"
+            "  this.classList = { add: () => {}, remove: () => {}, contains: () => false }; }\n"
+            "  append(...n) { n.forEach((x) => { if (x && typeof x === 'object') x.parent = this;\n"
+            "    this.children.push(x); }); }\n"
+            "  remove() { if (this.parent) this.parent.children =\n"
+            "    this.parent.children.filter((c) => c !== this); }\n"
+            "  setAttribute(k, v) { this.attrs[k] = v; }\n"
+            "  addEventListener(type, fn) {\n"
+            "    (this.listeners[type] = this.listeners[type] || []).push(fn); }\n"
+            "  fire(type) { (this.listeners[type] || []).forEach((fn) => fn({ type: type })); }\n"
+            "  get flat() { return [this].concat(this.children.flatMap((c) =>\n"
+            "    c.flat ? c.flat : [c])); } }\n"
+            "const document = { createElement: (t) => new El(t),\n"
+            "  createTextNode: (t) => ({ text: String(t) }) };\n"
+        )
+        body_js = (
+            "const big = { id: 'art-20261227-d84ab8', mime: 'image/png', type: 'image',\n"
+            "  title: 'Big PNG',\n"
+            "  thumbnail_url: '/api/artifacts/art-20261227-d84ab8/thumbnail' };\n"
+            "const box = artifactPreview(big, false);\n"
+            "const first = { src: box.children[0].src, tag: box.children[0].tag,\n"
+            "  glyph: box.flat.filter((n) => n.className === 'art-glyph').length };\n"
+            "box.children[0].fire('error');\n"
+            "const fallback = { src: box.children[0].src,\n"
+            "  glyph: box.flat.filter((n) => n.className === 'art-glyph').length };\n"
+            "box.children[0].fire('error');\n"
+            "const dead = { tags: box.children.map((c) => c.tag || c.className),\n"
+            "  glyph: box.flat.filter((n) => n.className === 'art-glyph').length };\n"
+            "const svg = artifactPreview({ id: 'art-20261227-d84ab8',\n"
+            "  mime: 'image/svg+xml', type: 'image',\n"
+            "  thumbnail_url: '/api/artifacts/art-20261227-d84ab8/thumbnail' }, true);\n"
+            "const svgOut = { imgs: svg.flat.filter((n) => n.tag === 'img').length,\n"
+            "  glyph: svg.flat.filter((n) => n.className === 'art-glyph').length,\n"
+            "  cls: svg.className };\n"
+            "console.log(JSON.stringify({ first, fallback, dead, svg: svgOut }));\n"
+        )
+        report = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                          "function artifactArchiveButton",
+                                          prelude, body_js))
+        self.assertEqual(report["first"],
+                         {"src": "/api/artifacts/art-20261227-d84ab8/thumbnail",
+                          "tag": "img", "glyph": 0})
+        self.assertEqual(report["fallback"], {"src": dl, "glyph": 0})
+        self.assertEqual(report["dead"], {"tags": ["span"], "glyph": 1})
+        self.assertEqual(report["svg"], {"imgs": 0, "glyph": 1,
+                                         "cls": "art-preview"})
+
+    @unittest.skipUnless(NODE, "node is required to exercise artifact helpers")
+    def test_artifact_markdown_viewer_escapes_html_and_safe_links(self):
+        body = (
+            "const src = [\n"
+            "  '# Title', '',\n"
+            "  '<script>alert(1)</script>', '',\n"
+            "  '<img src=x onerror=alert(2)>', '',\n"
+            "  '- one', '- two', '  - nested', '',\n"
+            "  '1. first', '2. second', '',\n"
+            "  '```js', 'const x = 1 < 2;', '```', '',\n"
+            "  '> quoted <b>x</b>', '',\n"
+            "  '| A | B |', '| --- | --- |', '| <i>1</i> | 2 |', '',\n"
+            "  '[ok](https://example.com/a?b=1&c=2) [mail](mailto:a@b.c) ' +\n"
+            "  '[rel](docs/guide.md) [anchor](#sec) [bad](javascript:alert) ' +\n"
+            "  '[data](data:text/html,x) [proto](//evil.example/x) ' +\n"
+            "  '[q](https://a\"onmouseover=\"alert(1)) **bold** *em* `code <x>`'\n"
+            "].join('\\n');\n"
+            "const html = artifactMarkdownHtml(src);\n"
+            "const out = { html: html,\n"
+            "  kinds: [artifactDocKind({ mime: 'text/markdown', type: 'document' }),\n"
+            "          artifactDocKind({ mime: 'text/markdown', type: 'text' }),\n"
+            "          artifactDocKind({ mime: 'application/pdf', type: 'document' }),\n"
+            "          artifactDocKind({ mime: 'image/png', type: 'image' })],\n"
+            "  hrefs: [artifactSafeHref('https://ok/x'), artifactSafeHref('mailto:a@b.c'),\n"
+            "          artifactSafeHref('./docs/a.md'), artifactSafeHref('javascript:alert(1)'),\n"
+            "          artifactSafeHref('data:text/html,x'), artifactSafeHref('//evil/x'),\n"
+            "          artifactSafeHref('https://ok/x\\n'), artifactSafeHref('')] };\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        out = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                       "// --8<-- end artifacts:pure",
+                                       "const TOKEN = '';\n", body))
+        html = out["html"]
+        self.assertIn("<h1>Title</h1>", html)
+        self.assertIn("<ul><li>one</li><li>two<ul><li>nested</li></ul></li></ul>", html)
+        self.assertIn("<ol><li>first</li><li>second</li></ol>", html)
+        self.assertIn('<pre><code class="language-js">const x = 1 &lt; 2;</code></pre>',
+                      html)
+        self.assertIn("<blockquote><p>quoted &lt;b&gt;x&lt;/b&gt;</p></blockquote>", html)
+        self.assertIn("<td>&lt;i&gt;1&lt;/i&gt;</td>", html)
+        self.assertIn("<strong>bold</strong>", html)
+        self.assertIn("<em>em</em>", html)
+        self.assertIn("<code>code &lt;x&gt;</code>", html)
+        # Raw HTML is escaped, never emitted as markup.
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertIn("&lt;img src=x onerror=alert(2)&gt;", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("<img", html)
+        self.assertNotIn("<b>", html)
+        self.assertNotIn("<i>", html)
+        # Safe schemes and relative links become anchors; unsafe ones stay text.
+        self.assertIn('href="https://example.com/a?b=1&amp;c=2"', html)
+        self.assertIn('href="mailto:a@b.c"', html)
+        self.assertIn('href="docs/guide.md"', html)
+        self.assertIn('href="#sec"', html)
+        self.assertIn('<span class="md-link-ref">bad</span>', html)
+        self.assertIn('<span class="md-link-ref">data</span>', html)
+        self.assertIn('<span class="md-link-ref">proto</span>', html)
+        self.assertNotIn("javascript:", html)
+        self.assertNotIn("data:text/html", html)
+        self.assertNotIn("//evil.example", html)
+        self.assertNotIn('onmouseover="', html)
+        self.assertEqual(out["kinds"], ["markdown", "markdown", "pdf", ""])
+        self.assertEqual(out["hrefs"],
+                         ["https://ok/x", "mailto:a@b.c", "./docs/a.md", "", "", "",
+                          "https://ok/x", ""])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the artifact dialog")
+    def test_artifact_dialog_views_markdown_and_pdf_and_cleans_up(self):
+        prelude = (
+            "const TOKEN = 'tok';\n"
+            "class El { constructor(tag) { this.tag = tag; this.children = [];\n"
+            "  this.className = ''; this.textContent = ''; this.attrs = {}; this.dataset = {};\n"
+            "  this.listeners = {}; this.isConnected = true; this._innerHTML = '';\n"
+            "  this.classList = {\n"
+            "    add: (...cs) => { cs.forEach((c) => { if (!this.classList.contains(c))\n"
+            "      this.className = (this.className + ' ' + c).trim(); }); },\n"
+            "    remove: (c) => { this.className = this.className.split(/\\s+/)\n"
+            "      .filter((x) => x !== c).join(' '); },\n"
+            "    contains: (c) => this.className.split(/\\s+/).indexOf(c) !== -1 };\n"
+            "}\n"
+            "  append(...n) { n.forEach((x) => { if (x && typeof x === 'object') {\n"
+            "    x.parent = this; x.isConnected = this.isConnected; } this.children.push(x); }); }\n"
+            "  replaceChildren(...n) { this.children.forEach((c) => { if (c && typeof c === 'object')\n"
+            "    c.isConnected = false; }); this.children = n.slice(); this._innerHTML = '';\n"
+            "    n.forEach((x) => { if (x && typeof x === 'object') { x.parent = this;\n"
+            "      x.isConnected = this.isConnected; } }); }\n"
+            "  setAttribute(k, v) { this.attrs[k] = v; }\n"
+            "  addEventListener(type, fn) {\n"
+            "    (this.listeners[type] = this.listeners[type] || []).push(fn); }\n"
+            "  fire(type) { (this.listeners[type] || []).forEach((fn) => fn({ type: type })); }\n"
+            "  focus() { this.focused = (this.focused || 0) + 1; }\n"
+            "  set innerHTML(v) { this._innerHTML = String(v); this.children = []; }\n"
+            "  get innerHTML() { return this._innerHTML; }\n"
+            "  get flat() { return [this].concat(this.children.flatMap((c) =>\n"
+            "    c.flat ? c.flat : [c])); } }\n"
+            "const document = { createElement: (t) => new El(t), activeElement: null,\n"
+            "  createTextNode: (t) => ({ text: String(t) }) };\n"
+            "const body = new El('div'); const drawer = new El('div');\n"
+            "const closeBtn = new El('button'); const artifactsBox = new El('div');\n"
+            "const $ = (sel) => (sel === '#art-drawer-body' ? body\n"
+            "  : sel === '#art-drawer' ? drawer : sel === '#art-close' ? closeBtn\n"
+            "  : sel === '#artifacts' ? artifactsBox : new El('i'));\n"
+            "const history = { replaceState() {} };\n"
+            "const location = { pathname: '/', search: '', hash: '' };\n"
+            "const headers = (extra) => Object.assign({}, TOKEN ? { 'X-Agents-Token': TOKEN } : {},\n"
+            "  extra || {});\n"
+            "const aborts = [];\n"
+            "function AbortController() { this.signal = { aborted: false };\n"
+            "  this.abort = () => { this.signal.aborted = true; aborts.push(this.signal); }; }\n"
+            "const created = []; const revoked = [];\n"
+            "const URL = {\n"
+            "  createObjectURL: (blob) => { const url = 'blob:mock-' +\n"
+            "    (created.length + 1); created.push({ url: url, blob: blob }); return url; },\n"
+            "  revokeObjectURL: (url) => { revoked.push(url); } };\n"
+            "const fetches = [];\n"
+            "function fetch(url, opts) {\n"
+            "  let resolve; let reject;\n"
+            "  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });\n"
+            "  fetches.push({ url: String(url), opts: opts || {}, resolve: resolve,\n"
+            "    reject: reject });\n"
+            "  return promise;\n"
+            "}\n"
+            "let state = { artifacts: { items: [], next: '', total: 0, loading: false,\n"
+            "  error: '', view: 'tiled', tile: 'large', tab: 'inbox',\n"
+            "  counts: { inbox: 0, archived: 0 } } };\n"
+        )
+        body_js = (
+            "const flush = () => new Promise((r) => setTimeout(r, 0));\n"
+            "(async () => {\n"
+            "  const card = new El('button'); card.isConnected = true;\n"
+            "  document.activeElement = card;\n"
+            "  const md = { id: 'art-20261227-bbbbbb', title: 'Notes <draft>',\n"
+            "    type: 'document', mime: 'text/markdown', size: 120,\n"
+            "    created_at: '2026-12-27T00:00:00Z', sha256: 'abc',\n"
+            "    thumbnail_url: '/api/artifacts/art-20261227-bbbbbb/thumbnail' };\n"
+            "  const pdf = { id: 'art-20261227-cccccc', title: 'Report',\n"
+            "    type: 'document', mime: 'application/pdf', size: 999,\n"
+            "    created_at: '2026-12-27T00:00:00Z' };\n"
+            "  const md2 = { id: 'art-20261227-dddddd', title: 'Second',\n"
+            "    type: 'text', mime: 'text/markdown', size: 10,\n"
+            "    created_at: '2026-12-27T00:00:00Z' };\n"
+            "  openArtifact(md);\n"
+            "  const mdViewer = body.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'markdown');\n"
+            "  const opened = { open: drawer.classList.contains('open'),\n"
+            "    viewerCls: mdViewer && mdViewer.className,\n"
+            "    role: mdViewer && mdViewer.attrs.role,\n"
+            "    loading: mdViewer && mdViewer.children[0].textContent,\n"
+            "    fetchUrl: fetches[0].url,\n"
+            "    token: fetches[0].opts.headers['X-Agents-Token'],\n"
+            "    download: body.children.filter((n) => n.className === 'art-download')\n"
+            "      .map((a) => a.href) };\n"
+            "  fetches[0].resolve({ ok: true, status: 200,\n"
+            "    text: () => Promise.resolve('# Hi\\n\\n<script>alert(1)</script>') });\n"
+            "  await flush(); await flush();\n"
+            "  const mdHtml = mdViewer.innerHTML;\n"
+            "  openArtifact(pdf);\n"
+            "  const stalePdf = fetches[1];\n"
+            "  openArtifact(md2);\n"
+            "  const abortedAfterSwitch = aborts.length;\n"
+            "  stalePdf.resolve({ ok: true, status: 200,\n"
+            "    blob: () => Promise.resolve({ pdf: 'stale' }) });\n"
+            "  await flush(); await flush();\n"
+            "  const staleBlobs = created.length;\n"
+            "  fetches[2].resolve({ ok: true, status: 200,\n"
+            "    text: () => Promise.resolve('## Second') });\n"
+            "  await flush(); await flush();\n"
+            "  const md2Viewer = body.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'markdown');\n"
+            "  const secondHtml = md2Viewer.innerHTML;\n"
+            "  openArtifact(pdf);\n"
+            "  fetches[3].resolve({ ok: true, status: 200,\n"
+            "    blob: () => Promise.resolve({ pdf: 'bytes' }) });\n"
+            "  await flush(); await flush();\n"
+            "  const pdfViewer = body.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'pdf');\n"
+            "  const frame = pdfViewer && pdfViewer.children.find((c) => c.tag === 'iframe');\n"
+            "  const pdfShown = { frameSrc: frame && frame.src, frameCls: frame && frame.className,\n"
+            "    frameTitle: frame && frame.title, created: created.length };\n"
+            "  closeArtifact();\n"
+            "  const closed = { open: drawer.classList.contains('open'),\n"
+            "    focused: card.focused || 0, revoked: revoked.slice(),\n"
+            "    bodyKids: body.children.length };\n"
+            "  openArtifact(pdf);\n"
+            "  fetches[4].reject(new Error('boom'));\n"
+            "  await flush(); await flush();\n"
+            "  const failedViewer = body.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'pdf');\n"
+            "  const failed = { cls: failedViewer.className,\n"
+            "    note: failedViewer.children[0].textContent,\n"
+            "    link: (failedViewer.children.find((n) => n.className === 'art-viewer-dl') || {}).href,\n"
+            "    downloads: body.children.filter((n) => n.className === 'art-download').length };\n"
+            "  closeArtifact();\n"
+            "  openArtifact(pdf);\n"
+            "  fetches[5].resolve({ ok: true, status: 200,\n"
+            "    blob: () => Promise.resolve({ pdf: 'second' }) });\n"
+            "  await flush(); await flush();\n"
+            "  const embedViewer = body.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'pdf');\n"
+            "  (embedViewer.children.find((c) => c.tag === 'iframe')).fire('error');\n"
+            "  const embedFailed = { cls: embedViewer.className,\n"
+            "    note: embedViewer.children[0].textContent };\n"
+            "  closeArtifact();\n"
+            "  const imgItem = { id: 'art-20261227-d84ab8', title: 'Big PNG',\n"
+            "    type: 'image', mime: 'image/png', size: 3000000,\n"
+            "    created_at: '2026-12-27T00:00:00Z',\n"
+            "    thumbnail_url: '/api/artifacts/art-20261227-d84ab8/thumbnail' };\n"
+            "  openArtifact(imgItem);\n"
+            "  const img = body.flat.find((n) => n.tag === 'img');\n"
+            "  const imageDetail = { src: img && img.src, previewCls: img && img.parent.className,\n"
+            "    viewer: body.flat.filter((n) => n.attrs && n.attrs['data-art-viewer']).length,\n"
+            "    fetchCount: fetches.length };\n"
+            "  img.fire('error');\n"
+            "  const imageFallback = img.src;\n"
+            "  closeArtifact();\n"
+            "  console.log(JSON.stringify({ opened: opened, mdHtml: mdHtml,\n"
+            "    abortedAfterSwitch: abortedAfterSwitch, staleBlobs: staleBlobs,\n"
+            "    secondHtml: secondHtml, pdfShown: pdfShown, closed: closed,\n"
+            "    failed: failed, embedFailed: embedFailed, imageDetail: imageDetail,\n"
+            "    imageFallback: imageFallback }));\n"
+            "})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });\n"
+        )
+        report = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                          "function artifactIdFromHash",
+                                          prelude, body_js))
+        opened = report["opened"]
+        self.assertTrue(opened["open"])
+        self.assertEqual(opened["viewerCls"], "art-viewer art-viewer-markdown markdown")
+        self.assertEqual(opened["role"], "region")
+        self.assertEqual(opened["loading"], "Loading document…")
+        self.assertEqual(opened["fetchUrl"],
+                         "/api/artifacts/art-20261227-bbbbbb/download?token=tok")
+        self.assertEqual(opened["token"], "tok")
+        self.assertIn("/api/artifacts/art-20261227-bbbbbb/download?token=tok",
+                      opened["download"])
+        self.assertIn("<h1>Hi</h1>", report["mdHtml"])
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", report["mdHtml"])
+        self.assertNotIn("<script", report["mdHtml"])
+        # Rapid switch aborts the pending PDF fetch and ignores its late blob.
+        self.assertEqual(report["abortedAfterSwitch"], 2)
+        self.assertEqual(report["staleBlobs"], 0)
+        self.assertIn("<h2>Second</h2>", report["secondHtml"])
+        # PDF embeds from a blob URL and close revokes it and restores focus.
+        self.assertEqual(report["pdfShown"],
+                         {"frameSrc": "blob:mock-1", "frameCls": "art-pdf-frame",
+                          "frameTitle": "PDF preview: Report", "created": 1})
+        self.assertEqual(report["closed"],
+                         {"open": False, "focused": 1, "revoked": ["blob:mock-1"],
+                          "bodyKids": 0})
+        self.assertIn("art-viewer-failed", report["failed"]["cls"])
+        self.assertIn("could not be loaded inline", report["failed"]["note"])
+        self.assertEqual(report["failed"]["link"],
+                         "/api/artifacts/art-20261227-cccccc/download?token=tok")
+        self.assertEqual(report["failed"]["downloads"], 1)
+        self.assertIn("art-viewer-failed", report["embedFailed"]["cls"])
+        self.assertIn("cannot be embedded", report["embedFailed"]["note"])
+        # PNG detail dialog tries the thumbnail route then falls back to bytes.
+        self.assertEqual(report["imageDetail"]["src"],
+                         "/api/artifacts/art-20261227-d84ab8/thumbnail?token=tok")
+        self.assertEqual(report["imageDetail"]["previewCls"], "art-preview")
+        self.assertEqual(report["imageDetail"]["viewer"], 0)
+        self.assertEqual(report["imageDetail"]["fetchCount"], 6)
+        self.assertEqual(report["imageFallback"],
+                         "/api/artifacts/art-20261227-d84ab8/download?token=tok")
+
+    def test_artifact_document_viewer_wiring_and_styles(self):
+        for needle in ("function artifactPreviewSources(",
+                       "function artifactDocKind(",
+                       "function artifactMarkdownHtml(",
+                       "function artifactSafeHref(",
+                       "function artifactViewerStart(",
+                       "function artifactViewerReset(",
+                       "URL.createObjectURL(",
+                       "URL.revokeObjectURL(",
+                       "artifactViewerShowFallback(",
+                       "art-viewer-dl"):
+            self.assertIn(needle, self.html)
+        open_block = self._block("function openArtifact", "function closeArtifact")
+        self.assertIn("const kind = artifactDocKind(item);", open_block)
+        self.assertIn("body.append(title, viewer);", open_block)
+        self.assertIn("body.append(title, artifactPreview(item, true));", open_block)
+        self.assertIn("if (viewer) artifactViewerStart(item, kind, viewer);", open_block)
+        close_block = self._block("function closeArtifact", "function artifactIdFromHash")
+        self.assertIn("artifactViewerReset();", close_block)
+        self.assertIn('if (artifactFocus && artifactFocus.isConnected) artifactFocus.focus();',
+                      close_block)
+        self.assertIn('if (e.key === "Escape" && drawer.classList.contains("open")) closeArtifact();',
+                      self.html)
+        css = self._block("/* Artifacts panel:", "@media (max-width: 900px)")
+        for rule in (".art-viewer {", ".art-viewer.markdown",
+                     ".art-pdf-frame {", ".art-viewer-note",
+                     ".art-viewer-failed", ".art-viewer-dl"):
+            self.assertIn(rule, css)
+        mobile = css[css.index(".art-viewer { max-height: 48dvh;"):]
+        self.assertIn(".art-pdf-frame { height: 46dvh; }", mobile)
+        self.assertIn("max-height: 48dvh", css)
+        # No external assets or scripts were introduced by the viewer.
+        self.assertNotIn("<iframe", self._block('id="art-drawer"', "</aside>"))
+
+    def test_artifact_modal_view_button_markup_wiring_and_mobile_styles(self):
+        modal = self._block('<div id="art-modal"', "</section>")
+        for needle in ('role="dialog"', 'aria-modal="true"',
+                       'aria-labelledby="art-modal-title"',
+                       'data-art-modal-close="1"', 'id="art-modal-title"',
+                       'id="art-modal-body"', 'id="art-modal-close"',
+                       'id="art-zoom-out"', 'id="art-zoom-val"',
+                       'id="art-zoom-in"', 'id="art-zoom-fit"',
+                       'id="art-modal-download"', 'download hidden'):
+            self.assertIn(needle, modal)
+        self.assertIn('id="art-zoom" role="group" aria-label="Image zoom controls" hidden',
+                      modal)
+        # The larger dialog is its own overlay, not nested in the drawer sheet.
+        self.assertNotIn("art-zoom", self._block('id="art-drawer"', "</aside>"))
+        for needle in ("function artifactDialogOpen(",
+                       "function artifactDialogClose(",
+                       "function artifactZoomSet(",
+                       "function artifactZoomBy(",
+                       "function artifactZoomFit(",
+                       "function artifactZoomBind(",
+                       "function artifactModalImage(",
+                       'artifactNode("button", "art-view-open", "View")',
+                       "view.onclick = () => artifactDialogOpen(item, view);",
+                       "artifactViewerStart(item, kind, viewer, artifactModalViewer);",
+                       "artifactZoomBind(stage);",
+                       'stage.addEventListener("wheel"',
+                       'stage.addEventListener("pointerdown"',
+                       "modalClose.onclick = artifactDialogClose;",
+                       "zoomIn.onclick = () => artifactZoomBy(1.25);",
+                       "zoomOut.onclick = () => artifactZoomBy(0.8);",
+                       "zoomFit.onclick = artifactZoomFit;",
+                       "artifactViewerReset(artifactModalViewer);"):
+            self.assertIn(needle, self.html)
+        close_block = self._block("function artifactDialogClose(", "function openArtifact(")
+        self.assertIn("if (trigger && trigger.isConnected) trigger.focus();", close_block)
+        drawer_close = self._block("function closeArtifact", "function artifactIdFromHash")
+        self.assertIn("artifactDialogClose();", drawer_close)
+        # Clicking View keeps the drawer open underneath; Escape closes the
+        # larger dialog first.
+        self.assertIn("return;", drawer_close)
+        css = self._block("/* Larger artifact dialog:", "@media (max-width: 900px)")
+        for rule in ("#art-modal {", "#art-modal.open { display: flex; }",
+                     ".art-modal-sheet {", ".art-modal-body .art-viewer {",
+                     ".art-modal-body .art-pdf-frame {",
+                     ".art-zoom-stage {",
+                     ".art-zoom-stage.zoomed { cursor: grab; }",
+                     ".art-zoom-stage.dragging { cursor: grabbing; }",
+                     ".art-view-open {", ".art-zoom-btn {",
+                     ".art-modal-dl[hidden], .art-zoom[hidden] { display: none; }"):
+            self.assertIn(rule, css)
+        for token in ("var(--panel)", "var(--line)", "var(--fg)",
+                      "var(--accent)", "var(--panel-2)"):
+            self.assertIn(token, css)
+        mobile = css[css.index("@media (max-width: 600px)"):]
+        self.assertIn(".art-modal-sheet { width: 100%; height: 100dvh; "
+                      "max-height: 100dvh;", mobile)
+        self.assertIn(".art-zoom-btn { min-width: 44px; min-height: 44px; }", mobile)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the artifact modal")
+    def test_artifact_modal_renders_documents_images_zoom_and_close(self):
+        prelude = (
+            "const TOKEN = 'tok';\n"
+            "class El {\n"
+            "  constructor(tag) { this.tag = tag; this.children = []; this.className = '';\n"
+            "    this.textContent = ''; this.attrs = {}; this.dataset = {}; this.listeners = {};\n"
+            "    this.isConnected = true; this._innerHTML = ''; this.style = {}; this.parent = null;\n"
+            "    this.scrollLeft = 0; this.scrollTop = 0;\n"
+            "    const cls = this.className;\n"
+            "    this.classList = {\n"
+            "      add: (...cs) => { cs.forEach((c) => { if (!this.classList.contains(c))\n"
+            "        this.className = (this.className + ' ' + c).trim(); }); },\n"
+            "      remove: (c) => { this.className = this.className.split(/\\s+/)\n"
+            "        .filter((x) => x !== c).join(' '); },\n"
+            "      contains: (c) => this.className.split(/\\s+/).indexOf(c) !== -1,\n"
+            "      toggle: (c, on) => { const has = this.classList.contains(c);\n"
+            "        const want = on === undefined ? !has : Boolean(on);\n"
+            "        if (want && !has) this.classList.add(c);\n"
+            "        else if (!want && has) this.classList.remove(c); return want; } };\n"
+            "  }\n"
+            "  append(...n) { n.forEach((x) => { if (x && typeof x === 'object') {\n"
+            "    x.parent = this; if (this.isConnected !== false) x.isConnected = true; }\n"
+            "    this.children.push(x); }); }\n"
+            "  appendChild(n) { this.append(n); }\n"
+            "  replaceChildren(...n) { this.children.forEach((c) => { if (c && typeof c === 'object')\n"
+            "    c.isConnected = false; }); this.children = n.slice(); this._innerHTML = '';\n"
+            "    n.forEach((x) => { if (x && typeof x === 'object') { x.parent = this;\n"
+            "      x.isConnected = this.isConnected !== false; } }); }\n"
+            "  setAttribute(k, v) { this.attrs[k] = v; }\n"
+            "  addEventListener(type, fn) {\n"
+            "    (this.listeners[type] = this.listeners[type] || []).push(fn); }\n"
+            "  fire(type, ev) { const e = ev || { type: type };\n"
+            "    (this.listeners[type] || []).forEach((fn) => fn(e)); }\n"
+            "  focus() { this.focused = (this.focused || 0) + 1; }\n"
+            "  remove() { if (this.parent) this.parent.children =\n"
+            "    this.parent.children.filter((c) => c !== this); }\n"
+            "  querySelectorAll() { return []; }\n"
+            "  set innerHTML(v) { this._innerHTML = String(v); this.children = []; }\n"
+            "  get innerHTML() { return this._innerHTML; }\n"
+            "  get flat() { return [this].concat(this.children.flatMap((c) =>\n"
+            "    c.flat ? c.flat : [c])); }\n"
+            "}\n"
+            "const document = { createElement: (t) => new El(t), activeElement: null,\n"
+            "  createTextNode: (t) => ({ text: String(t) }), querySelectorAll: () => [],\n"
+            "  addEventListener() {} };\n"
+            "const els = {};\n"
+            "const $ = (sel) => (els[sel] = els[sel] || new El('div'));\n"
+            "const localStorage = { getItem: () => null, setItem() {} };\n"
+            "const replaced = [];\n"
+            "const history = { replaceState: (a, b, url) => { replaced.push(String(url)); } };\n"
+            "const location = { pathname: '/', search: '', hash: '' };\n"
+            "const headers = (extra) => Object.assign({}, TOKEN ? { 'X-Agents-Token': TOKEN } : {},\n"
+            "  extra || {});\n"
+            "const aborts = [];\n"
+            "function AbortController() { this.signal = { aborted: false };\n"
+            "  this.abort = () => { this.signal.aborted = true; aborts.push(this.signal); }; }\n"
+            "const created = []; const revoked = [];\n"
+            "const URL = {\n"
+            "  createObjectURL: (blob) => { const url = 'blob:mock-' +\n"
+            "    (created.length + 1); created.push({ url: url, blob: blob }); return url; },\n"
+            "  revokeObjectURL: (url) => { revoked.push(url); } };\n"
+            "const fetches = [];\n"
+            "function fetch(url, opts) {\n"
+            "  let resolve; let reject;\n"
+            "  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });\n"
+            "  fetches.push({ url: String(url), opts: opts || {}, resolve: resolve,\n"
+            "    reject: reject });\n"
+            "  return promise;\n"
+            "}\n"
+            "let state = { artifacts: { items: [], next: '', total: 0, loading: false,\n"
+            "  error: '', view: 'tiled', tile: 'large', tab: 'inbox',\n"
+            "  counts: { inbox: 0, archived: 0 } } };\n"
+        )
+        body_js = (
+            "const flush = () => new Promise((r) => setTimeout(r, 0));\n"
+            "(async () => {\n"
+            "  const card = new El('button'); card.isConnected = true;\n"
+            "  document.activeElement = card;\n"
+            "  initArtifacts();\n"
+            "  const drawer = $('#art-drawer'), drawerBody = $('#art-drawer-body');\n"
+            "  const modal = $('#art-modal'), modalBody = $('#art-modal-body');\n"
+            "  const modalTitle = $('#art-modal-title'), modalClose = $('#art-modal-close');\n"
+            "  const modalDl = $('#art-modal-download'), zoom = $('#art-zoom');\n"
+            "  const zoomVal = $('#art-zoom-val'), zoomFit = $('#art-zoom-fit');\n"
+            "  const zoomIn = $('#art-zoom-in'), zoomOut = $('#art-zoom-out');\n"
+            "  const md = { id: 'art-20261227-bbbbbb', title: 'Notes <draft> & \"x\"',\n"
+            "    type: 'document', mime: 'text/markdown', size: 120,\n"
+            "    created_at: '2026-12-27T00:00:00Z', sha256: 'abc',\n"
+            "    thumbnail_url: '/api/artifacts/art-20261227-bbbbbb/thumbnail' };\n"
+            "  openArtifact(md);\n"
+            "  const drawerViewer = drawerBody.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'markdown');\n"
+            "  const view = drawerBody.flat.find((n) => n.className === 'art-view-open');\n"
+            "  const viewMeta = { tag: view.tag, text: view.textContent,\n"
+            "    aria: view.attrs['aria-label'], title: view.title,\n"
+            "    drawerOpen: drawer.classList.contains('open') };\n"
+            "  fetches[0].resolve({ ok: true, status: 200,\n"
+            "    text: () => Promise.resolve('# Drawer\\n\\n<script>alert(1)</script>') });\n"
+            "  await flush(); await flush();\n"
+            "  const drawerHtml = drawerViewer.innerHTML;\n"
+            "  view.onclick();\n"
+            "  const opened = { open: modal.classList.contains('open'),\n"
+            "    title: modalTitle.textContent, zoomHidden: zoom.hidden,\n"
+            "    closeFocused: modalClose.focused || 0,\n"
+            "    fetchUrl: fetches[1].url,\n"
+            "    token: fetches[1].opts.headers['X-Agents-Token'],\n"
+            "    download: modalDl.href, downloadHidden: modalDl.hidden };\n"
+            "  const modalViewer = modalBody.flat.find((n) => n.attrs &&\n"
+            "    n.attrs['data-art-viewer'] === 'markdown');\n"
+            "  fetches[1].resolve({ ok: true, status: 200,\n"
+            "    text: () => Promise.resolve('## Bigger <script>alert(2)</script>') });\n"
+            "  await flush(); await flush();\n"
+            "  const modalHtml = modalViewer.innerHTML;\n"
+            "  const drawerStill = { drawerOpen: drawer.classList.contains('open'),\n"
+            "    viewerKept: drawerBody.flat.indexOf(drawerViewer) !== -1,\n"
+            "    html: drawerViewer.innerHTML, viewConnected: view.isConnected };\n"
+            "  modalClose.onclick();\n"
+            "  const modalClosed = { modalOpen: modal.classList.contains('open'),\n"
+            "    drawerOpen: drawer.classList.contains('open'),\n"
+            "    focusView: view.focused || 0, modalBodyKids: modalBody.children.length,\n"
+            "    zoomHidden: zoom.hidden, hash: replaced[replaced.length - 1] };\n"
+            "  const pdf = { id: 'art-20261227-cccccc', title: 'Report',\n"
+            "    type: 'document', mime: 'application/pdf', size: 999,\n"
+            "    created_at: '2026-12-27T00:00:00Z' };\n"
+            "  openArtifact(pdf);\n"
+            "  const pdfView = drawerBody.flat.find((n) => n.className === 'art-view-open');\n"
+            "  fetches[2].resolve({ ok: true, status: 200,\n"
+            "    blob: () => Promise.resolve({ pdf: 'drawer' }) });\n"
+            "  await flush(); await flush();\n"
+            "  const drawerPdf = drawerBody.flat.find((n) => n.tag === 'iframe');\n"
+            "  const drawerBlob = drawerPdf.src;\n"
+            "  pdfView.onclick();\n"
+            "  fetches[3].resolve({ ok: true, status: 200,\n"
+            "    blob: () => Promise.resolve({ pdf: 'modal' }) });\n"
+            "  await flush(); await flush();\n"
+            "  const modalPdf = modalBody.flat.find((n) => n.tag === 'iframe');\n"
+            "  const pdfWhileOpen = { drawerBlob: drawerBlob,\n"
+            "    modalBlob: modalPdf && modalPdf.src, created: created.map((c) => c.url),\n"
+            "    revoked: revoked.slice(),\n"
+            "    drawerSame: drawerBody.flat.find((n) => n.tag === 'iframe') === drawerPdf };\n"
+            "  modalClose.onclick();\n"
+            "  const pdfAfterClose = { revoked: revoked.slice(),\n"
+            "    drawerIframe: (drawerBody.flat.find((n) => n.tag === 'iframe') || {}).src,\n"
+            "    drawerOpen: drawer.classList.contains('open') };\n"
+            "  closeArtifact();\n"
+            "  const pdfAfterDrawerClose = { drawerOpen: drawer.classList.contains('open'),\n"
+            "    revoked: revoked.slice(), focused: card.focused || 0 };\n"
+            "  const image = { id: 'art-20261227-d84ab8', title: 'Big <PNG>',\n"
+            "    type: 'image', mime: 'image/png', size: 3000000,\n"
+            "    created_at: '2026-12-27T00:00:00Z',\n"
+            "    thumbnail_url: '/api/artifacts/art-20261227-d84ab8/thumbnail' };\n"
+            "  openArtifact(image);\n"
+            "  const imgView = drawerBody.flat.find((n) => n.className === 'art-view-open');\n"
+            "  imgView.onclick();\n"
+            "  const stage = modalBody.flat.find((n) => n.className === 'art-zoom-stage');\n"
+            "  const zimg = modalBody.flat.find((n) => n.tag === 'img');\n"
+            "  const imgOpen = { open: modal.classList.contains('open'),\n"
+            "    zoomHidden: zoom.hidden, stageRole: stage && stage.attrs.role,\n"
+            "    imgSrc: zimg && zimg.src };\n"
+            "  stage.clientWidth = 800; stage.clientHeight = 600;\n"
+            "  zimg.naturalWidth = 2000; zimg.naturalHeight = 1000;\n"
+            "  zimg.fire('load');\n"
+            "  const fitted = { width: zimg.style.width, height: zimg.style.height,\n"
+            "    label: zoomVal.textContent, fitDisabled: zoomFit.disabled,\n"
+            "    outDisabled: zoomOut.disabled, zoomed: stage.classList.contains('zoomed') };\n"
+            "  zoomIn.onclick();\n"
+            "  const zoomedIn = { width: zimg.style.width, height: zimg.style.height,\n"
+            "    label: zoomVal.textContent, fitDisabled: zoomFit.disabled,\n"
+            "    zoomed: stage.classList.contains('zoomed') };\n"
+            "  zoomOut.onclick();\n"
+            "  const zoomedBack = { width: zimg.style.width, label: zoomVal.textContent,\n"
+            "    fitDisabled: zoomFit.disabled };\n"
+            "  zoomIn.onclick();\n"
+            "  let prevented = 0;\n"
+            "  stage.fire('wheel', { deltaY: -100,\n"
+            "    preventDefault: () => { prevented += 1; } });\n"
+            "  const wheelIn = { width: zimg.style.width, label: zoomVal.textContent,\n"
+            "    prevented: prevented };\n"
+            "  stage.fire('wheel', { deltaY: 200,\n"
+            "    preventDefault: () => { prevented += 1; } });\n"
+            "  const wheelOut = { width: zimg.style.width, label: zoomVal.textContent,\n"
+            "    prevented: prevented };\n"
+            "  zoomIn.onclick(); zoomIn.onclick();\n"
+            "  stage.scrollLeft = 50; stage.scrollTop = 60;\n"
+            "  stage.fire('pointerdown', { clientX: 100, clientY: 100 });\n"
+            "  const draggingOn = stage.classList.contains('dragging');\n"
+            "  stage.fire('pointermove', { clientX: 80, clientY: 90 });\n"
+            "  const afterPan = { left: stage.scrollLeft, top: stage.scrollTop };\n"
+            "  stage.fire('pointerup', {});\n"
+            "  const draggingOff = stage.classList.contains('dragging');\n"
+            "  modalClose.onclick();\n"
+            "  const imageClosed = { modalOpen: modal.classList.contains('open'),\n"
+            "    drawerOpen: drawer.classList.contains('open'),\n"
+            "    focusView: imgView.focused || 0, zoomHidden: zoom.hidden,\n"
+            "    modalBodyKids: modalBody.children.length,\n"
+            "    selection: (drawerBody.flat.find((n) => n.tag === 'h2') || {}).textContent };\n"
+            "  openArtifact(image);\n"
+            "  drawerBody.flat.find((n) => n.className === 'art-view-open').onclick();\n"
+            "  const img2 = modalBody.flat.find((n) => n.tag === 'img');\n"
+            "  img2.fire('error');\n"
+            "  const fallbackSrc = img2.src;\n"
+            "  const stage2 = modalBody.flat.find((n) => n.className === 'art-zoom-stage');\n"
+            "  stage2.clientWidth = 400; stage2.clientHeight = 400;\n"
+            "  img2.naturalWidth = 1000; img2.naturalHeight = 500;\n"
+            "  img2.fire('load');\n"
+            "  const fallbackFit = { label: zoomVal.textContent, width: img2.style.width };\n"
+            "  modalClose.onclick(); closeArtifact();\n"
+            "  const zip = { id: 'art-20261227-eeeeee', title: 'Zip', type: 'file',\n"
+            "    mime: 'application/zip', size: 10, created_at: '2026-12-27T00:00:00Z' };\n"
+            "  openArtifact(zip);\n"
+            "  const zipView = drawerBody.flat.find((n) => n.className === 'art-view-open');\n"
+            "  zipView.onclick();\n"
+            "  const zipModal = { open: modal.classList.contains('open'),\n"
+            "    zoomHidden: zoom.hidden,\n"
+            "    preview: modalBody.flat.some((n) => n.className === 'art-preview'),\n"
+            "    glyph: modalBody.flat.some((n) => n.className === 'art-glyph'),\n"
+            "    title: modalTitle.textContent };\n"
+            "  closeArtifact();\n"
+            "  const escapeFirst = { modalOpen: modal.classList.contains('open'),\n"
+            "    drawerOpen: drawer.classList.contains('open'),\n"
+            "    focusView: zipView.focused || 0,\n"
+            "    selection: (drawerBody.flat.find((n) => n.tag === 'h2') || {}).textContent };\n"
+            "  closeArtifact();\n"
+            "  const escapeSecond = { drawerOpen: drawer.classList.contains('open'),\n"
+            "    focusCard: card.focused || 0, bodyKids: drawerBody.children.length };\n"
+            "  console.log(JSON.stringify({ viewMeta: viewMeta, drawerHtml: drawerHtml,\n"
+            "    opened: opened, modalHtml: modalHtml, drawerStill: drawerStill,\n"
+            "    modalClosed: modalClosed, pdfWhileOpen: pdfWhileOpen,\n"
+            "    pdfAfterClose: pdfAfterClose, pdfAfterDrawerClose: pdfAfterDrawerClose,\n"
+            "    imgOpen: imgOpen, fitted: fitted, zoomedIn: zoomedIn,\n"
+            "    zoomedBack: zoomedBack, wheelIn: wheelIn, wheelOut: wheelOut,\n"
+            "    draggingOn: draggingOn, afterPan: afterPan, draggingOff: draggingOff,\n"
+            "    imageClosed: imageClosed, fallbackSrc: fallbackSrc,\n"
+            "    fallbackFit: fallbackFit, zipModal: zipModal,\n"
+            "    escapeFirst: escapeFirst, escapeSecond: escapeSecond }));\n"
+            "})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });\n"
+        )
+        report = json.loads(self._dock_js("// --8<-- artifacts:pure",
+                                          "// History panel:",
+                                          prelude, body_js))
+        view = report["viewMeta"]
+        self.assertEqual(view["tag"], "button")
+        self.assertEqual(view["text"], "View")
+        self.assertIn("Notes <draft>", view["aria"])
+        self.assertTrue(view["drawerOpen"])
+        self.assertIn("<h1>Drawer</h1>", report["drawerHtml"])
+        self.assertNotIn("<script", report["drawerHtml"])
+        opened = report["opened"]
+        self.assertTrue(opened["open"])
+        self.assertEqual(opened["title"], 'Notes <draft> & "x"')
+        self.assertTrue(opened["zoomHidden"])
+        self.assertEqual(opened["fetchUrl"],
+                         "/api/artifacts/art-20261227-bbbbbb/download?token=tok")
+        self.assertEqual(opened["token"], "tok")
+        self.assertEqual(opened["download"],
+                         "/api/artifacts/art-20261227-bbbbbb/download?token=tok")
+        self.assertFalse(opened["downloadHidden"])
+        self.assertIn("<h2>Bigger ", report["modalHtml"])
+        self.assertIn("&lt;script&gt;alert(2)&lt;/script&gt;", report["modalHtml"])
+        self.assertNotIn("<script", report["modalHtml"])
+        # The drawer viewer and its selection survive opening the larger view.
+        still = report["drawerStill"]
+        self.assertTrue(still["drawerOpen"])
+        self.assertTrue(still["viewerKept"])
+        self.assertIn("<h1>Drawer</h1>", still["html"])
+        self.assertTrue(still["viewConnected"])
+        closed = report["modalClosed"]
+        self.assertFalse(closed["modalOpen"])
+        self.assertTrue(closed["drawerOpen"])
+        self.assertEqual(closed["focusView"], 1)
+        self.assertEqual(closed["modalBodyKids"], 0)
+        self.assertTrue(closed["zoomHidden"])
+        self.assertEqual(closed["hash"], "#artifacts/art-20261227-bbbbbb")
+        # PDF blob URLs are per-dialog: closing the modal revokes only its own.
+        pdf_open = report["pdfWhileOpen"]
+        self.assertEqual(pdf_open["drawerBlob"], "blob:mock-1")
+        self.assertEqual(pdf_open["modalBlob"], "blob:mock-2")
+        self.assertEqual(pdf_open["created"], ["blob:mock-1", "blob:mock-2"])
+        self.assertEqual(pdf_open["revoked"], [])
+        self.assertTrue(pdf_open["drawerSame"])
+        pdf_closed = report["pdfAfterClose"]
+        self.assertEqual(pdf_closed["revoked"], ["blob:mock-2"])
+        self.assertEqual(pdf_closed["drawerIframe"], "blob:mock-1")
+        self.assertTrue(pdf_closed["drawerOpen"])
+        pdf_shut = report["pdfAfterDrawerClose"]
+        self.assertFalse(pdf_shut["drawerOpen"])
+        self.assertEqual(pdf_shut["revoked"], ["blob:mock-2", "blob:mock-1"])
+        self.assertGreaterEqual(pdf_shut["focused"], 1)
+        # Image dialog: fit to window, zoom buttons, wheel, pan, selection kept.
+        img_open = report["imgOpen"]
+        self.assertTrue(img_open["open"])
+        self.assertFalse(img_open["zoomHidden"])
+        self.assertEqual(img_open["stageRole"], "group")
+        self.assertEqual(img_open["imgSrc"],
+                         "/api/artifacts/art-20261227-d84ab8/thumbnail?token=tok")
+        fitted = report["fitted"]
+        self.assertEqual((fitted["width"], fitted["height"]), ("800px", "400px"))
+        self.assertEqual(fitted["label"], "40%")
+        self.assertTrue(fitted["fitDisabled"])
+        self.assertFalse(fitted["outDisabled"])
+        self.assertFalse(fitted["zoomed"])
+        zin = report["zoomedIn"]
+        self.assertEqual((zin["width"], zin["height"]), ("1000px", "500px"))
+        self.assertEqual(zin["label"], "50%")
+        self.assertFalse(zin["fitDisabled"])
+        self.assertTrue(zin["zoomed"])
+        self.assertEqual(report["zoomedBack"],
+                         {"width": "800px", "label": "40%", "fitDisabled": True})
+        win = report["wheelIn"]
+        self.assertGreater(int(win["width"].rstrip("px")), 800)
+        self.assertEqual(win["prevented"], 1)
+        wout = report["wheelOut"]
+        self.assertLess(int(wout["width"].rstrip("px")), int(win["width"].rstrip("px")))
+        self.assertEqual(wout["prevented"], 2)
+        self.assertTrue(report["draggingOn"])
+        self.assertEqual(report["afterPan"], {"left": 70, "top": 70})
+        self.assertFalse(report["draggingOff"])
+        iclosed = report["imageClosed"]
+        self.assertFalse(iclosed["modalOpen"])
+        self.assertTrue(iclosed["drawerOpen"])
+        self.assertEqual(iclosed["focusView"], 1)
+        self.assertTrue(iclosed["zoomHidden"])
+        self.assertEqual(iclosed["modalBodyKids"], 0)
+        self.assertEqual(iclosed["selection"], "Big <PNG>")
+        # Large raster falls back to the download route, fit recomputes there.
+        self.assertEqual(report["fallbackSrc"],
+                         "/api/artifacts/art-20261227-d84ab8/download?token=tok")
+        self.assertEqual(report["fallbackFit"], {"label": "40%", "width": "400px"})
+        self.assertEqual(report["zipModal"],
+                         {"open": True, "zoomHidden": True, "preview": True,
+                          "glyph": True, "title": "Zip"})
+        # Escape path: closeArtifact closes the modal first, then the drawer.
+        esc = report["escapeFirst"]
+        self.assertFalse(esc["modalOpen"])
+        self.assertTrue(esc["drawerOpen"])
+        self.assertEqual(esc["focusView"], 1)
+        self.assertEqual(esc["selection"], "Zip")
+        esc2 = report["escapeSecond"]
+        self.assertFalse(esc2["drawerOpen"])
+        self.assertGreaterEqual(esc2["focusCard"], 1)
+        self.assertEqual(esc2["bodyKids"], 0)
+
     # ---- metrics panel ---------------------------------------------------
     def test_metrics_panel_has_window_tiles_chart_and_tables(self):
         self.assertIn('id="metrics-panel" data-panel="metrics" data-name="Metrics"', self.html)
@@ -6703,6 +10099,226 @@ console.log(JSON.stringify(out));
         self.assertNotIn('innerHTML = "<', self.html)
         render = self._block("function renderMetrics(", "async function loadMetrics(")
         self.assertNotRegex(render, r"innerHTML\s*=\s*[^;\s\"]")
+
+    @unittest.skipUnless(NODE, "node is required to exercise the metrics warming state")
+    def test_metrics_warming_shows_loading_then_retries_until_real_payload(self):
+        panel_dir = INDEX.parent / "panel"
+        split = (
+            (panel_dir / "panel-core.js").read_text(encoding="utf-8") + "\n" +
+            (panel_dir / "panel-history.js").read_text(encoding="utf-8")
+        )
+        sources = (("legacy", self.html), ("split", split))
+        prelude = r"""
+function makeClassList() {
+  return { add() {}, remove() {}, toggle() {} };
+}
+function makeEl(tag) {
+  const el = {
+    tag, id: "", className: "", textContent: "", attrs: {}, children: [],
+    style: {}, dataset: {}, hidden: false, classList: makeClassList(),
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return ""; },
+    set(v) { if (v === "") this.children = []; },
+  });
+  return el;
+}
+const nodes = {};
+const getNode = (id) => { if (!nodes[id]) nodes[id] = makeEl("div"); return nodes[id]; };
+const document = {
+  hidden: false, activeElement: null,
+  querySelector(sel) { return sel.startsWith("#") ? getNode(sel.slice(1)) : null; },
+  getElementById(id) { return getNode(id); },
+  createElement(tag) { return makeEl(tag); },
+  createElementNS(ns, tag) { return makeEl(tag); },
+  createTextNode(text) { return { tag: "#text", textContent: String(text), children: [] }; },
+  addEventListener() {},
+};
+const window = { addEventListener() {} };
+const $ = (sel) => document.querySelector(sel);
+function panelOnScreen(id) { return id === "metrics"; }
+const state = { metrics: { days: 7, raw: null, at: 0, loading: false, error: "",
+  sort: { key: "total", dir: -1 } } };
+const pendingTimers = new Map();
+let timerSeq = 1;
+globalThis.setTimeout = (fn, ms) => {
+  const id = timerSeq++;
+  pendingTimers.set(id, { fn, ms });
+  return id;
+};
+globalThis.clearTimeout = (id) => { pendingTimers.delete(id); };
+const apiCalls = [];
+const apiResponses = [];
+async function api(path) {
+  apiCalls.push(path);
+  const next = apiResponses.shift();
+  if (next instanceof Error) throw next;
+  return next;
+}
+"""
+        body = r"""
+const zeroTokens = { input: 0, output: 0, cache_read: 0, cache_write: 0,
+  reasoning: 0, input_cache_miss: 0, total: 0 };
+const zeroDuration = { runs: 0, p50_seconds: null, p90_seconds: null };
+function payload(extra) {
+  return Object.assign({
+    window_days: 7, tokens: zeroTokens, runs: { total: 0, by_status: {} },
+    failures: { total: 0, entries: [], by_class: {} },
+    series: [], daily: [], agents: [], models: [], projects: [], tasks: [],
+    tasks_total: 0, durations: { overall: zeroDuration, by_agent: {} },
+  }, extra || {});
+}
+const warming = payload({ warming: true });
+const real = payload({
+  tokens: { input: 900000, output: 234567, cache_read: 100000, cache_write: 0,
+    reasoning: 0, input_cache_miss: 800000, total: 1234567 },
+  runs: { total: 3, by_status: { done: 3 } },
+  series: [{ start: "2026-12-30T00:00:00Z", input: 900000, output: 234567,
+    cache_read: 100000, runs: 3 }],
+  durations: { overall: { runs: 3, p50_seconds: 12, p90_seconds: 30 }, by_agent: {} },
+});
+const empty = payload({});
+const box = getNode("metrics");
+const textOf = (n) => (n && (n.textContent || "")) +
+  ((n && n.children) || []).map((c) => " " + textOf(c)).join("");
+const boxText = () => textOf(box);
+const hasId = (id) => {
+  let found = false;
+  const walk = (n) => {
+    (n.children || []).forEach((c) => { if (c.id === id) found = true; walk(c); });
+  };
+  walk(box);
+  return found;
+};
+const reset = () => {
+  stopPanelPoller();
+  apiCalls.length = 0;
+  apiResponses.length = 0;
+  state.metrics = { days: 7, raw: null, at: 0, loading: false, error: "",
+    sort: { key: "total", dir: -1 } };
+  box.children = [];
+  box.attrs = {};
+};
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+};
+const runPending = async () => {
+  const entry = pendingTimers.entries().next().value;
+  if (!entry) throw new Error("no pending retry timer");
+  const [id, timer] = entry;
+  pendingTimers.delete(id);
+  timer.fn();
+  await flush();
+};
+const report = {};
+(async () => {
+  reset();
+  apiResponses.push(warming, real);
+  await loadMetrics({ force: true });
+  await flush();
+  report.warming = {
+    text: boxText(), warmingId: hasId("metrics-warming"),
+    emptyId: hasId("metrics-empty"),
+    at: state.metrics.at,
+    rawWarming: Boolean(state.metrics.raw && state.metrics.raw.warming),
+    busy: box.attrs["aria-busy"], pending: pendingTimers.size,
+    pendingMs: Array.from(pendingTimers.values()).map((t) => t.ms),
+    calls: apiCalls.length,
+  };
+  await runPending();
+  report.real = {
+    text: boxText(), warmingId: hasId("metrics-warming"),
+    tiles: box.children.some((c) => c.className === "m-tiles"),
+    atPositive: state.metrics.at > 0, pending: pendingTimers.size,
+    calls: apiCalls.length, busy: box.attrs["aria-busy"],
+  };
+  await loadMetrics();
+  await flush();
+  report.cached = { calls: apiCalls.length, pending: pendingTimers.size };
+
+  reset();
+  apiResponses.push(empty);
+  await loadMetrics({ force: true });
+  await flush();
+  report.empty = {
+    text: boxText(), emptyId: hasId("metrics-empty"),
+    warmingId: hasId("metrics-warming"), pending: pendingTimers.size,
+    atPositive: state.metrics.at > 0, busy: box.attrs["aria-busy"],
+  };
+
+  reset();
+  apiResponses.push(warming, real);
+  await loadMetrics({ force: true });
+  await flush();
+  report.windPending = pendingTimers.size;
+  stopPanelPoller();
+  report.windAfterStop = pendingTimers.size;
+
+  reset();
+  document.hidden = true;
+  apiResponses.push(warming, real);
+  await loadMetrics({ force: true });
+  await flush();
+  report.hiddenPending = pendingTimers.size;
+  document.hidden = false;
+  console.log(JSON.stringify(report));
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+        for label, source in sources:
+            with self.subTest(source=label):
+                pure = source[source.index("// --8<-- metrics:pure"):
+                               source.index("// --8<-- end metrics:pure")]
+                metrics = source[source.index("function metricsBlock"):
+                                 source.index("// ---- panel auto-refresh")]
+                refresh = source[source.index("// --8<-- panel-refresh:pure"):
+                                 source.index("// --8<-- end panel-refresh:pure")]
+                js = prelude + "\n" + pure + "\n" + metrics + "\n" + refresh + "\n" + body
+                proc = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                                      text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                report = json.loads(proc.stdout)
+                warming = report["warming"]
+                self.assertIn("Loading metrics for the last 7 days", warming["text"])
+                self.assertNotIn("No token usage recorded", warming["text"])
+                self.assertTrue(warming["warmingId"])
+                self.assertFalse(warming["emptyId"])
+                self.assertEqual(warming["at"], 0)
+                self.assertTrue(warming["rawWarming"])
+                self.assertEqual(warming["busy"], "true")
+                self.assertEqual(warming["pending"], 1)
+                self.assertEqual(warming["pendingMs"], [2500])
+                self.assertEqual(warming["calls"], 1)
+                real = report["real"]
+                self.assertIn("Total tokens", real["text"])
+                self.assertIn("1.2M", real["text"])
+                self.assertNotIn("Loading metrics", real["text"])
+                self.assertNotIn("No token usage recorded", real["text"])
+                self.assertFalse(real["warmingId"])
+                self.assertTrue(real["tiles"])
+                self.assertTrue(real["atPositive"])
+                self.assertEqual(real["pending"], 0)
+                self.assertEqual(real["calls"], 2)
+                self.assertEqual(real["busy"], "false")
+                self.assertEqual(report["cached"], {"calls": 2, "pending": 0})
+                empty = report["empty"]
+                self.assertIn("No token usage recorded in the last 7 days.", empty["text"])
+                self.assertTrue(empty["emptyId"])
+                self.assertFalse(empty["warmingId"])
+                self.assertEqual(empty["pending"], 0)
+                self.assertTrue(empty["atPositive"])
+                self.assertEqual(empty["busy"], "false")
+                self.assertEqual(report["windPending"], 1)
+                self.assertEqual(report["windAfterStop"], 0)
+                self.assertEqual(report["hiddenPending"], 0)
 
     @unittest.skipUnless(NODE, "node is required to exercise metrics day labels")
     def test_metrics_days_helpers_accept_one_and_three(self):
@@ -7349,7 +10965,7 @@ console.log(JSON.stringify({
 
     # ---- auto-refresh (artifacts + metrics) ------------------------------
     def test_panels_auto_refresh_without_reload(self):
-        self.assertIn("const PANEL_POLL_MS = 5000;", self.html)
+        self.assertIn("const PANEL_POLL_MS = 15000;", self.html)
         self.assertIn('document.addEventListener("visibilitychange"', self.html)
         self.assertIn('window.addEventListener("focus"', self.html)
         # No page reload or navigation: the refresh is data-only.
@@ -7407,9 +11023,10 @@ console.log(JSON.stringify({
         report = json.loads(self._dock_js("// --8<-- panel-refresh:pure",
                                           "// --8<-- end panel-refresh:pure",
                                           prelude, body))
-        # Bounded cadence: a few seconds, never the 3s overview tick either.
+        # Bounded cadence: slow enough to spare the host, faster than the
+        # 10s overview/state poll it runs alongside.
         self.assertGreaterEqual(report["ms"], 3000)
-        self.assertLessEqual(report["ms"], 10000)
+        self.assertLessEqual(report["ms"], 15000)
         self.assertEqual(report["armed"], 1)
         # The timer actually fires and reads both panels, artifacts silently.
         self.assertEqual((report["first"]["loads"], report["first"]["metrics"]), (1, 1))
@@ -7659,7 +11276,8 @@ console.log(JSON.stringify({
             'const catsOff = report(msgs);\n'
             'store.delete("agents.inbox.categories.v1");\n'
             'store.set("agents.inbox.filters.v1", JSON.stringify({ queued: false, running: false,\n'
-            '  done: false, needs_input: false, user_review: false, failed: false }));\n'
+            '  done: false, needs_input: false, user_review: false, user_answer: false, failed: false,\n'
+            '  restarted: false }));\n'
             'const statusOff = report(msgs);\n'
             'store.set("agents.inbox.filters.v1", "[]");\n'
             'store.set("agents.inbox.categories.v1", String.fromCharCode(123, 125));\n'
@@ -7674,14 +11292,14 @@ console.log(JSON.stringify({
         out = subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         report = json.loads(out.stdout)
-        self.assertEqual(report["fresh"]["shown"], 3)
+        self.assertEqual(report["fresh"]["shown"], 2)
         self.assertEqual(report["catsOff"]["shown"], 0)
         self.assertEqual(report["catsOff"]["hiddenCats"], 6)
         self.assertFalse(report["catsOff"]["allCats"])
         self.assertEqual(report["statusOff"]["shown"], 0)
         self.assertFalse(report["statusOff"]["anyStatusOn"])
-        # Corrupt storage degrades to everything visible, never a blank list.
-        self.assertEqual(report["corrupt"]["shown"], 3)
+        # Corrupt storage degrades to the active default, never a blank list.
+        self.assertEqual(report["corrupt"]["shown"], 2)
         self.assertEqual(report["emptyApi"]["shown"], 0)
         # The restore controls and the empty-state text are reachable code.
         filters = self._block("function renderFilters", "function queueFromOverview")
@@ -7754,15 +11372,527 @@ console.log(JSON.stringify({
         self.assertIn("agent_message_id", load)
         self.assertIn("state.outboxAcks", load)
         self.assertIn("renderOutbox()", load)
+        self.assertIn("outboxId: r.id == null", load)
         items = outbox[outbox.index("function outboxItems"):outbox.index("function outboxSeen")]
         self.assertIn("outboxAckRows()", items)
         self.assertIn("have.has(r.id)", items)
         render = outbox[outbox.index("function renderOutboxRow"):outbox.index("function renderOutbox(")]
         self.assertIn("m.delivery", render)
         self.assertIn("m.messageId", render)
-        # Delivery rows without a message have no dead "Open" link.
+        # Every row, with or without a message, opens the outbox detail view;
+        # the related message stays a secondary link.
         self.assertIn("if (target)", render)
         self.assertIn("delivery", render)
+        self.assertIn("openOutboxDetail(m, row)", render)
+        self.assertIn('open.textContent = "Open message"', render)
+        self.assertNotIn('link.textContent = "Open"', render)
+
+    def test_outbox_detail_drawer_uses_the_sheet_pattern_and_safe_text_nodes(self):
+        drawer = self._block('<div id="ob-drawer"', "</aside>")
+        self.assertIn('role="dialog"', drawer)
+        self.assertIn('aria-modal="true"', drawer)
+        self.assertIn('aria-labelledby="ob-drawer-title"', drawer)
+        self.assertIn('data-ob-close="1"', drawer)
+        self.assertIn('id="ob-close"', drawer)
+        self.assertIn('id="ob-drawer-body"', drawer)
+        self.assertIn('class="art-scrim"', drawer)
+        self.assertIn('class="art-sheet"', drawer)
+        # The drawer shares the artifact sheet geometry, and the detail CSS uses
+        # only theme tokens so the mobile light palette keeps working.
+        self.assertIn("#art-drawer, #ob-drawer", self.html)
+        self.assertIn("#art-drawer.open, #ob-drawer.open", self.html)
+        css = self._block(".ob-sent {", ".panel.needs-alert {")
+        self.assertIn("#ob-drawer-body", css)
+        self.assertIn("white-space: pre-wrap", css)
+        self.assertIn("overflow-wrap: anywhere", css)
+        self.assertIn("var(--fg)", css)
+        self.assertIn("var(--panel-2)", css)
+        self.assertIn("var(--bad)", css)
+        detail = self._block("function openOutboxMessage(", "function toggleOutboxAnswer(")
+        self.assertIn('api("/api/outbox/" + encodeURIComponent(outboxId), requestOpts)', detail)
+        self.assertIn('api("/api/messages/" + encodeURIComponent(messageId), requestOpts)', detail)
+        self.assertIn("renderOutboxDetailError", detail)
+        # Body and error text are painted with textContent, never innerHTML.
+        self.assertIn("function outboxNode(", detail)
+        self.assertIn("el.textContent = text", detail)
+        self.assertNotIn("innerHTML", detail)
+        init = self._block("function initOutbox", "function ago")
+        self.assertIn("close.onclick = closeOutboxDetail;", init)
+        self.assertIn('drawer.querySelectorAll("[data-ob-close]")', init)
+        self.assertIn('e.key === "Escape"', init)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the outbox detail view")
+    def test_outbox_detail_fetches_outbox_row_and_renders_body_safely(self):
+        detail = self._block("function openOutboxMessage(", "function toggleOutboxAnswer(")
+        prelude = r'''
+function makeEl(tag) {
+  return {
+    tag: tag, className: "", textContent: "", innerHTML: "", id: "", href: "",
+    children: [], dataset: {}, attrs: {}, tabIndex: -1, isConnected: true,
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+                 contains(c) { return this._s.has(c); } },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...els) { this.children = els.slice(); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() { this.focused = true; },
+  };
+}
+const nodes = { "#ob-drawer": makeEl("div"), "#ob-drawer-body": makeEl("div"),
+  "#ob-close": makeEl("button") };
+const $ = (sel) => nodes[sel] || null;
+const document = {
+  createElement: (tag) => makeEl(tag),
+  querySelector: (sel) => nodes[sel] || null,
+  querySelectorAll: () => [],
+  activeElement: null,
+};
+const state = { outboxAcks: [] };
+function markOutboxSeen() {}
+function renderOutbox() {}
+const opened = [];
+function openMessage(id) { opened.push(id); return Promise.resolve(); }
+const calls = [];
+let routes = {};
+function httpError(status) { const err = new Error("HTTP " + status); err.status = status; return err; }
+async function api(path) {
+  calls.push(path);
+  const hit = routes[path];
+  if (!hit) throw httpError(404);
+  if (hit instanceof Error) throw hit;
+  return hit;
+}
+function walk(node, out) {
+  out = out || [];
+  if (!node) return out;
+  out.push({ tag: node.tag, cls: node.className, text: node.textContent,
+             innerHTML: node.innerHTML, href: node.href || "", id: node.id || "" });
+  (node.children || []).forEach((child) => walk(child, out));
+  return out;
+}
+function bodySnap() { return walk(nodes["#ob-drawer-body"], []); }
+function allText() { return bodySnap().map((n) => n.text).join("\n"); }
+'''
+        body = r'''
+(async () => {
+  const report = {};
+  const rawBody = '<img src=x onerror="alert(1)"> & <b>bold</b>';
+  // 1. Delivery row with no agent_message_id opens the same detail view.
+  routes = { "/api/outbox/out_plain": { item: {
+    id: "out_plain", kind: "ack", agent: "alpha", sender: "a@agents.local",
+    recipients: ["human@example.com"], subject: "Plain delivery",
+    body: rawBody, status: "failed", created_at: "2026-12-28T10:00:00Z",
+    sent_at: null, agent_message_id: null, message_id: "<out_plain@agents.local>",
+    root_id: null, error: "smtp timeout", attempts: 3,
+    attachments: ["/tmp/staged/notes.txt"],
+  } } };
+  calls.length = 0; opened.length = 0;
+  await openOutboxDetail({ id: "out_plain", outboxId: "out_plain", delivery: true,
+    messageId: null, state: "failed", kind: "ack",
+    subject: "Plain delivery", recipient: "alpha",
+    created_at: "2026-12-28T10:00:00Z" }, null);
+  report.plain = { calls: calls.slice(), opened: opened.slice(),
+    open: nodes["#ob-drawer"].classList.contains("open"),
+    friendly: nodes["#ob-close"].focused === true,
+    nodes: bodySnap(), text: allText() };
+
+  // 2. Delivery row tied to a message fetches the outbox row and offers Open message.
+  routes = { "/api/outbox/out_linked": { item: {
+    id: "out_linked", kind: "notification", agent: "alpha", sender: "a@agents.local",
+    recipients: ["human@example.com"], subject: "Linked delivery",
+    body: "linked body", status: "sent", created_at: "2026-12-28T10:01:00Z",
+    sent_at: "2026-12-28T10:02:00Z", agent_message_id: "msg_9",
+    message_id: "<out_linked@agents.local>", root_id: "msg_9", error: null,
+    attempts: 1, attachments: [],
+  } } };
+  calls.length = 0; opened.length = 0;
+  await openOutboxDetail({ id: "out_linked", outboxId: "out_linked", delivery: true,
+    messageId: "msg_9", state: "sent", kind: "notification",
+    subject: "Linked delivery", recipient: "alpha",
+    created_at: "2026-12-28T10:01:00Z" }, null);
+  const link = nodes["#ob-drawer-body"].children.find((n) => n.tag === "a") || null;
+  report.linked = { calls: calls.slice(), openedBefore: opened.slice(),
+    linkText: link && link.textContent, linkHref: link && link.href };
+  if (link && link.onclick) {
+    link.onclick({ preventDefault() {} });
+    report.linked.openedAfter = opened.slice();
+    report.linked.closedAfterLink = !nodes["#ob-drawer"].classList.contains("open");
+  }
+
+  // 3. A needs_input message row resolves its outbox row through agent_message_id.
+  state.outboxAcks = [
+    { id: "out_ack5", kind: "ack", agent: "alpha", agent_message_id: "msg_needs",
+      subject: "[ACK] question" },
+    { id: "out_note5", kind: "notification", agent: "alpha", agent_message_id: "msg_needs",
+      subject: "Needs input" },
+  ];
+  routes = { "/api/outbox/out_note5": { item: {
+    id: "out_note5", kind: "notification", agent: "alpha", sender: "a@agents.local",
+    recipients: ["human@example.com"], subject: "Needs input", body: "question body",
+    status: "queued", created_at: "2026-12-28T10:03:00Z", sent_at: null,
+    agent_message_id: "msg_needs", message_id: "<out_note5@agents.local>",
+    root_id: null, error: null, attempts: 0, attachments: [],
+  } } };
+  calls.length = 0; opened.length = 0;
+  await openOutboxDetail({ id: "msg_needs", state: "needs_input", subject: "Needs input",
+    recipient: "alpha", created_at: "2026-12-28T10:03:00Z" }, null);
+  report.needsMatch = { calls: calls.slice(), opened: opened.slice(),
+    text: allText(),
+    relatedLink: bodySnap().some((n) => n.tag === "a" && n.text === "Open message") };
+
+  // 4. A message row without an outbox row falls back to the message endpoint.
+  state.outboxAcks = [];
+  routes = { "/api/messages/msg_solo": { message: {
+    id: "msg_solo", state: "needs_input", category: "work", recipient: "alpha",
+    subject: "Solo question", body: "solo body <ok>", created_at: "2026-12-28T10:04:00Z",
+  }, runs: [] } };
+  calls.length = 0;
+  await openOutboxDetail({ id: "msg_solo", state: "needs_input", subject: "Solo question",
+    recipient: "alpha", created_at: "2026-12-28T10:04:00Z" }, null);
+  report.solo = { calls: calls.slice(), text: allText(),
+    pre: bodySnap().filter((n) => n.tag === "pre") };
+
+  // 5. 404 on a delivery row shows a graceful error state with role=alert.
+  routes = {};
+  calls.length = 0;
+  await openOutboxDetail({ id: "out_gone", outboxId: "out_gone", delivery: true,
+    messageId: "msg_9", state: "sent", kind: "ack",
+    subject: "Gone delivery", recipient: "alpha" }, null);
+  report.gone = { calls: calls.slice(),
+    open: nodes["#ob-drawer"].classList.contains("open"),
+    text: allText(),
+    alerts: bodySnap().filter((n) => n.cls.indexOf("ob-detail-error") !== -1),
+    related: bodySnap().some((n) => n.tag === "a" && n.text === "Open message") };
+
+  // 6. 404 on a message row's outbox lookup falls back to the message itself.
+  state.outboxAcks = [{ id: "out_missing", kind: "notification",
+    agent_message_id: "msg_keep", subject: "Missing delivery" }];
+  routes = { "/api/messages/msg_keep": { message: {
+    id: "msg_keep", state: "needs_input", recipient: "alpha",
+    subject: "Kept question", body: "kept body", created_at: "2026-12-28T10:05:00Z",
+  }, runs: [] } };
+  calls.length = 0;
+  await openOutboxDetail({ id: "msg_keep", state: "needs_input",
+    subject: "Kept question", recipient: "alpha" }, null);
+  report.keepFallback = { calls: calls.slice(), text: allText() };
+
+  // 7. Closing clears the drawer.
+  closeOutboxDetail();
+  report.closed = { open: nodes["#ob-drawer"].classList.contains("open"),
+    children: nodes["#ob-drawer-body"].children.length };
+  console.log(JSON.stringify(report));
+})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });
+'''
+        out = subprocess.run([NODE, "-"], input=prelude + "\n" + detail + "\n" + body,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        report = json.loads(out.stdout)
+
+        plain = report["plain"]
+        self.assertEqual(plain["calls"], ["/api/outbox/out_plain"])
+        self.assertEqual(plain["opened"], [])
+        self.assertTrue(plain["open"])
+        self.assertTrue(plain["friendly"])
+        self.assertIn("Plain delivery", plain["text"])
+        self.assertIn("ack", plain["text"])
+        self.assertIn("failed", plain["text"])
+        self.assertIn("alpha", plain["text"])
+        self.assertIn("a@agents.local", plain["text"])
+        self.assertIn("human@example.com", plain["text"])
+        self.assertIn("smtp timeout", plain["text"])
+        self.assertIn("notes.txt", plain["text"])
+        self.assertNotIn("/tmp/staged", plain["text"])
+        pre = [n for n in plain["nodes"] if n["tag"] == "pre" and n["cls"] == "ob-body"]
+        self.assertEqual(len(pre), 1)
+        self.assertEqual(pre[0]["text"], '<img src=x onerror="alert(1)"> & <b>bold</b>')
+        self.assertEqual(pre[0]["innerHTML"], "")
+        self.assertFalse([n for n in plain["nodes"] if n["tag"] in ("img", "b", "script")])
+
+        linked = report["linked"]
+        self.assertEqual(linked["calls"], ["/api/outbox/out_linked"])
+        self.assertEqual(linked["openedBefore"], [])
+        self.assertEqual(linked["linkText"], "Open message")
+        self.assertEqual(linked["linkHref"], "#message=msg_9")
+        self.assertEqual(linked["openedAfter"], ["msg_9"])
+        self.assertTrue(linked["closedAfterLink"])
+
+        needs = report["needsMatch"]
+        self.assertEqual(needs["calls"], ["/api/outbox/out_note5"])
+        self.assertEqual(needs["opened"], [])
+        self.assertIn("Needs input", needs["text"])
+        self.assertIn("question body", needs["text"])
+        self.assertTrue(needs["relatedLink"])
+
+        solo = report["solo"]
+        self.assertEqual(solo["calls"], ["/api/messages/msg_solo"])
+        self.assertIn("Solo question", solo["text"])
+        self.assertIn("solo body <ok>", solo["text"])
+        self.assertEqual([n["text"] for n in solo["pre"]], ["solo body <ok>"])
+
+        gone = report["gone"]
+        self.assertEqual(gone["calls"], ["/api/outbox/out_gone"])
+        self.assertTrue(gone["open"])
+        self.assertIn("404", gone["text"])
+        self.assertIn("could not be found", gone["text"])
+        self.assertEqual(len(gone["alerts"]), 1)
+        self.assertTrue(gone["related"])
+
+        keep = report["keepFallback"]
+        self.assertEqual(keep["calls"], ["/api/outbox/out_missing", "/api/messages/msg_keep"])
+        self.assertIn("Kept question", keep["text"])
+        self.assertIn("kept body", keep["text"])
+        self.assertIn("showing the agent message instead", keep["text"])
+
+        self.assertFalse(report["closed"]["open"])
+        self.assertEqual(report["closed"]["children"], 0)
+
+    @unittest.skipUnless(NODE, "node is required to exercise sequential outbox opens")
+    def test_outbox_detail_second_open_paints_item_and_cancels_stalled_request(self):
+        # Regression: the drawer used to stay on "Loading message…" when a
+        # second row was picked while the browser's connections were busy.
+        # A repeat open now cancels the previous request, paints the newly
+        # chosen item, caches the detail and replaces an aborted request with a
+        # retryable error instead of an endless loading placeholder.
+        prelude = r"""
+function makeEl(tag) {
+  return {
+    tag: tag, className: "", textContent: "", innerHTML: "", id: "", href: "",
+    children: [], dataset: {}, attrs: {}, tabIndex: -1, isConnected: true,
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+                 contains(c) { return this._s.has(c); } },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...els) { this.children = els.slice(); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() { this.focused = true; },
+  };
+}
+const nodes = { "#ob-drawer": makeEl("div"), "#ob-drawer-body": makeEl("div"),
+  "#ob-close": makeEl("button") };
+const $ = (sel) => nodes[sel] || null;
+const document = {
+  createElement: (tag) => makeEl(tag),
+  querySelector: (sel) => nodes[sel] || null,
+  querySelectorAll: () => [],
+  activeElement: null,
+};
+const state = { outboxAcks: [] };
+function markOutboxSeen() {}
+function renderOutbox() {}
+function openMessage() { return Promise.resolve(); }
+const pending = [];
+const calls = [];
+function abortError() { const err = new Error("aborted"); err.name = "AbortError"; return err; }
+function api(path, opts) {
+  calls.push({ path: String(path), opts: opts || {} });
+  return new Promise((resolve, reject) => {
+    const sig = opts && opts.signal;
+    if (sig && typeof sig.addEventListener === "function") {
+      sig.addEventListener("abort", () => reject(abortError()));
+    }
+    pending.push({ path: String(path), resolve: resolve, reject: reject });
+  });
+}
+function walk(node, out) {
+  out = out || [];
+  if (!node) return out;
+  out.push({ tag: node.tag, cls: node.className, text: node.textContent, id: node.id || "" });
+  (node.children || []).forEach((child) => walk(child, out));
+  return out;
+}
+function bodySnap() { return walk(nodes["#ob-drawer-body"], []); }
+function allText() { return bodySnap().map((n) => n.text).join("\n"); }
+const timers = [];
+const realSetTimeout = setTimeout;
+globalThis.setTimeout = (fn, ms) => {
+  if (ms >= 1000) { timers.push(fn); return timers.length; }
+  return realSetTimeout(fn, ms);
+};
+globalThis.clearTimeout = () => {};
+"""
+        body = r"""
+(async () => {
+  const settle = () => new Promise((r) => realSetTimeout(r, 0));
+  const rowA = { id: "out_a", outboxId: "out_a", delivery: true, messageId: null,
+    state: "sent", kind: "reply", subject: "First delivery" };
+  const rowB = { id: "out_b", outboxId: "out_b", delivery: true, messageId: null,
+    state: "sent", kind: "reply", subject: "Second delivery" };
+  const rowC = { id: "out_c", outboxId: "out_c", delivery: true, messageId: null,
+    state: "sent", kind: "reply", subject: "Stalled delivery" };
+  const item = (id, subject, body) => ({ item: {
+    id: id, subject: subject, body: body, kind: "reply", status: "sent",
+    sender: "a@agents.local", recipients: ["human@example.com"],
+    created_at: "2026-12-31T10:00:00Z", attempts: 1, attachments: [],
+  } });
+  const report = {};
+  // 1. Open A: the first detail paints normally.
+  const firstOpen = openOutboxDetail(rowA, null);
+  await settle();
+  pending.shift().resolve(item("out_a", "First delivery", "first body"));
+  await firstOpen;
+  report.first = { text: allText(), loading: bodySnap().some((n) => n.cls.indexOf("ob-detail-loading") !== -1) };
+  // 2. Open B, then pick C before B answers: B's request is cancelled and C
+  //    paints; B's late response cannot overwrite C or stick on Loading.
+  const bOpen = openOutboxDetail(rowB, null);
+  await settle();
+  const bCall = pending.shift();
+  const cOpen = openOutboxDetail(rowC, null);
+  await settle();
+  const cCall = pending.shift();
+  report.abortedFirst = calls.length === 3 && calls[1].opts.signal && calls[1].opts.signal.aborted === true;
+  report.hasSignal = !!(calls[2].opts && calls[2].opts.signal && typeof calls[2].opts.signal.aborted === "boolean");
+  cCall.resolve(item("out_c", "Second delivery", "second body"));
+  await cOpen;
+  bCall.resolve(item("out_b", "Late delivery", "late body"));
+  await bOpen;
+  await settle();
+  report.second = { text: allText(), loading: bodySnap().some((n) => n.cls.indexOf("ob-detail-loading") !== -1) };
+  // 3. Closing and reopening A paints from cache without a fourth request.
+  closeOutboxDetail();
+  await openOutboxDetail(rowA, null);
+  report.cached = { text: allText(), calls: calls.map((c) => c.path) };
+  // 4. A stalled request becomes a retryable error at the deadline.
+  closeOutboxDetail();
+  const rowD = { id: "out_d", outboxId: "out_d", delivery: true, messageId: null,
+    state: "sent", kind: "reply", subject: "Stalled delivery" };
+  const stalled = openOutboxDetail(rowD, null);
+  await settle();
+  const beforeTimeout = bodySnap().some((n) => n.cls.indexOf("ob-detail-loading") !== -1);
+  pending.shift();
+  timers.splice(0).forEach((fn) => fn());
+  await stalled;
+  await settle();
+  report.timeout = { beforeTimeout: beforeTimeout, text: allText(),
+    cAborted: !!(calls[calls.length - 1].opts.signal && calls[calls.length - 1].opts.signal.aborted),
+    loadingAfter: bodySnap().some((n) => n.cls.indexOf("ob-detail-loading") !== -1),
+    retry: bodySnap().filter((n) => n.tag === "button" && n.cls.indexOf("ob-retry") !== -1).map((n) => n.text) };
+  console.log(JSON.stringify(report));
+})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });
+"""
+        spread_at = None
+        split_text = PANEL_QUEUE.read_text(encoding="utf-8")
+        split_detail = split_text[split_text.index("function openOutboxMessage("):
+                                   split_text.index("function toggleOutboxAnswer(")]
+        cases = {
+            "legacy": self._block("function openOutboxMessage(", "function toggleOutboxAnswer("),
+            "split": split_detail,
+        }
+        for label, detail in cases.items():
+            with self.subTest(source=label):
+                proc = subprocess.run([NODE, "-"], input=prelude + "\n" + detail + "\n" + body,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                report = json.loads(proc.stdout)
+                self.assertIn("first body", report["first"]["text"])
+                self.assertFalse(report["first"]["loading"])
+                self.assertTrue(report["abortedFirst"])
+                self.assertTrue(report["hasSignal"])
+                self.assertIn("second body", report["second"]["text"])
+                self.assertIn("Second delivery", report["second"]["text"])
+                self.assertNotIn("first body", report["second"]["text"])
+                self.assertFalse(report["second"]["loading"])
+                self.assertIn("first body", report["cached"]["text"])
+                self.assertEqual(report["cached"]["calls"], ["/api/outbox/out_a", "/api/outbox/out_b", "/api/outbox/out_c"])
+                self.assertTrue(report["timeout"]["beforeTimeout"])
+                self.assertTrue(report["timeout"]["cAborted"])
+                self.assertIn("did not get an answer in time", report["timeout"]["text"])
+                self.assertFalse(report["timeout"]["loadingAfter"])
+                self.assertEqual(report["timeout"]["retry"], ["Try again"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise outbox row activation")
+    def test_outbox_rows_open_detail_and_keep_open_message_secondary(self):
+        prelude = r'''
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "", innerHTML: "",
+    href: "", children: [], dataset: {}, attrs: {}, tabIndex: -1, answered: false,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; },
+    querySelector() { return null; }, querySelectorAll() { return []; } };
+}
+const document = { createElement: (tag) => makeEl(tag) };
+const badge = (text) => { const el = makeEl("span"); el.textContent = text; return el; };
+function stampAgo(el, iso, suffix) { el.textContent = (iso || "") + (suffix || ""); return el; }
+let outboxExpanded = null;
+const detailClicks = [];
+const messageClicks = [];
+const openOutboxDetail = (m, row) => {
+  detailClicks.push({ id: m.id, outboxId: m.outboxId || "",
+                      messageId: m.messageId || null });
+};
+const openOutboxMessage = (id, row) => { messageClicks.push(id); };
+'''
+        body = r'''
+const rows = [
+  renderOutboxRow({ id: "out_plain", outboxId: "out_plain", delivery: true,
+    messageId: null, state: "sent", kind: "ack", subject: "Ack no message",
+    recipient: "alpha", created_at: "2026-12-28T10:00:00Z" }, new Set()),
+  renderOutboxRow({ id: "out_linked", outboxId: "out_linked", delivery: true,
+    messageId: "msg_9", state: "sent", kind: "notification",
+    subject: "Linked", recipient: "alpha",
+    created_at: "2026-12-28T10:01:00Z" }, new Set()),
+  renderOutboxRow({ id: "msg_7", state: "needs_input", subject: "Question",
+    recipient: "alpha", created_at: "2026-12-28T10:02:00Z" }, new Set()),
+];
+const snap = rows.map((row) => {
+  const meta = row.children[1];
+  const links = meta.children.filter((c) => c.tag === "a");
+  return {
+    id: row.dataset.id,
+    clickable: typeof row.onclick === "function",
+    tabIndex: row.tabIndex,
+    links: links.map((l) => ({ cls: l.className, text: l.textContent, href: l.href,
+                               clickable: typeof l.onclick === "function" })),
+  };
+});
+rows.forEach((row) => { if (row.onclick) row.onclick(); });
+const rowLinks = rows.map((row) => row.children[1].children.filter((c) => c.tag === "a"));
+rowLinks[1][1].onclick({ preventDefault() {}, stopPropagation() {} });
+rowLinks[2][1].onclick({ preventDefault() {}, stopPropagation() {} });
+let prevented = false;
+rows[0].onkeydown({ key: "Enter", preventDefault() { prevented = true; } });
+console.log(JSON.stringify({ snap, detailClicks, messageClicks, prevented }));
+'''
+        split_text = PANEL_QUEUE.read_text(encoding="utf-8")
+        split_at = split_text.index("function renderOutboxRow")
+        cases = {
+            "legacy": self._block("function renderOutboxRow", "function outboxEmptyText"),
+            "split": split_text[split_at:split_text.index("function outboxEmptyText", split_at)],
+        }
+        for label, render in cases.items():
+            with self.subTest(source=label):
+                out = subprocess.run([NODE, "-"], input=prelude + "\n" + render + "\n" + body,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                rows = report["snap"]
+                # Delivery row without agent_message_id is no longer a dead click.
+                self.assertTrue(rows[0]["clickable"])
+                self.assertEqual(rows[0]["tabIndex"], 0)
+                self.assertEqual([l["text"] for l in rows[0]["links"]], ["View"])
+                self.assertEqual(rows[0]["links"][0]["href"], "#outbox=out_plain")
+                # Rows tied to a message keep it as a secondary link.
+                self.assertGreaterEqual(rows[1]["tabIndex"], 0)
+                self.assertEqual([l["text"] for l in rows[1]["links"]],
+                                 ["View", "Open message"])
+                self.assertEqual(rows[1]["links"][1]["href"], "#message=msg_9")
+                self.assertEqual([l["text"] for l in rows[2]["links"]],
+                                 ["View", "Open message"])
+                self.assertEqual(rows[2]["links"][1]["href"], "#message=msg_7")
+                # Row activation opens the detail; only the secondary link opens
+                # the message.
+                # Row clicks plus the Enter-key activation on the first row.
+                self.assertEqual([c["id"] for c in report["detailClicks"]],
+                                 ["out_plain", "out_linked", "msg_7", "out_plain"])
+                self.assertEqual(report["messageClicks"], ["msg_9", "msg_7"])
+                self.assertTrue(report["prevented"])
 
 
     @unittest.skipUnless(NODE, "node is required to list every delivery ack")
@@ -8047,12 +12177,139 @@ console.log(JSON.stringify({
 
     # ---- Following panel: human-friendly live run activity --------------
 
+    def _follow_extra_js(self) -> str:
+        diff_pure = self._block("// --8<-- follow-diff:pure",
+                                "// --8<-- end follow-diff:pure")
+        diff_dom = self._block("// --8<-- follow-diff:dom",
+                               "// --8<-- end follow-diff:dom")
+        return diff_pure + "\n" + diff_dom
+
     def _follow_dom_js(self, prelude: str, body: str) -> str:
         pure = self._block("// --8<-- follow-activity:pure",
                            "// --8<-- end follow-activity:pure")
         return self._dock_js("// --8<-- follow-activity:dom",
                              "// --8<-- end follow-activity:dom",
-                             pure + "\n" + prelude, body)
+                             pure + "\n" + self._follow_extra_js() + "\n" + prelude, body)
+
+    def _follow_stream_js(self, prelude: str, body: str) -> str:
+        pure = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        model = self._block("// --8<-- follow-model-call:dom",
+                            "// --8<-- end follow-model-call:dom")
+        views = (self._block("function eventNode", "// --8<-- log-follower:pure") +
+                 "\n" + self._block("async function loadEvents", "async function openMessage"))
+        js = (pure + "\n" + self._follow_extra_js() + "\n" + dom + "\n" + model + "\n" +
+              views + "\n" + prelude + "\n" + body)
+        out = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def _follow_stream_prelude(self) -> str:
+        return r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.parentNode = null;
+    this.classList = { remove() {}, add() {}, toggle() {}, contains() { return false; } };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) {
+    if (child.parentNode && child.parentNode.removeChild) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) this.children.splice(i, 1);
+    child.parentNode = null;
+    return child;
+  }
+  append(...items) { items.forEach((item) => this.appendChild(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+  get innerHTML() { return this._innerHTML || ""; }
+  set innerHTML(value) {
+    this._innerHTML = String(value == null ? "" : value);
+    if (!this._innerHTML) { this.children.forEach((c) => { c.parentNode = null; }); this.children = []; }
+  }
+}
+const document = { createElement: (tag) => new El(tag) };
+const TOKEN = "";
+const state = { runId: "", overview: null, lastSeq: 0, follow: true, es: null };
+const progressEls = {
+  "#run-progress": new El("div"), "#rp-subject": new El("div"),
+  "#rp-agent": new El("span"), "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"), "#rp-turn": new El("span"),
+  "#rp-tokens": new El("span"), "#rp-last": new El("span"),
+  "#rp-tools": new El("span"), "#rp-timing": new El("div"),
+  "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
+  "#rp-turntiming": new El("span"), "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const transcriptEl = new El("div");
+const $ = (sel) => (sel === "#transcript" ? transcriptEl : progressEls[sel] || null);
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+let __timeoutSeq = 0;
+const __timeouts = {};
+function setTimeout(fn, ms) { __timeouts[++__timeoutSeq] = { fn, ms }; return __timeoutSeq; }
+function clearTimeout(id) { delete __timeouts[id]; }
+Date.now = () => Date.parse("2026-01-01T00:30:00Z");
+let overviewCalls = 0;
+function loadOverview() { overviewCalls += 1; }
+const streams = [];
+let apiCalls = [];
+let apiHandler = async (path) => { throw new Error("unexpected api " + path); };
+async function api(path) { apiCalls.push(path); return apiHandler(path); }
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = {};
+    this.closed = false;
+    streams.push(this);
+  }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  emit(type, data) {
+    if (type === "message") { if (this.onmessage) this.onmessage({ data }); return; }
+    if (type === "error" && this.onerror) { this.onerror({}); return; }
+    (this.listeners[type] || []).forEach((fn) => fn({ data }));
+  }
+  close() { this.closed = true; }
+}
+const EventSource = FakeEventSource;
+function allText(el) {
+  if (!el) return "";
+  let out = el.textContent || "";
+  (el.children || []).forEach((child) => { out += " " + allText(child); });
+  return out.split(/\s+/).join(" ").trim();
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+'''
 
     def test_follow_progress_header_and_activity_markup(self):
         panel = self._block('id="follow-dock"', 'data-panel="agents"')
@@ -8067,12 +12324,47 @@ console.log(JSON.stringify({
         self.assertIn('id="rp-subject" class="rp-subject" hidden', panel)
         self.assertIn(".run-progress .rp-subject {", self.html)
         self.assertIn(".run-progress .rp-subject[hidden] { display: none; }", self.html)
-        for element_id in ("rp-turn", "rp-tokens", "rp-last", "rp-api", "rp-tooltime",
+        for element_id in ("rp-tokens", "rp-last", "rp-api", "rp-tooltime",
                            "rp-turntiming"):
             self.assertIn('id="' + element_id + '" class="' + element_id + '" hidden',
                           panel)
-        self.assertIn('id="rp-timing" class="rp-line rp-timing" hidden', panel)
+        self.assertIn('id="rp-turn" class="rp-turn neutral" role="img" hidden', panel)
+        self.assertIn('id="rp-timing" class="rp-timing" hidden', panel)
         self.assertIn('id="rp-phases" class="rp-phases" hidden', panel)
+        # The left column holds the text rows under the info line; the right
+        # column (running time above the turn tile, time bar below) stays flush
+        # against the right edge of the header.
+        self.assertIn('<div class="rp-head">', panel)
+        self.assertIn('<div class="rp-left">', panel)
+        self.assertIn('<div class="rp-line rp-main">', panel)
+        self.assertIn('<div class="rp-side">', panel)
+        head = panel[panel.index('<div class="rp-head">'):panel.index('<div id="d-failure"')]
+        self.assertLess(head.index('<div class="rp-left">'),
+                        head.index('<div class="rp-side">'))
+        left = head[head.index('<div class="rp-left">'):head.index('<div class="rp-side">')]
+        for element_id in ("rp-agent", "rp-status", "rp-tokens",
+                           "rp-last", "rp-tools", "rp-turntiming", "rp-phases",
+                           "rp-action"):
+            self.assertIn('id="' + element_id + '"', left)
+        self.assertNotIn('id="rp-elapsed"', left)
+        self.assertLess(left.index('id="rp-turntiming"'), left.index('id="rp-phases"'))
+        self.assertLess(left.index('id="rp-phases"'), left.index('id="rp-action"'))
+        side = head[head.index('<div class="rp-side">'):]
+        self.assertIn('id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"',
+                      side)
+        self.assertIn('id="rp-turn"', side)
+        self.assertIn('id="rp-timing"', side)
+        self.assertLess(side.index('id="rp-elapsed"'), side.index('id="rp-turn"'))
+        self.assertLess(side.index('id="rp-turn"'), side.index('id="rp-timing"'))
+        self.assertIn('id="rp-api" class="rp-api" hidden', side)
+        self.assertIn('id="rp-tooltime" class="rp-tooltime" hidden', side)
+        self.assertIn('id="rp-api-label" class="rp-tlabel" hidden', side)
+        self.assertIn('id="rp-tooltime-label" class="rp-tlabel" hidden', side)
+        self.assertIn('<div class="rp-timing-track" aria-hidden="true">', side)
+        self.assertIn('<div class="rp-timing-labels">', side)
+        self.assertLess(side.index('<div class="rp-timing-track"'),
+                        side.index('<div class="rp-timing-labels">'))
+        self.assertNotIn('id="rp-turn"', panel[panel.index('<div id="rp-subject"'):panel.index('<div class="rp-line rp-main">')])
         self.assertIn('id="rp-status" class="rp-status" role="status" aria-live="polite"',
                       panel)
         self.assertIn('id="rp-action" class="rp-action" role="status" aria-live="polite"',
@@ -8090,11 +12382,86 @@ console.log(JSON.stringify({
         self.assertIn("#run-progress[hidden] { display: none; }", self.html)
         self.assertIn(".run-progress .rp-turn[hidden], .run-progress .rp-tokens[hidden],",
                       self.html)
-        self.assertIn(".run-progress .rp-last[hidden] { display: none; }", self.html)
-        self.assertIn(".run-progress .rp-tokens { color: var(--fg); }", self.html)
-        self.assertIn(".run-progress .rp-phases[hidden],", self.html)
-        self.assertIn(".run-progress .rp-turntiming[hidden] { display: none; }",
+        self.assertIn(".run-progress .rp-last[hidden], .run-progress .rp-phases[hidden],",
                       self.html)
+        self.assertIn(".run-progress .rp-tokens { color: var(--fg); }", self.html)
+        self.assertIn(".run-progress .rp-turntiming[hidden],", self.html)
+        self.assertIn(".run-progress .rp-tlabel[hidden] {", self.html)
+        self.assertIn(".run-progress .rp-head { display: flex; flex-wrap: nowrap;", self.html)
+        self.assertIn("justify-content: space-between;", self.html)
+        self.assertIn(".run-progress .rp-left { flex: 1 1 auto; min-width: 0;", self.html)
+        self.assertIn(".run-progress .rp-main { flex: 0 1 auto; min-width: 0; max-width: 100%; }",
+                      self.html)
+        # The side group stays a column: running time above the turn tile,
+        # time bar below, pinned flush right so a wider panel has no trailing
+        # gap.
+        side_css = self._block(".run-progress .rp-side", ".run-progress .rp-agent")
+        self.assertIn("flex: 0 0 auto;", side_css)
+        self.assertIn("flex-direction: column;", side_css)
+        self.assertNotIn("flex-direction: row;", side_css)
+        self.assertIn("margin-left: auto;", side_css)
+        self.assertIn("min-width: 150px;", side_css)
+        self.assertIn("align-self: flex-end;", self.html)
+        self.assertIn("border: 3px solid currentColor;", self.html)
+        self.assertIn("font-size: 40px;", self.html)
+        # The running clock is ~2x the old 12px inline label, right-aligned
+        # above the turn tile with tabular digits so ticking never jitters.
+        self.assertIn(".run-progress .rp-elapsed { align-self: flex-end; color: var(--fg);",
+                      self.html)
+        self.assertIn("font-family: var(--mono); font-size: 24px; line-height: 1.05;",
+                      self.html)
+        self.assertIn("font-variant-numeric: tabular-nums;", self.html)
+        self.assertIn("text-align: right; white-space: nowrap; }", self.html)
+        self.assertIn("height: var(--rp-turn-fill, 0%);", self.html)
+        # Continuous ramp: one interpolated --rp-turn-color drives border,
+        # text, tint and fill; no hard green/orange/red cutoff classes remain.
+        self.assertIn(".run-progress .rp-turn, .turn-tile {", self.html)
+        self.assertIn("color: var(--rp-turn-color, var(--dim));", self.html)
+        self.assertIn(".run-progress .rp-turn.neutral, .turn-tile.neutral { color: var(--dim); }", self.html)
+        self.assertNotIn(".run-progress .rp-turn.green {", self.html)
+        self.assertNotIn(".run-progress .rp-turn.orange {", self.html)
+        self.assertNotIn(".run-progress .rp-turn.red {", self.html)
+        self.assertIn("const FOLLOW_TURN_RAMP = [", self.html)
+        self.assertIn("function followTurnRampRgb(ratio) {", self.html)
+        self.assertIn("function followTurnTileModel(info) {", self.html)
+        # Compact tile shares the ramp styling at pause-button height.
+        self.assertIn(".turn-tile { flex: 0 0 auto; height: 22px; min-width: 26px;", self.html)
+        self.assertIn(".run-ctls { float: right; display: inline-flex; align-items: center; gap: 4px;", self.html)
+        self.assertIn(".q-row-ctls { position: absolute; top: 4px; right: 2px; display: inline-flex; align-items: center; gap: 4px; }", self.html)
+        # Time values overlay the bar in a separate label layer; coloured
+        # segments split by width alone, with no text or ellipsis clipping.
+        self.assertIn(".run-progress .rp-timing { position: relative; display: block; width: 100%;",
+                      self.html)
+        self.assertIn("min-height: 18px; border-radius: 4px;", self.html)
+        self.assertIn(".run-progress .rp-timing-track { position: absolute; inset: 0;",
+                      self.html)
+        self.assertIn(".run-progress .rp-api, .run-progress .rp-tooltime { flex: 0 0 auto;",
+                      self.html)
+        self.assertIn(".run-progress .rp-timing-labels { position: relative; z-index: 1;",
+                      self.html)
+        self.assertIn(".run-progress .rp-tlabel { min-width: 0; padding: 0 3px; background: transparent; color: var(--bg);",
+                      self.html)
+        self.assertNotIn(".run-progress .rp-tlabel { min-width: 0; padding: 0 3px; border-radius: 3px; background: var(--panel-2);",
+                         self.html)
+        self.assertIn(".run-progress .rp-api { background: var(--accent); color: var(--bg); }",
+                      self.html)
+        self.assertIn(".run-progress .rp-tooltime { background: var(--review); color: var(--bg); }",
+                      self.html)
+        self.assertNotIn(".run-progress .rp-timing::before", self.html)
+        self.assertNotIn(".run-progress .rp-api::before", self.html)
+        self.assertNotIn(".run-progress .rp-tooltime::before", self.html)
+        self.assertNotIn("linear-gradient(to right,", self.html)
+        self.assertNotIn("--rp-api-pct", self.html)
+        self.assertNotIn("min-width: max-content;", self.html)
+        self.assertIn(".run-progress .rp-left { flex-basis: 100%; }", self.html)
+        self.assertIn(".run-progress .rp-side { width: 100%; min-width: 0; margin-left: 0; display: grid;",
+                      self.html)
+        self.assertIn(".run-progress .rp-elapsed { grid-area: elapsed;", self.html)
+        self.assertIn(".run-progress .rp-turn { grid-area: turn; align-self: center; justify-self: end; font-size: 32px; }",
+                      self.html)
+        self.assertIn("#mapp #run-progress .rp-side { display: grid;", self.html)
+        self.assertIn("#mapp #run-progress .rp-elapsed { grid-area: elapsed;", self.html)
+        self.assertIn("font-size: 24px; color: var(--ms-fg-strong); }", self.html)
         self.assertIn(".ev.timing { display: flex;", self.html)
         # New activity styles use theme tokens (light/dark safe) and reset
         # detail indentation at phone width.
@@ -8107,6 +12474,13 @@ console.log(JSON.stringify({
         self.assertNotRegex(activity_css, r"#[0-9a-fA-F]{3,6}")
         self.assertIn("@media (max-width: 600px)", activity_css)
         self.assertIn(".ev-preview, .ev-details { margin-left: 0; }", activity_css)
+        timing_css = activity_css[activity_css.index(".run-progress .rp-timing {"):
+                                  activity_css.index(".run-progress .rp-turntiming {")]
+        self.assertNotIn("text-overflow", timing_css)
+        seg_css = timing_css[timing_css.index(".run-progress .rp-api, .run-progress .rp-tooltime {"):
+                             timing_css.index(".run-progress .rp-api { background:")]
+        self.assertNotIn("overflow", seg_css)
+        self.assertNotIn("text-overflow", seg_css)
         node = self._block("function eventNode", "function appendEvents")
         self.assertIn('return followThinkingNode(ev);', node)
         self.assertIn('return followToolStartNode(ev);', node)
@@ -8117,6 +12491,8 @@ console.log(JSON.stringify({
         self.assertNotIn("innerHTML", dom)
         self.assertNotIn("escHtml", dom)
         self.assertIn("followElement(", dom)
+        self.assertIn("followPaintTurnTile(model);", dom)
+        self.assertIn("followPaintTimeBar(model);", dom)
         self.assertIn("noteFollowEvent(ev);", self.html)
         self.assertIn("beginFollowRun(", self.html)
         self.assertIn("clearFollowActivity();", self.html)
@@ -8994,6 +13370,302 @@ console.log(JSON.stringify({ collapsed, expanded, streamedOpen, streamedClosed, 
         self.assertEqual(final["preview"], "final reasoning")
         self.assertEqual(final["body"], "final\nreasoning")
 
+    @unittest.skipUnless(NODE, "node is required to exercise edit diff rows")
+    def test_follow_edit_tool_rows_render_split_diff_with_counts(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.title = "";
+    this.type = "";
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  click() { (this.listeners.click || []).forEach((fn) => fn(this)); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_1" };
+const $ = () => null;
+function nodes(root) {
+  const out = [];
+  (function walk(el) { out.push(el); (el.children || []).forEach(walk); })(root);
+  return out;
+}
+function byClass(root, cls) {
+  return nodes(root).filter((n) => String(n.className || "").split(/\s+/).includes(cls));
+}
+function sideLines(side) {
+  return byClass(side, "ev-diff-line").map((l) => ({
+    cls: l.className, gutter: l.children[0].textContent, text: l.children[1].textContent,
+  }));
+}
+'''
+        body = r'''
+function statText(row) {
+  const s = byClass(row, "ev-diff-stat")[0];
+  return s ? s.children.map((c) => c.textContent).join(" ") : "";
+}
+const oldText = "alpha\nbeta\n<tag>\nomega";
+const newText = "alpha\nbeta changed\n<tag>\ngamma\nomega";
+const row = followToolStartNode({
+  type: "tool.execution_start", seq: 1, ts: "2026-01-01T00:00:00Z",
+  data: { toolCallId: "e1", toolName: "edit",
+          arguments: { path: "src/app.js", old_str: oldText, new_str: newText } },
+});
+const head = row.children[0];
+const details = row.children[2];
+const stat = byClass(row, "ev-diff-stat")[0];
+const before = {
+  cls: row.className,
+  expanded: head.attrs["aria-expanded"],
+  hidden: details.hidden,
+  role: details.attrs.role,
+  action: head.children[1].textContent,
+  stat: stat ? statText(row) : null,
+  statAdd: byClass(row, "ev-diff-add")[0].textContent,
+  statDel: byClass(row, "ev-diff-del")[0].textContent,
+  statLabel: stat.attrs["aria-label"],
+  colHeads: byClass(row, "ev-diff-col-head").map((c) => c.textContent),
+  tags: Array.from(new Set(nodes(row).map((n) => n.tag))),
+};
+const oldSide = byClass(row, "ev-diff-col-old")[0];
+const newSide = byClass(row, "ev-diff-col-new")[0];
+const diffBefore = { old: sideLines(oldSide), added: sideLines(newSide) };
+head.click();
+const opened = {
+  hidden: details.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: byClass(head, "ev-toggle-label")[0].textContent,
+};
+head.click();
+const closed = {
+  hidden: details.hidden,
+  expanded: head.attrs["aria-expanded"],
+  toggle: byClass(head, "ev-toggle-label")[0].textContent,
+};
+const completedReturn = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 2,
+  data: { toolCallId: "e1", success: true, result: { content: "updated" } },
+});
+const afterComplete = {
+  returned: completedReturn,
+  cls: row.className,
+  stat: statText(row),
+  diffStillThere: byClass(row, "ev-diff").length,
+  result: details.children[details.children.length - 1].textContent,
+};
+
+const longLine = "const payload = \"" + "L".repeat(600) + "\";";
+const longRow = followToolStartNode({
+  type: "tool.execution_start", seq: 3,
+  data: { toolCallId: "e2", toolName: "edit",
+          arguments: { path: "long.js", old_str: "short", new_str: "short\n" + longLine } },
+});
+const longAdded = sideLines(byClass(longRow, "ev-diff-col-new")[0]);
+const longOld = sideLines(byClass(longRow, "ev-diff-col-old")[0]);
+const longInfo = {
+  addedText: longAdded[longAdded.length - 1].text,
+  addedLen: longAdded[longAdded.length - 1].text.length,
+  addedKind: longAdded[longAdded.length - 1].cls,
+  oldLen: longOld.length,
+  stat: statText(longRow),
+  cssCols: null,
+};
+
+const writeRow = followToolStartNode({
+  type: "tool.execution_start", seq: 4,
+  data: { toolCallId: "e3", toolName: "write",
+          arguments: { path: "new.txt", content: "one\ntwo" } },
+});
+const writeOld = sideLines(byClass(writeRow, "ev-diff-col-old")[0]);
+const writeNew = sideLines(byClass(writeRow, "ev-diff-col-new")[0]);
+const writeInfo = {
+  stat: statText(writeRow),
+  old: writeOld,
+  new: writeNew,
+};
+
+const patchRow = followToolStartNode({
+  type: "tool.execution_start", seq: 5,
+  data: { toolCallId: "e4", toolName: "apply_patch",
+          arguments: { patch: "*** Begin Patch\n*** Update File: a.txt\n@@ -1,2 +1,2 @@\n keep\n-old line\n+new line\n*** End Patch" } },
+});
+const patchOld = sideLines(byClass(patchRow, "ev-diff-col-old")[0]);
+const patchNew = sideLines(byClass(patchRow, "ev-diff-col-new")[0]);
+const patchInfo = {
+  stat: statText(patchRow),
+  old: patchOld,
+  new: patchNew,
+};
+
+const noArgsRow = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 6,
+  data: { toolCallId: "m1", toolName: "edit", success: true, result: { content: "ok" } },
+});
+const malformedRow = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 7,
+  data: { toolCallId: "m2", toolName: "edit", success: true,
+          arguments: { path: "x.js", old_str: 42, new_str: { bad: true } },
+          result: { content: "ok" } },
+});
+const proseRow = followToolCompleteNode({
+  type: "tool.execution_complete", seq: 8,
+  data: { toolCallId: "m3", toolName: "edit", success: true,
+          arguments: { patch: "just prose with no hunk" }, result: { content: "ok" } },
+});
+const bail = {
+  noArgsStat: byClass(noArgsRow, "ev-diff-stat").length,
+  noArgsDiff: byClass(noArgsRow, "ev-diff").length,
+  noArgsChildren: noArgsRow.children[2].children.length,
+  noArgsText: noArgsRow.children[2].children[1].textContent,
+  malformedStat: byClass(malformedRow, "ev-diff-stat").length,
+  malformedArgs: malformedRow.children[2].children[1].textContent,
+  proseStat: byClass(proseRow, "ev-diff-stat").length,
+  proseArgs: proseRow.children[2].children[1].textContent,
+  detailsRole: noArgsRow.children[2].attrs.role || "",
+};
+
+const bashRow = followToolStartNode({
+  type: "tool.execution_start", seq: 9,
+  data: { toolCallId: "b1", toolName: "bash", arguments: { command: "ls -la" } },
+});
+const bash = {
+  stat: byClass(bashRow, "ev-diff-stat").length,
+  diff: byClass(bashRow, "ev-diff").length,
+  toggleIndex: bashRow.children[0].children.findIndex((c) => c.className === "ev-toggle-label"),
+  detailsChildren: bashRow.children[2].children.length,
+  args: bashRow.children[2].children[1].textContent,
+};
+
+const hostileRow = followToolStartNode({
+  type: "tool.execution_start", seq: 10,
+  data: { toolCallId: "e5", toolName: "str_replace",
+          arguments: { path: "x.html", old_str: "<img src=x onerror=\"boom()\">",
+                        new_str: "<script>alert(1)</script>" } },
+});
+const hostile = {
+  tags: Array.from(new Set(nodes(hostileRow).map((n) => n.tag))),
+  text: sideLines(byClass(hostileRow, "ev-diff-col-new")[0])[0].text,
+};
+
+console.log(JSON.stringify({
+  before, diffBefore, opened, closed, afterComplete, longInfo,
+  writeInfo, patchInfo, bail, bash, hostile,
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        before = report["before"]
+        self.assertEqual(before["cls"], "ev tool running")
+        self.assertEqual(before["expanded"], "false")
+        self.assertTrue(before["hidden"])
+        self.assertEqual(before["role"], "region")
+        self.assertEqual(before["action"], "Editing src/app.js")
+        self.assertEqual(before["stat"], "+2 -1")
+        self.assertEqual(before["statAdd"], "+2")
+        self.assertEqual(before["statDel"], "-1")
+        self.assertEqual(before["statLabel"], "2 lines added, 1 lines removed")
+        self.assertEqual(before["colHeads"], ["Original", "New"])
+        self.assertEqual(set(before["tags"]), {"div", "span", "pre", "button"})
+        old = report["diffBefore"]["old"]
+        new = report["diffBefore"]["added"]
+        self.assertEqual(old, [
+            {"cls": "ev-diff-line context", "gutter": "1", "text": "alpha"},
+            {"cls": "ev-diff-line removed", "gutter": "2", "text": "beta"},
+            {"cls": "ev-diff-line context", "gutter": "3", "text": "<tag>"},
+            {"cls": "ev-diff-line context", "gutter": "4", "text": "omega"},
+        ])
+        self.assertEqual(new, [
+            {"cls": "ev-diff-line context", "gutter": "1", "text": "alpha"},
+            {"cls": "ev-diff-line added", "gutter": "2", "text": "beta changed"},
+            {"cls": "ev-diff-line context", "gutter": "3", "text": "<tag>"},
+            {"cls": "ev-diff-line added", "gutter": "4", "text": "gamma"},
+            {"cls": "ev-diff-line context", "gutter": "5", "text": "omega"},
+        ])
+        self.assertFalse(report["opened"]["hidden"])
+        self.assertEqual(report["opened"]["expanded"], "true")
+        self.assertEqual(report["opened"]["toggle"], "hide")
+        self.assertTrue(report["closed"]["hidden"])
+        self.assertEqual(report["closed"]["expanded"], "false")
+        self.assertEqual(report["closed"]["toggle"], "details")
+        after = report["afterComplete"]
+        self.assertIsNone(after["returned"])
+        self.assertEqual(after["cls"], "ev tool ok")
+        self.assertEqual(after["stat"], "+2 -1")
+        self.assertEqual(after["diffStillThere"], 1)
+        self.assertEqual(after["result"], "updated")
+        long_info = report["longInfo"]
+        self.assertEqual(long_info["addedLen"], len(report["longInfo"]["addedText"]))
+        self.assertEqual(long_info["addedLen"], 600 + len('const payload = "";'))
+        self.assertEqual(long_info["addedKind"], "ev-diff-line added")
+        self.assertEqual(long_info["oldLen"], 1)
+        self.assertEqual(long_info["stat"], "+1 -0")
+        self.assertEqual(report["writeInfo"]["stat"], "+2 -0")
+        self.assertEqual(report["writeInfo"]["old"][0]["cls"], "ev-diff-line empty")
+        self.assertEqual(report["writeInfo"]["old"][0]["text"], "(empty)")
+        self.assertEqual([l["gutter"] for l in report["writeInfo"]["new"]], ["1", "2"])
+        self.assertEqual([l["text"] for l in report["writeInfo"]["new"]], ["one", "two"])
+        self.assertEqual([l["cls"] for l in report["writeInfo"]["new"]],
+                         ["ev-diff-line added", "ev-diff-line added"])
+        patch = report["patchInfo"]
+        self.assertEqual(patch["stat"], "+1 -1")
+        self.assertEqual([(l["cls"], l["gutter"], l["text"]) for l in patch["old"]], [
+            ("ev-diff-line context", "1", "keep"),
+            ("ev-diff-line removed", "2", "old line"),
+        ])
+        self.assertEqual([(l["cls"], l["gutter"], l["text"]) for l in patch["new"]], [
+            ("ev-diff-line context", "1", "keep"),
+            ("ev-diff-line added", "2", "new line"),
+        ])
+        bail = report["bail"]
+        self.assertEqual(bail["noArgsStat"], 0)
+        self.assertEqual(bail["noArgsDiff"], 0)
+        self.assertEqual(bail["noArgsChildren"], 4)
+        self.assertEqual(bail["noArgsText"], "(no arguments)")
+        self.assertEqual(bail["malformedStat"], 0)
+        self.assertIn("old_str", bail["malformedArgs"])
+        self.assertEqual(bail["proseStat"], 0)
+        self.assertIn("just prose with no hunk", bail["proseArgs"])
+        self.assertEqual(bail["detailsRole"], "")
+        bash = report["bash"]
+        self.assertEqual(bash["stat"], 0)
+        self.assertEqual(bash["diff"], 0)
+        self.assertEqual(bash["toggleIndex"], 2)
+        self.assertEqual(bash["detailsChildren"], 4)
+        self.assertIn("ls -la", bash["args"])
+        hostile = report["hostile"]
+        self.assertEqual(set(hostile["tags"]), {"div", "span", "pre", "button"})
+        self.assertEqual(hostile["text"], "<script>alert(1)</script>")
+
+    def test_follow_edit_diff_css_gutters_fit_and_stack_on_narrow(self):
+        css = self._block("/* Following panel run progress:", "  .composer { display: flex;")
+        for needle in (
+            ".ev-diff-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);",
+            ".ev-diff-col { min-width: 0; overflow-x: auto; }",
+            ".ev-diff-lines { width: max-content; min-width: 100%; }",
+            ".ev-diff-gutter {",
+            ".ev-diff-text {",
+            "white-space: pre;",
+            ".ev-diff-line.removed {",
+            ".ev-diff-line.added {",
+        ):
+            self.assertIn(needle, css)
+        narrow = self._block("@media (max-width: 900px) {", "@media (max-width: 420px)")
+        self.assertIn(".ev-diff-cols { grid-template-columns: minmax(0, 1fr); }", narrow)
+        self.assertIn(".ev-diff-col + .ev-diff-col { border-left: 0; border-top: 1px solid var(--line); }", narrow)
+        self.assertNotRegex(css, r"#[0-9a-fA-F]{3,6}")
+
     @unittest.skipUnless(NODE, "node is required to exercise live progress header")
     def test_follow_progress_header_updates_live_from_events(self):
         prelude = r'''
@@ -9136,13 +13808,13 @@ console.log(JSON.stringify({
         for key in ("turnHidden", "tokensHidden", "lastHidden"):
             self.assertTrue(initial[key])
         turn_start = report["turnStart"]
-        self.assertEqual(turn_start["turn"], "turn 1")
+        self.assertEqual(turn_start["turn"], "1")
         self.assertFalse(turn_start["turnHidden"])
         self.assertTrue(turn_start["tokensHidden"])
         self.assertTrue(turn_start["lastHidden"])
         self.assertIn("turn 1", turn_start["aria"])
         call_one = report["callOne"]
-        self.assertEqual(call_one["turn"], "turn 1")
+        self.assertEqual(call_one["turn"], "1")
         self.assertEqual(call_one["tokens"], "tokens 120 total")
         self.assertEqual(call_one["last"], "last call 120")
         self.assertFalse(call_one["tokensHidden"])
@@ -9163,7 +13835,7 @@ console.log(JSON.stringify({
         self.assertEqual(tool_failed["tools"], "2 tool calls · 1 failed")
         self.assertEqual(tool_failed["action"], "last: Failed: Reading file a.py")
         call_two = report["callTwo"]
-        self.assertEqual(call_two["turn"], "turn 2")
+        self.assertEqual(call_two["turn"], "2")
         self.assertEqual(call_two["tokens"], "tokens 700 total")
         self.assertEqual(call_two["last"], "last call 580")
         self.assertIn("turn 2 · tokens 700 total · last call 580", call_two["aria"])
@@ -9376,7 +14048,7 @@ console.log(JSON.stringify({ initial, opened, foreign, live, junk, done }));
         self.assertEqual(initial["timers"], 1)
         # The first usage frame paints turn, running total and last call.
         opened = report["opened"]
-        self.assertEqual(opened["turn"], "turn 4")
+        self.assertEqual(opened["turn"], "4")
         self.assertFalse(opened["turnHidden"])
         self.assertEqual(opened["tokens"], "tokens 10500 total")
         self.assertFalse(opened["tokensHidden"])
@@ -9387,14 +14059,14 @@ console.log(JSON.stringify({ initial, opened, foreign, live, junk, done }));
         self.assertEqual(report["foreign"], opened)
         # A later frame changes the last call while the total accumulates.
         live = report["live"]
-        self.assertEqual(live["turn"], "turn 5")
+        self.assertEqual(live["turn"], "5")
         self.assertEqual(live["tokens"], "tokens 21120 total")
         self.assertEqual(live["last"], "last call 2620")
         self.assertIn("turn 5 · tokens 21120 total · last call 2620", live["aria"])
         self.assertEqual(report["junk"], live)
         # A terminal status on the frame finishes the header and stops the clock.
         done = report["done"]
-        self.assertEqual(done["turn"], "turn 6")
+        self.assertEqual(done["turn"], "6")
         self.assertEqual(done["tokens"], "tokens 30000 total")
         self.assertEqual(done["last"], "last call 4000")
         self.assertEqual(done["timers"], 0)
@@ -9460,12 +14132,14 @@ const progressEls = {
   "#rp-timing": new El("div"),
   "#rp-api": new El("span"),
   "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
   "#rp-turntiming": new El("span"),
   "#rp-phases": new El("div"),
   "#rp-action": new El("div"),
 };
 for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
-                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
   progressEls[sel].hidden = true;
 }
 progressEls["#run-progress"].hidden = true;
@@ -9482,7 +14156,7 @@ const plainUsage = { running_total: 5000, last_call: 900, last_call_input: 850,
                      last_call_output: 50, requests: 2 };
 const runs = {
   run_live: { id: "run_live", status: "running", turns: 4, turn_id: "3",
-    timing: runTiming,
+    turn_limit: 120, timing: runTiming,
     usage: { running_total: 10500, last_call: 1280, last_call_input: 1200,
              last_call_output: 80, requests: 4 } },
   run_plain: { id: "run_plain", status: "completed", turns: 2, turn_id: "1" },
@@ -9530,15 +14204,18 @@ const EventSource = FakeEventSource;
     tokensHidden: progressEls["#rp-tokens"].hidden,
     last: progressEls["#rp-last"].textContent,
     lastHidden: progressEls["#rp-last"].hidden,
-    api: progressEls["#rp-api"].textContent,
+    api: progressEls["#rp-api-label"].textContent,
     apiHidden: progressEls["#rp-api"].hidden,
-    tooltime: progressEls["#rp-tooltime"].textContent,
+    tooltime: progressEls["#rp-tooltime-label"].textContent,
     turntiming: progressEls["#rp-turntiming"].textContent,
     phases: progressEls["#rp-phases"].textContent,
     phasesHidden: progressEls["#rp-phases"].hidden,
     timingHidden: progressEls["#rp-timing"].hidden,
     status: progressEls["#rp-status"].textContent,
     aria: progressEls["#run-progress"].attrs["aria-label"] || "",
+    turnTitle: progressEls["#rp-turn"].attrs["title"] || "",
+    turnClass: progressEls["#rp-turn"].className,
+    turnFill: progressEls["#rp-turn"].attrs["data-fill"] || "",
     runId: followActivity.runId,
   });
   state.runId = "run_live";
@@ -9550,6 +14227,7 @@ const EventSource = FakeEventSource;
   const streamUrl = es.url;
   es.emit("usage", JSON.stringify({
     run_id: "run_live", status: "running", turns: 5, turn_id: "4",
+    turn_limit: 120,
     usage: { running_total: 21120, last_call: 2620, last_call_input: 2500,
              last_call_output: 120, requests: 5 },
     timing: {
@@ -9576,6 +14254,7 @@ const EventSource = FakeEventSource;
   const batchOut = batchSeen;
   const plainStart = calls.length;
   state.runId = "run_plain";
+  state.overview = { active: [{ run_id: "run_plain", turn_limit: 60 }] };
   await loadEvents("run_plain");
   const fallback = snap();
   const fallbackCalls = calls.slice(plainStart);
@@ -9589,12 +14268,15 @@ const EventSource = FakeEventSource;
         report = json.loads(self._follow_dom_js(prelude, body))
         loaded = report["loaded"]
         self.assertEqual(loaded["runId"], "run_live")
-        self.assertEqual(loaded["turn"], "turn 4")
+        self.assertEqual(loaded["turn"], "4")
+        self.assertEqual(loaded["turnTitle"], "4/120 turns")
+        self.assertEqual(loaded["turnClass"], "rp-turn")
+        self.assertEqual(loaded["turnFill"], "3")
         self.assertEqual(loaded["tokens"], "tokens 10500 total")
         self.assertEqual(loaded["last"], "last call 1280")
         self.assertEqual(loaded["status"], "running")
-        self.assertEqual(loaded["api"], "api wait 1m 01s")
-        self.assertEqual(loaded["tooltime"], "tool time 42s")
+        self.assertEqual(loaded["api"], "api 1m 01s")
+        self.assertEqual(loaded["tooltime"], "tools 42s")
         self.assertEqual(loaded["turntiming"], "this turn: api wait 2.5s · tools 750ms")
         self.assertIn("phases: prompt 1.2s · model 1m 01s · tools 42s · verify 3s · settle 250ms",
                       loaded["phases"])
@@ -9604,11 +14286,14 @@ const EventSource = FakeEventSource;
         self.assertEqual(report["streamUrl"], "/api/runs/run_live/stream?after=0")
         # The named SSE usage frame updates the header live without reload.
         live = report["live"]
-        self.assertEqual(live["turn"], "turn 5")
+        self.assertEqual(live["turn"], "5")
+        self.assertEqual(live["turnTitle"], "5/120 turns")
+        self.assertEqual(live["turnClass"], "rp-turn")
+        self.assertEqual(live["turnFill"], "4")
         self.assertEqual(live["tokens"], "tokens 21120 total")
         self.assertEqual(live["last"], "last call 2620")
-        self.assertEqual(live["api"], "api wait 1m 02s")
-        self.assertEqual(live["tooltime"], "tool time 43s")
+        self.assertEqual(live["api"], "api 1m 02s")
+        self.assertEqual(live["tooltime"], "tools 43s")
         self.assertEqual(live["turntiming"], "this turn: api wait 3.1s · tools 850ms")
         self.assertIn("verify 0ms · settle 500ms", live["phases"])
         self.assertEqual(report["foreign"], live)
@@ -9620,19 +14305,25 @@ const EventSource = FakeEventSource;
                          ["/api/runs/run_plain/events?after=0",
                           "/api/runs/run_plain/usage"])
         self.assertEqual(fallback["runId"], "run_plain")
-        self.assertEqual(fallback["turn"], "turn 2")
+        self.assertEqual(fallback["turn"], "2")
+        self.assertEqual(fallback["turnTitle"], "2/60 turns")
+        self.assertEqual(fallback["turnClass"], "rp-turn")
+        self.assertEqual(fallback["turnFill"], "3")
         self.assertEqual(fallback["tokens"], "tokens 5000 total")
         self.assertEqual(fallback["last"], "last call 900")
         self.assertEqual(fallback["status"], "completed")
         # Top-level timing on the events response seeds the header too.
-        self.assertEqual(fallback["api"], "api wait 3s")
-        self.assertEqual(fallback["tooltime"], "tool time 2s")
+        self.assertEqual(fallback["api"], "api 3s")
+        self.assertEqual(fallback["tooltime"], "tools 2s")
         self.assertEqual(fallback["turntiming"], "this turn: api wait 3s · tools 2s")
         self.assertIn("model 3s · tools 2s", fallback["phases"])
         # A missing /usage route still paints the turn from the run payload.
         missing = report["missing"]
         self.assertEqual(missing["runId"], "run_none")
-        self.assertEqual(missing["turn"], "turn 1")
+        self.assertEqual(missing["turn"], "1")
+        self.assertEqual(missing["turnTitle"], "1 turn")
+        self.assertEqual(missing["turnClass"], "rp-turn neutral")
+        self.assertEqual(missing["turnFill"], "0")
         self.assertTrue(missing["tokensHidden"])
         self.assertTrue(missing["lastHidden"])
         # Without timing anywhere the timing rows stay hidden.
@@ -9728,8 +14419,8 @@ console.log(JSON.stringify({
         self.assertEqual(turn_timing["turnId"], "1")
         model = report["model"]
         self.assertEqual(model["elapsed"], "2m 03s")
-        self.assertEqual(model["apiWait"], "api wait 1m 01s")
-        self.assertEqual(model["toolTime"], "tool time 42s")
+        self.assertEqual(model["apiWait"], "api 1m 01s")
+        self.assertEqual(model["toolTime"], "tools 42s")
         self.assertEqual(model["turnTiming"],
                          "this turn: api wait 2.5s · tools 750ms")
         self.assertEqual(
@@ -9738,8 +14429,8 @@ console.log(JSON.stringify({
         text = report["modelText"]
         self.assertIn("2m 03s", text)
         self.assertIn("turn 2 · tokens 1000 total · last call 200", text)
-        self.assertIn("api wait 1m 01s", text)
-        self.assertIn("tool time 42s", text)
+        self.assertIn("api 1m 01s", text)
+        self.assertIn("tools 42s", text)
         self.assertIn("this turn: api wait 2.5s · tools 750ms", text)
         self.assertIn("phases: prompt 1.2s", text)
         # Without timing inputs the header omits every timing field.
@@ -9772,6 +14463,460 @@ console.log(JSON.stringify({
         self.assertEqual(report["formats"], [
             "0ms", "450ms", "1s", "1.5s", "12s", "1m 05s", "", "", "", "250ms",
         ])
+
+    @unittest.skipUnless(NODE, "node is required to exercise turn tile model")
+    def test_follow_header_turn_tile_and_time_bar_model(self):
+        body = r'''
+const cases = {
+  first: progressHeaderModel({ turn: 1, turnLimit: 120 }),
+  quarter: progressHeaderModel({ turn: 30, turnLimit: 120 }),
+  half: progressHeaderModel({ turn: 60, turnLimit: 120 }),
+  at75: progressHeaderModel({ turn: 90, turnLimit: 120 }),
+  at90: progressHeaderModel({ turn: 108, turnLimit: 120 }),
+  over: progressHeaderModel({ turn: 130, turnLimit: 120 }),
+  noLimit: progressHeaderModel({ turn: 3 }),
+  zeroLimit: progressHeaderModel({ turn: 3, turnLimit: 0 }),
+  snakeLimit: progressHeaderModel({ turn: 3, turn_limit: 120 }),
+  noTurns: progressHeaderModel({}),
+  zeroTurn: progressHeaderModel({ turn: 0, turnLimit: 120 }),
+  split: progressHeaderModel({ apiWaitMs: 300000, toolMs: 900000 }),
+  ratio90: progressHeaderModel({ apiWaitMs: 90000, toolMs: 10000 }),
+  ratio70: progressHeaderModel({ apiWaitMs: 70000, toolMs: 30000 }),
+  apiOnly: progressHeaderModel({ apiWaitMs: 5000, toolMs: 0 }),
+  toolOnly: progressHeaderModel({ apiWaitMs: 0, toolMs: 15000 }),
+  zeroTime: progressHeaderModel({ apiWaitMs: 0, toolMs: 0 }),
+  absentTime: progressHeaderModel({}),
+  hour: progressHeaderModel({ apiWaitMs: 3600000, toolMs: 60000 }),
+};
+const runLimit = followTelemetryRun(followTelemetryInit(), {
+  turns: 12, turn_limit: 120, usage: null });
+const runKept = followTelemetryRun(runLimit, { turns: 13 });
+const runZero = followTelemetryRun(runLimit, { turn_limit: 0 });
+const runAbsent = followTelemetryRun(runZero, { turns: 14 });
+const rowLimit = followActiveLimit({ active: [
+  { run_id: "r1", turn_limit: 80 }, { run_id: "r2", turn_limit: 0 },
+  { run_id: "r3" }] }, "r1");
+const rowZero = followActiveLimit({ active: [{ run_id: "r2", turn_limit: 0 }] }, "r2");
+const rowAbsent = followActiveLimit({ active: [{ run_id: "r3" }] }, "r3");
+const pick = (m) => ({ turnText: m.turnText, turnLimit: m.turnLimit,
+  turnUsed: m.turnUsed, turnFillPct: m.turnFillPct, turnColor: m.turnColor,
+  turnTooltip: m.turnTooltip, turnAria: m.turnAria, apiWait: m.apiWait,
+  toolTime: m.toolTime, apiPercent: m.apiPercent, toolPercent: m.toolPercent,
+  timeBar: m.timeBar });
+console.log(JSON.stringify({
+  cases: Object.fromEntries(Object.entries(cases).map(([k, v]) => [k, pick(v)])),
+  ramp: [0, 0.25, 0.5, 0.625, 0.75, 0.825, 0.9, 1, 1.5].map((r) => followTurnRampRgb(r)),
+  runLimit: runLimit.turnLimit, runKept: runKept.turnLimit,
+  runZero: runZero.turnLimit, runAbsent: runAbsent.turnLimit,
+  rowLimit: rowLimit, rowZero: rowZero, rowAbsent: rowAbsent,
+}));
+'''
+        report = json.loads(self._dock_js(
+            "// --8<-- follow-activity:pure",
+            "// --8<-- end follow-activity:pure", "", body))
+        cases = report["cases"]
+        first = cases["first"]
+        self.assertEqual(first["turnText"], "1")
+        self.assertEqual(first["turnUsed"], 1)
+        self.assertEqual(first["turnLimit"], 120)
+        self.assertEqual(first["turnFillPct"], 1)
+        self.assertEqual(first["turnColor"], "rgb(66, 185, 80)")
+        self.assertEqual(first["turnTooltip"], "1/120 turns")
+        self.assertEqual(first["turnAria"], "Turn 1 of 120")
+        self.assertEqual(cases["quarter"]["turnFillPct"], 25)
+        self.assertEqual(cases["quarter"]["turnColor"], "rgb(145, 182, 73)")
+        self.assertEqual(cases["half"]["turnFillPct"], 50)
+        self.assertEqual(cases["half"]["turnColor"], "rgb(227, 179, 65)")
+        self.assertEqual(cases["half"]["turnTooltip"], "60/120 turns")
+        self.assertEqual(cases["at75"]["turnFillPct"], 75)
+        self.assertEqual(cases["at75"]["turnColor"], "rgb(240, 136, 62)")
+        self.assertEqual(cases["at75"]["turnTooltip"], "90/120 turns")
+        self.assertEqual(cases["at90"]["turnFillPct"], 90)
+        self.assertEqual(cases["at90"]["turnColor"], "rgb(248, 81, 73)")
+        self.assertEqual(cases["over"]["turnFillPct"], 100)
+        self.assertEqual(cases["over"]["turnColor"], "rgb(248, 81, 73)")
+        # Piecewise RGB ramp: green 0 -> yellow 50 -> orange 75 -> red 90+,
+        # interpolating linearly between every pair of stops (no hard step).
+        self.assertEqual(report["ramp"], [
+            [63, 185, 80], [145, 182, 73], [227, 179, 65], [234, 158, 64],
+            [240, 136, 62], [244, 109, 68], [248, 81, 73], [248, 81, 73],
+            [248, 81, 73],
+        ])
+        # Absent or zero limits stay neutral with no fill and omit the limit.
+        for key in ("noLimit", "zeroLimit"):
+            case = cases[key]
+            self.assertEqual(case["turnText"], "3")
+            self.assertIsNone(case["turnLimit"])
+            self.assertIsNone(case["turnFillPct"])
+            self.assertEqual(case["turnColor"], "neutral")
+            self.assertEqual(case["turnTooltip"], "3 turns")
+            self.assertEqual(case["turnAria"], "Turn 3")
+        self.assertEqual(cases["snakeLimit"]["turnLimit"], 120)
+        self.assertEqual(cases["snakeLimit"]["turnColor"], "rgb(71, 185, 79)")
+        self.assertEqual(cases["zeroTurn"]["turnColor"], "rgb(63, 185, 80)")
+        self.assertEqual(cases["noTurns"]["turnText"], "")
+        self.assertIsNone(cases["noTurns"]["turnUsed"])
+        self.assertEqual(cases["noTurns"]["turnTooltip"], "")
+        self.assertEqual(cases["zeroTurn"]["turnText"], "0")
+        self.assertEqual(cases["zeroTurn"]["turnFillPct"], 0)
+        self.assertEqual(cases["zeroTurn"]["turnTooltip"], "0/120 turns")
+        # 5m api / 15m tools splits 25/75 with compact labels.
+        split = cases["split"]
+        self.assertEqual(split["apiWait"], "api 5m")
+        self.assertEqual(split["toolTime"], "tools 15m")
+        self.assertEqual(split["apiPercent"], 25)
+        self.assertEqual(split["toolPercent"], 75)
+        self.assertTrue(split["timeBar"])
+        # Lopsided splits stay proportional to total time, not label widths.
+        self.assertEqual(cases["ratio90"]["apiPercent"], 90)
+        self.assertEqual(cases["ratio90"]["toolPercent"], 10)
+        self.assertEqual(cases["ratio70"]["apiPercent"], 70)
+        self.assertEqual(cases["ratio70"]["toolPercent"], 30)
+        self.assertEqual(cases["hour"]["apiWait"], "api 1h")
+        self.assertEqual(cases["hour"]["toolTime"], "tools 1m")
+        # A zero side collapses so the other fills the whole bar.
+        api_only = cases["apiOnly"]
+        self.assertEqual(api_only["apiWait"], "api 5s")
+        self.assertEqual(api_only["toolTime"], "")
+        self.assertEqual(api_only["apiPercent"], 100)
+        self.assertEqual(api_only["toolPercent"], 0)
+        tool_only = cases["toolOnly"]
+        self.assertEqual(tool_only["apiWait"], "")
+        self.assertEqual(tool_only["toolTime"], "tools 15s")
+        self.assertEqual(tool_only["apiPercent"], 0)
+        self.assertEqual(tool_only["toolPercent"], 100)
+        for key in ("zeroTime", "absentTime"):
+            case = cases[key]
+            self.assertFalse(case["timeBar"])
+            self.assertEqual(case["apiWait"], "")
+            self.assertEqual(case["toolTime"], "")
+            self.assertEqual(case["apiPercent"], 0)
+            self.assertEqual(case["toolPercent"], 0)
+        # turn_limit from a run payload/SSE frame and an overview row.
+        self.assertEqual(report["runLimit"], 120)
+        self.assertEqual(report["runKept"], 120)
+        self.assertIsNone(report["runZero"])
+        self.assertIsNone(report["runAbsent"])
+        self.assertEqual(report["rowLimit"], 80)
+        self.assertIsNone(report["rowZero"])
+        self.assertIsNone(report["rowAbsent"])
+
+    def test_follow_header_graphics_are_mirrored_in_split_panel(self):
+        root = INDEX.parent / "panel"
+        core = (root / "panel-core.js").read_text(encoding="utf-8")
+        css = (root / "panel.css").read_text(encoding="utf-8")
+        shell = (root / "index.html").read_text(encoding="utf-8")
+        pure = self._block("// --8<-- follow-activity:pure",
+                           "// --8<-- end follow-activity:pure")
+        dom = self._block("// --8<-- follow-activity:dom",
+                          "// --8<-- end follow-activity:dom")
+        self.assertIn(pure, core)
+        self.assertIn(dom, core)
+        self.assertIn("function followActiveLimit(overview, runId) {", pure)
+        self.assertIn("function followTurnLimitValue(value) {", pure)
+        self.assertIn("function followPaintTurnTile(model) {", core)
+        self.assertIn("function followPaintTimeBar(model) {", core)
+        self.assertIn("function followTurnRampRgb(ratio) {", pure)
+        self.assertIn("function followTurnRampColor(ratio) {", pure)
+        self.assertIn("function followTurnTileModel(info) {", pure)
+        self.assertIn(".run-progress .rp-turn, .turn-tile {", css)
+        self.assertIn("color: var(--rp-turn-color, var(--dim));", css)
+        self.assertIn(".run-progress .rp-turn.neutral, .turn-tile.neutral { color: var(--dim); }",
+                      css)
+        self.assertNotIn(".run-progress .rp-turn.green {", css)
+        self.assertNotIn(".run-progress .rp-turn.orange {", css)
+        self.assertNotIn(".run-progress .rp-turn.red {", css)
+        self.assertIn(".turn-tile { flex: 0 0 auto; height: 22px; min-width: 26px;", css)
+        self.assertIn(".run-progress .rp-head { display: flex; flex-wrap: nowrap;", css)
+        self.assertIn("justify-content: space-between;", css)
+        self.assertIn(".run-progress .rp-left { flex: 1 1 auto; min-width: 0;", css)
+        self.assertIn(".run-progress .rp-side { flex: 0 0 auto; display: flex; flex-direction: column;",
+                      css)
+        self.assertIn("margin-left: auto;", css)
+        self.assertIn(".run-progress .rp-api { background: var(--accent); color: var(--bg); }",
+                      css)
+        self.assertIn(".run-progress .rp-tooltime { background: var(--review); color: var(--bg); }",
+                      css)
+        self.assertIn(".run-progress .rp-timing-track { position: absolute; inset: 0;", css)
+        self.assertIn(".run-progress .rp-timing-labels { position: relative; z-index: 1;", css)
+        self.assertIn(".run-progress .rp-tlabel { min-width: 0; padding: 0 3px; background: transparent; color: var(--bg);",
+                      css)
+        self.assertIn(".run-progress .rp-elapsed { align-self: flex-end; color: var(--fg);",
+                      css)
+        self.assertIn("font-family: var(--mono); font-size: 24px; line-height: 1.05;",
+                      css)
+        self.assertIn("#mapp #run-progress .rp-elapsed { grid-area: elapsed;", css)
+        self.assertIn("#mapp #run-progress .rp-side { display: grid;", css)
+        self.assertNotIn("linear-gradient(to right,", css)
+        self.assertIn('id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"',
+                      shell)
+        self.assertLess(shell.index('id="rp-elapsed"'), shell.index('id="rp-turn"'))
+        self.assertIn('id="rp-turn" class="rp-turn neutral" role="img" hidden', shell)
+        self.assertIn('id="rp-timing" class="rp-timing" hidden', shell)
+        self.assertIn('id="rp-api" class="rp-api" hidden', shell)
+        self.assertIn('id="rp-tooltime" class="rp-tooltime" hidden', shell)
+        self.assertIn('id="rp-api-label" class="rp-tlabel" hidden', shell)
+        self.assertIn('id="rp-tooltime-label" class="rp-tlabel" hidden', shell)
+        self.assertIn('<div class="rp-timing-track" aria-hidden="true">', shell)
+        self.assertIn('<div class="rp-timing-labels">', shell)
+        self.assertLess(shell.index('id="rp-turn"'), shell.index('id="rp-timing"'))
+
+    def test_follow_header_columns_and_timing_layers_parentage(self):
+        panel_dir = INDEX.parent / "panel"
+        docs = {"legacy": self.html,
+                "panel": (panel_dir / "index.html").read_text(encoding="utf-8")}
+        for label, doc in docs.items():
+            with self.subTest(shell=label):
+                tree = _PanelTree()
+                tree.feed(doc)
+                found = {}
+                positions = {}
+                for index, (tag, attr, depth, parent) in enumerate(tree.tags):
+                    if "id" in attr:
+                        found.setdefault(attr["id"], []).append(
+                            (tag, attr, depth, parent))
+                        positions[attr["id"]] = index
+                    if attr.get("class"):
+                        found.setdefault("." + attr["class"], []).append(
+                            (tag, attr, depth, parent))
+                        positions["." + attr["class"]] = index
+                for element_id in ("rp-turn", "rp-timing", "rp-turntiming",
+                                   "rp-phases", "rp-action", "rp-api",
+                                   "rp-tooltime", "rp-api-label",
+                                   "rp-tooltime-label", ".rp-head", ".rp-left",
+                                   ".rp-side", ".rp-line rp-main",
+                                   ".rp-timing-track", ".rp-timing-labels"):
+                    self.assertEqual(len(found.get(element_id, [])), 1, element_id)
+                def parent_class(key):
+                    parent = found[key][0][3]
+                    return parent[1].get("class", "") if parent else ""
+                for eid in ("rp-agent", "rp-status", "rp-tokens",
+                            "rp-last", "rp-tools"):
+                    self.assertEqual(parent_class(eid), "rp-line rp-main", eid)
+                for eid in ("rp-turntiming", "rp-phases", "rp-action"):
+                    self.assertEqual(parent_class(eid), "rp-left", eid)
+                self.assertEqual(parent_class(".rp-left"), "rp-head")
+                self.assertEqual(parent_class(".rp-side"), "rp-head")
+                for eid in ("rp-elapsed", "rp-turn", "rp-timing"):
+                    self.assertEqual(parent_class(eid), "rp-side", eid)
+                for eid in ("rp-api", "rp-tooltime"):
+                    self.assertEqual(parent_class(eid), "rp-timing-track", eid)
+                for eid in ("rp-api-label", "rp-tooltime-label"):
+                    self.assertEqual(parent_class(eid), "rp-timing-labels", eid)
+                self.assertLess(positions[".rp-left"], positions[".rp-side"])
+                self.assertLess(positions["rp-agent"], positions["rp-turntiming"])
+                self.assertLess(positions["rp-turntiming"], positions["rp-phases"])
+                self.assertLess(positions["rp-phases"], positions["rp-action"])
+                self.assertLess(positions["rp-action"], positions[".rp-side"])
+                self.assertLess(positions["rp-elapsed"], positions["rp-turn"])
+                self.assertLess(positions["rp-turn"], positions["rp-timing"])
+                self.assertLess(positions["rp-api"], positions["rp-tooltime"])
+                self.assertLess(positions["rp-api-label"],
+                                positions["rp-tooltime-label"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise turn tile DOM painting")
+    def test_follow_header_paints_turn_tile_and_time_bar(self):
+        prelude = r'''
+class Style {
+  constructor() { this.props = {}; this.width = ""; }
+  setProperty(k, v) { this.props[k] = String(v); }
+  getPropertyValue(k) { return this.props[k] || ""; }
+}
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.style = new Style();
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "" };
+const progressEls = {
+  "#run-progress": new El("div"), "#rp-subject": new El("div"),
+  "#rp-agent": new El("span"), "#rp-status": new El("span"),
+  "#rp-elapsed": new El("span"), "#rp-turn": new El("div"),
+  "#rp-tokens": new El("span"), "#rp-last": new El("span"),
+  "#rp-tools": new El("span"), "#rp-timing": new El("div"),
+  "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
+  "#rp-turntiming": new El("div"), "#rp-phases": new El("div"),
+  "#rp-action": new El("div"),
+};
+for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
+  progressEls[sel].hidden = true;
+}
+progressEls["#run-progress"].hidden = true;
+const $ = (sel) => progressEls[sel] || null;
+let __timerSeq = 0;
+const __timers = {};
+function setInterval(fn, ms) { __timers[++__timerSeq] = { fn, ms }; return __timerSeq; }
+function clearInterval(id) { delete __timers[id]; }
+Date.now = () => Date.parse("2026-01-01T00:30:00Z");
+'''
+        body = r'''
+const snap = () => ({
+  turnHidden: progressEls["#rp-turn"].hidden,
+  turn: progressEls["#rp-turn"].textContent,
+  turnClass: progressEls["#rp-turn"].className,
+  title: progressEls["#rp-turn"].attrs["title"] || "",
+  turnAria: progressEls["#rp-turn"].attrs["aria-label"] || "",
+  fillAttr: progressEls["#rp-turn"].attrs["data-fill"] || "",
+  fillVar: progressEls["#rp-turn"].style.getPropertyValue("--rp-turn-fill"),
+  colorVar: progressEls["#rp-turn"].style.getPropertyValue("--rp-turn-color"),
+  timingHidden: progressEls["#rp-timing"].hidden,
+  api: progressEls["#rp-api-label"].textContent,
+  apiHidden: progressEls["#rp-api"].hidden,
+  apiLabelHidden: progressEls["#rp-api-label"].hidden,
+  apiSegText: progressEls["#rp-api"].textContent,
+  apiTitle: progressEls["#rp-api"].attrs["title"] || "",
+  apiWidth: progressEls["#rp-api"].style.width || "",
+  tool: progressEls["#rp-tooltime-label"].textContent,
+  toolHidden: progressEls["#rp-tooltime"].hidden,
+  toolLabelHidden: progressEls["#rp-tooltime-label"].hidden,
+  toolSegText: progressEls["#rp-tooltime"].textContent,
+  toolTitle: progressEls["#rp-tooltime"].attrs["title"] || "",
+  toolWidth: progressEls["#rp-tooltime"].style.width || "",
+  subject: progressEls["#rp-subject"].textContent,
+  runAria: progressEls["#run-progress"].attrs["aria-label"] || "",
+});
+beginFollowRun({
+  id: "run_g", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z", turn_limit: 120,
+  timing: { enabled: true, model_wait_ms: 300000, tool_ms: 900000 },
+});
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 1 });
+const first = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 90 });
+const at75 = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 108 });
+const at90 = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 60,
+  timing: { enabled: true, model_wait_ms: 900000, tool_ms: 100000 } });
+const split90 = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 60,
+  timing: { enabled: true, model_wait_ms: 700000, tool_ms: 300000 } });
+const split70 = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 60,
+  timing: { enabled: true, model_wait_ms: 0, tool_ms: 120000 } });
+const toolOnly = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 60,
+  timing: { enabled: true, model_wait_ms: 0, tool_ms: 0 } });
+const zeroTime = snap();
+applyFollowTelemetry({ run_id: "run_g", status: "running", turns: 60, turn_limit: 0 });
+const zeroLimit = snap();
+clearFollowActivity();
+const cleared = snap();
+beginFollowRun({ id: "run_h", agent: "ops", status: "running",
+  started_at: "2026-01-01T00:00:00Z" });
+applyFollowTelemetry({ run_id: "run_h", status: "running", turns: 90 });
+const beforeOverview = snap();
+syncFollowSubject({ active: [{ run_id: "run_h", subject: "tile task", turn_limit: 120 }] });
+const afterOverview = snap();
+console.log(JSON.stringify({ first, at75, at90, split90, split70, toolOnly,
+  zeroTime, zeroLimit, cleared, beforeOverview, afterOverview }));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        first = report["first"]
+        self.assertFalse(first["turnHidden"])
+        self.assertEqual(first["turn"], "1")
+        self.assertEqual(first["turnClass"], "rp-turn")
+        self.assertEqual(first["title"], "1/120 turns")
+        self.assertEqual(first["turnAria"], "Turn 1 of 120")
+        self.assertEqual(first["fillAttr"], "1")
+        self.assertEqual(first["fillVar"], "1%")
+        self.assertEqual(first["colorVar"], "rgb(66, 185, 80)")
+        self.assertFalse(first["timingHidden"])
+        self.assertEqual(first["api"], "api 5m")
+        self.assertEqual(first["tool"], "tools 15m")
+        self.assertFalse(first["apiLabelHidden"])
+        self.assertFalse(first["toolLabelHidden"])
+        # Labels overlay the bar; the coloured segments carry no text.
+        self.assertEqual(first["apiSegText"], "")
+        self.assertEqual(first["toolSegText"], "")
+        self.assertEqual(first["apiWidth"], "25%")
+        self.assertEqual(first["toolWidth"], "75%")
+        self.assertEqual(first["apiTitle"], "api 5m · 25%")
+        self.assertEqual(first["toolTitle"], "tools 15m · 75%")
+        self.assertIn("api 5m", first["runAria"])
+        self.assertIn("tools 15m", first["runAria"])
+        at75 = report["at75"]
+        self.assertEqual(at75["turn"], "90")
+        self.assertEqual(at75["turnClass"], "rp-turn")
+        self.assertEqual(at75["colorVar"], "rgb(240, 136, 62)")
+        self.assertEqual(at75["title"], "90/120 turns")
+        self.assertEqual(at75["fillAttr"], "75")
+        self.assertEqual(at75["fillVar"], "75%")
+        at90 = report["at90"]
+        self.assertEqual(at90["turn"], "108")
+        self.assertEqual(at90["turnClass"], "rp-turn")
+        self.assertEqual(at90["colorVar"], "rgb(248, 81, 73)")
+        self.assertEqual(at90["fillAttr"], "90")
+        # Bar widths follow % of total time, even for lopsided splits.
+        split90 = report["split90"]
+        self.assertFalse(split90["apiHidden"])
+        self.assertFalse(split90["toolHidden"])
+        self.assertEqual((split90["apiWidth"], split90["toolWidth"]), ("90%", "10%"))
+        split70 = report["split70"]
+        self.assertFalse(split70["apiHidden"])
+        self.assertFalse(split70["toolHidden"])
+        self.assertEqual((split70["apiWidth"], split70["toolWidth"]), ("70%", "30%"))
+        tool_only = report["toolOnly"]
+        self.assertFalse(tool_only["timingHidden"])
+        self.assertEqual(tool_only["api"], "")
+        self.assertTrue(tool_only["apiHidden"])
+        self.assertEqual(tool_only["tool"], "tools 2m")
+        self.assertFalse(tool_only["toolHidden"])
+        self.assertEqual((tool_only["apiWidth"], tool_only["toolWidth"]), ("0%", "100%"))
+        zero_time = report["zeroTime"]
+        self.assertTrue(zero_time["timingHidden"])
+        self.assertEqual(zero_time["api"], "")
+        self.assertEqual(zero_time["tool"], "")
+        self.assertTrue(zero_time["apiHidden"])
+        self.assertTrue(zero_time["toolHidden"])
+        zero_limit = report["zeroLimit"]
+        self.assertEqual(zero_limit["turn"], "60")
+        self.assertEqual(zero_limit["turnClass"], "rp-turn neutral")
+        self.assertEqual(zero_limit["colorVar"], "var(--dim)")
+        self.assertEqual(zero_limit["title"], "60 turns")
+        self.assertEqual(zero_limit["turnAria"], "Turn 60")
+        self.assertEqual(zero_limit["fillAttr"], "0")
+        self.assertEqual(zero_limit["fillVar"], "0%")
+        cleared = report["cleared"]
+        self.assertTrue(cleared["turnHidden"])
+        self.assertEqual(cleared["turn"], "")
+        self.assertEqual(cleared["turnClass"], "rp-turn neutral")
+        self.assertEqual(cleared["title"], "")
+        self.assertEqual(cleared["turnAria"], "")
+        self.assertEqual(cleared["fillVar"], "0%")
+        self.assertTrue(cleared["timingHidden"])
+        before = report["beforeOverview"]
+        self.assertEqual(before["turnClass"], "rp-turn neutral")
+        self.assertEqual(before["colorVar"], "var(--dim)")
+        self.assertEqual(before["title"], "90 turns")
+        after = report["afterOverview"]
+        self.assertEqual(after["turn"], "90")
+        self.assertEqual(after["turnClass"], "rp-turn")
+        self.assertEqual(after["colorVar"], "rgb(240, 136, 62)")
+        self.assertEqual(after["title"], "90/120 turns")
+        self.assertEqual(after["fillAttr"], "75")
+        self.assertEqual(after["subject"], "tile task")
 
     @unittest.skipUnless(NODE, "node is required to exercise live timing header")
     def test_follow_header_renders_server_timing_and_hides_it_when_absent(self):
@@ -9811,12 +14956,14 @@ const progressEls = {
   "#rp-timing": new El("div"),
   "#rp-api": new El("span"),
   "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
   "#rp-turntiming": new El("span"),
   "#rp-phases": new El("div"),
   "#rp-action": new El("div"),
 };
 for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
-                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
   progressEls[sel].hidden = true;
 }
 progressEls["#run-progress"].hidden = true;
@@ -9850,9 +14997,9 @@ const snap = () => ({
   elapsed: progressEls["#rp-elapsed"].textContent,
   turn: progressEls["#rp-turn"].textContent,
   tokens: progressEls["#rp-tokens"].textContent,
-  tooltime: progressEls["#rp-tooltime"].textContent,
+  tooltime: progressEls["#rp-tooltime-label"].textContent,
   tooltimeHidden: progressEls["#rp-tooltime"].hidden,
-  api: progressEls["#rp-api"].textContent,
+  api: progressEls["#rp-api-label"].textContent,
   apiHidden: progressEls["#rp-api"].hidden,
   turntiming: progressEls["#rp-turntiming"].textContent,
   turntimingHidden: progressEls["#rp-turntiming"].hidden,
@@ -9896,9 +15043,9 @@ console.log(JSON.stringify({
         report = json.loads(self._follow_dom_js(prelude, body))
         seeded = report["seeded"]
         self.assertEqual(seeded["elapsed"], "2m 03s")
-        self.assertEqual(seeded["api"], "api wait 1m 01s")
+        self.assertEqual(seeded["api"], "api 1m 01s")
         self.assertFalse(seeded["apiHidden"])
-        self.assertEqual(seeded["tooltime"], "tool time 42s")
+        self.assertEqual(seeded["tooltime"], "tools 42s")
         self.assertFalse(seeded["tooltimeHidden"])
         self.assertEqual(
             seeded["phases"],
@@ -9907,11 +15054,11 @@ console.log(JSON.stringify({
         self.assertFalse(seeded["timingHidden"])
         self.assertTrue(seeded["turntimingHidden"])
         live = report["live"]
-        self.assertEqual(live["turn"], "turn 2")
+        self.assertEqual(live["turn"], "2")
         self.assertEqual(live["tokens"], "tokens 1000 total")
         self.assertEqual(live["turntiming"], "this turn: api wait 2.5s · tools 750ms")
         self.assertFalse(live["turntimingHidden"])
-        for bit in ("2m 03s", "api wait 1m 01s", "tool time 42s",
+        for bit in ("2m 03s", "api 1m 01s", "tools 42s",
                     "this turn: api wait 2.5s · tools 750ms",
                     "phases: prompt 1.2s"):
             self.assertIn(bit, live["aria"])
@@ -9919,8 +15066,8 @@ console.log(JSON.stringify({
         self.assertEqual(report["foreign"], live)
         # A frame without timing leaves the previous timing visible.
         no_timing = report["noTimingFrame"]
-        self.assertEqual(no_timing["api"], "api wait 1m 01s")
-        self.assertEqual(no_timing["turn"], "turn 3")
+        self.assertEqual(no_timing["api"], "api 1m 01s")
+        self.assertEqual(no_timing["turn"], "3")
         # AGENTS_RUN_TIMING=off returns timing.enabled false: fields no-op.
         disabled = report["disabled"]
         for key in ("api", "tooltime", "turntiming", "phases"):
@@ -9928,7 +15075,7 @@ console.log(JSON.stringify({
         for key in ("apiHidden", "tooltimeHidden", "turntimingHidden",
                     "phasesHidden", "timingHidden"):
             self.assertTrue(disabled[key])
-        self.assertEqual(disabled["turn"], "turn 3")
+        self.assertEqual(disabled["turn"], "3")
         self.assertEqual(disabled["tokens"], "tokens 1000 total")
         self.assertEqual(disabled["timers"], 0)
         cleared = report["cleared"]
@@ -10106,6 +15253,124 @@ console.log(JSON.stringify({
         node = self._block("function eventNode", "function appendEvents")
         self.assertIn('return followTimingEventNode(ev);', node)
 
+    @unittest.skipUnless(NODE, "node is required to exercise seeded resumed turn labels")
+    def test_follow_resumed_turn_rows_continue_the_seeded_header_numbering(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.tag = tag;
+    this.className = "";
+    this.hidden = false;
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  append(...items) { items.forEach((item) => this.children.push(item)); }
+  addEventListener(type, fn) {
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+  get textContent() { return this._text || ""; }
+  set textContent(value) { this._text = String(value == null ? "" : value); }
+}
+const document = { createElement: (tag) => new El(tag) };
+const state = { runId: "run_live" };
+const $ = () => null;
+function setInterval() { return 1; }
+function clearInterval() {}
+'''
+        body = r'''
+const rawTiming = {
+  enabled: true,
+  turns: [{ turn_id: "5", model_wait_ms: 3100, tool_ms: 850, tool_calls: 2 }],
+};
+const seedTelemetry = followTelemetryRun(followTelemetryInit(), {
+  turn_seed: 33, turns: 39, turn_id: "5",
+});
+followActivity.telemetry = seedTelemetry;
+followActivity.timing = followTimingSnapshot(followTimingInit(), rawTiming);
+const shape = (node) => (node ? {
+  label: node.children[0].textContent,
+  text: node.children[1].textContent,
+} : null);
+const seededRow = shape(followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 60000, data: { turnId: "5" },
+}));
+const subRow = shape(followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 2500, agentId: "w-a",
+  data: { turnId: "1", parentToolCallId: "call-a" },
+}));
+const seededHeader = progressHeaderModel({
+  agent: "frontend", status: "running", startedMs: 0, nowMs: 0,
+  turn: followTurnNumber(seedTelemetry),
+  turnTiming: followTurnTiming(followActivity.timing, seedTelemetry),
+});
+const fallbackLookup = followTurnTiming(followActivity.timing, {
+  turnId: "", turns: 39, turnSeed: 33,
+});
+const freshTelemetry = followTelemetryRun(followTelemetryInit(), {
+  turn_seed: 0, turns: 2, turn_id: "1",
+});
+followActivity.telemetry = freshTelemetry;
+const freshRow = shape(followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 60000, data: { turnId: "1" },
+}));
+// Replay: beginFollowRun seeds from the run payload before stored rows render.
+beginFollowRun({
+  id: "run_rep", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z", turn_seed: 33, turns: 39,
+  turn_id: "5", timing: rawTiming,
+});
+const replaySeed = followActivity.telemetry.turnSeed;
+const replayRow = shape(followTimingEventNode({
+  type: "assistant.turn_end", duration_ms: 60000, data: { turnId: "5" },
+}));
+// Live SSE usage frame keeps the seed and the header rollup in step.
+applyFollowTelemetry({
+  run_id: "run_rep", status: "running", turns: 40, turn_id: "6",
+  turn_seed: 33, timing: rawTiming,
+});
+const liveTurn = followTurnNumber(followActivity.telemetry);
+const liveSeed = followActivity.telemetry.turnSeed;
+console.log(JSON.stringify({
+  seedValue: seedTelemetry.turnSeed,
+  seededRow, subRow,
+  header: { turn: seededHeader.turn, turnTiming: seededHeader.turnTiming },
+  fallbackTurnId: fallbackLookup && fallbackLookup.turnId,
+  freshSeed: freshTelemetry.turnSeed, freshRow,
+  replaySeed, replayRow, liveTurn, liveSeed,
+}));
+'''
+        report = json.loads(self._follow_dom_js(prelude, body))
+        self.assertEqual(report["seedValue"], 33)
+        self.assertEqual(report["seededRow"], {
+            "label": "turn 39",
+            "text": "1m 00s · api wait 3.1s · tools 850ms",
+        })
+        self.assertEqual(report["subRow"], {
+            "label": "subagent turn 2", "text": "2.5s",
+        })
+        self.assertEqual(report["header"], {
+            "turn": "turn 39",
+            "turnTiming": "this turn: api wait 3.1s · tools 850ms",
+        })
+        # A seeded cumulative header count still resolves the raw turn rollup.
+        self.assertEqual(report["fallbackTurnId"], "5")
+        self.assertEqual(report["freshSeed"], 0)
+        self.assertEqual(report["freshRow"], {
+            "label": "turn 2", "text": "1m 00s",
+        })
+        self.assertEqual(report["replaySeed"], 33)
+        self.assertEqual(report["replayRow"], {
+            "label": "turn 39",
+            "text": "1m 00s · api wait 3.1s · tools 850ms",
+        })
+        self.assertEqual(report["liveSeed"], 33)
+        self.assertEqual(report["liveTurn"], 40)
+
     @unittest.skipUnless(NODE, "node is required to exercise subagent turn telemetry")
     def test_follow_subagent_turns_and_terminal_notices_stay_labeled(self):
         body = r'''
@@ -10229,11 +15494,13 @@ const progressEls = {
   "#rp-tokens": new El("span"), "#rp-last": new El("span"),
   "#rp-tools": new El("span"), "#rp-timing": new El("div"),
   "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
   "#rp-turntiming": new El("span"), "#rp-phases": new El("div"),
   "#rp-action": new El("div"),
 };
 for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
-                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
   progressEls[sel].hidden = true;
 }
 progressEls["#run-progress"].hidden = true;
@@ -10370,7 +15637,7 @@ console.log(JSON.stringify({
         # Unmatched completions do not steal another open tool's running slot.
         self.assertEqual(before["running"], 2)
         self.assertEqual(before["tools"], "2 tool calls · 2 running · 1 failed")
-        self.assertEqual(before["turn"], "turn 51")
+        self.assertEqual(before["turn"], "51")
         self.assertEqual(before["timers"], 1)
         stopped = report["stopped"]
         # A turn-budget notice is terminal: clock stops, running indicators
@@ -10411,8 +15678,7 @@ console.log(JSON.stringify({
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["running"], 0)
         self.assertEqual(failed["timers"], 0)
-        self.assertEqual(failed["turn"],
-                         "turn 60 main · 59 subagent turns · 119 total turns")
+        self.assertEqual(failed["turn"], "60")
         self.assertIn("turn 60 main · 59 subagent turns · 119 total turns",
                       failed["aria"])
         # A late completion after the stop updates its row without reopening
@@ -10439,6 +15705,577 @@ console.log(JSON.stringify({
         self.assertEqual(result_done["timers"], 0)
         self.assertEqual(result_done["tools"], "0 tool calls")
         self.assertEqual(result_done["action"], "last: Run completed (exit 0)")
+
+    @unittest.skipUnless(NODE, "node is required to exercise validation rows")
+    def test_split_panel_handles_run_validating_and_repairing_like_legacy(self):
+        # PR #1786 added run.validating/run.repairing to the legacy shell only;
+        # the split follow activity and event renderer must match it.
+        panel = INDEX.parent / "panel"
+        sources = {
+            "legacy": (self.html, self.html, self.html),
+            "split": (
+                (panel / "panel-core.js").read_text(encoding="utf-8"),
+                (panel / "panel-history.js").read_text(encoding="utf-8"),
+                (panel / "panel-views.js").read_text(encoding="utf-8"),
+            ),
+        }
+
+        def take(text, start, end):
+            at = text.index(start)
+            return text[at:text.index(end, at)]
+
+        body = r'''
+const snap = (key) => ({
+  key,
+  status: progressEls["#rp-status"].textContent,
+  action: progressEls["#rp-action"].textContent,
+  lastAction: followActivity.lastAction,
+  activeAction: followActivity.activeAction,
+  terminal: followActivity.terminal,
+  rows: transcriptEl.children.map((n) => ({
+    cls: n.className,
+    kids: n.children.map((c) => ({
+      tag: c.tag, cls: c.className, text: c.textContent,
+    })),
+  })),
+});
+const ev = (seq, type, data) => ({
+  seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+});
+beginFollowRun({ id: "run_v", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z" });
+appendEvents([ev(1, "run.validating", { phase: "result.json (schema)" })]);
+const validating = snap("validating");
+appendEvents([ev(2, "run.repairing",
+  { errors: ["missing summary", "bad status"] })]);
+const repairing = snap("repairing");
+appendEvents([ev(3, "run.validating", {})]);
+const validatingDefault = snap("validatingDefault");
+appendEvents([ev(4, "run.repairing", {})]);
+const repairingDefault = snap("repairingDefault");
+appendEvents([ev(5, "result", { exitCode: 0 })]);
+appendEvents([ev(6, "run.repairing", { errors: ["late"] })]);
+const terminalRepairing = snap("terminalRepairing");
+console.log(JSON.stringify({ validating, repairing, validatingDefault,
+  repairingDefault, terminalRepairing }));
+'''
+        reports = {}
+        for label, (core, history, views) in sources.items():
+            js = "\n".join([
+                take(core, "// --8<-- follow-activity:pure",
+                     "// --8<-- end follow-activity:pure"),
+                take(history, "// --8<-- follow-diff:pure",
+                     "// --8<-- end follow-diff:pure"),
+                take(core, "// --8<-- follow-activity:dom",
+                     "// --8<-- end follow-activity:dom"),
+                take(views, "// --8<-- follow-diff:dom",
+                     "// --8<-- end follow-diff:dom"),
+                take(history, "// --8<-- follow-model-call:dom",
+                     "// --8<-- end follow-model-call:dom"),
+                take(views, "function eventNode", "// --8<-- log-follower:pure"),
+                self._follow_stream_prelude(),
+                body,
+            ])
+            out = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                                 text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            reports[label] = json.loads(out.stdout)
+        self.assertEqual(reports["split"], reports["legacy"])
+        validating = reports["legacy"]["validating"]
+        self.assertEqual(validating["status"], "running")
+        self.assertEqual(validating["lastAction"], "Validating result.json")
+        self.assertTrue(validating["activeAction"])
+        self.assertEqual(validating["rows"][-1], {
+            "cls": "ev dim",
+            "kids": [
+                {"tag": "span", "cls": "k", "text": "validating"},
+                {"tag": "span", "cls": "txt", "text": "result.json (schema)"},
+            ],
+        })
+        repairing = reports["legacy"]["repairing"]
+        self.assertEqual(repairing["lastAction"], "Repairing result.json")
+        self.assertTrue(repairing["activeAction"])
+        self.assertEqual(repairing["rows"][-1], {
+            "cls": "ev dim",
+            "kids": [
+                {"tag": "span", "cls": "k", "text": "repairing"},
+                {"tag": "span", "cls": "txt", "text": "missing summary"},
+            ],
+        })
+        for key, label in (("validatingDefault", "validating"),
+                           ("repairingDefault", "repairing")):
+            row = reports["legacy"][key]["rows"][-1]
+            self.assertEqual(row["kids"][0]["text"], label)
+            self.assertEqual(row["kids"][1]["text"], "result.json")
+        terminal = reports["legacy"]["terminalRepairing"]
+        self.assertTrue(terminal["terminal"])
+        self.assertFalse(terminal["activeAction"])
+        self.assertEqual(terminal["status"], "completed")
+        self.assertEqual(terminal["rows"][-1]["kids"][1]["text"], "late")
+
+    @unittest.skipUnless(NODE, "node is required to exercise the live stream")
+    def test_follow_stream_end_and_error_resync_instead_of_finalizing_live_run(self):
+        prelude = self._follow_stream_prelude()
+        body = r'''
+(async () => {
+  const ev = (seq, type, data) => ({
+    seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+  });
+  const baseEvents = [
+    ev(1, "assistant.turn_start", { turnId: "0" }),
+    ev(2, "tool.execution_start", { toolCallId: "call-1", toolName: "bash",
+      arguments: { command: "pytest -q" } }),
+    ev(3, "tool.execution_start", { toolCallId: "call-2", toolName: "bash",
+      arguments: { command: "git status" } }),
+  ];
+  let resyncEvents = [];
+  let resyncStatus = "running";
+  apiHandler = async (path) => {
+    if (path === "/api/runs/run_live/events?after=0") {
+      return { run: { id: "run_live", status: "running", agent: "frontend",
+        started_at: "2026-01-01T00:00:00Z", usage: {} }, events: baseEvents };
+    }
+    const m = path.match(/^\/api\/runs\/run_live\/events\?after=(\d+)$/);
+    if (m) {
+      return { run: { id: "run_live", status: resyncStatus, usage: {} },
+               events: resyncEvents };
+    }
+    throw new Error("unexpected api " + path);
+  };
+  const snap = () => ({
+    running: followActivity.running,
+    completed: followActivity.completed,
+    failed: followActivity.failed,
+    terminal: followActivity.terminal,
+    status: progressEls["#rp-status"].textContent,
+    tools: progressEls["#rp-tools"].textContent,
+    streams: streams.map((s) => ({ url: s.url, closed: s.closed })),
+    rows: transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) })),
+    overview: overviewCalls,
+  });
+  state.runId = "run_live";
+  await loadEvents("run_live");
+  const loaded = snap();
+  startStream("run_live");
+  const first = streams[streams.length - 1];
+  const firstUrl = first.url;
+  // The server ends the stream at its deadline while the run is still active;
+  // meanwhile call-1 finished and was persisted.
+  resyncEvents = [
+    ev(4, "tool.execution_complete", { toolCallId: "call-1", success: true,
+      result: { content: "all good" } }),
+  ];
+  first.emit("end");
+  await settle();
+  const afterEnd = snap();
+  // The reconnected stream drops (error) while call-2 finishes.
+  const second = streams[streams.length - 1];
+  resyncEvents = [
+    ev(5, "tool.execution_complete", { toolCallId: "call-2", success: false,
+      error: { message: "boom" }, result: { content: "" } }),
+  ];
+  second.emit("error");
+  const pending = Object.keys(__timeouts);
+  if (pending.length) {
+    const timer = __timeouts[pending[0]];
+    delete __timeouts[pending[0]];
+    timer.fn();
+  }
+  await settle();
+  const afterError = snap();
+  console.log(JSON.stringify({
+    loaded, firstUrl, afterEnd, afterError,
+    secondUrl: second.url, thirdUrl: streams.length > 2 ? streams[2].url : null,
+    apiCalls,
+  }));
+})();
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        loaded = report["loaded"]
+        self.assertEqual(loaded["running"], 2)
+        self.assertEqual(loaded["tools"], "0 tool calls · 2 running")
+        self.assertEqual(loaded["status"], "running")
+        self.assertFalse(loaded["terminal"])
+        self.assertEqual(len(loaded["rows"]), 2)
+        for row in loaded["rows"]:
+            self.assertEqual(row["cls"], "ev tool running")
+        self.assertEqual(report["firstUrl"], "/api/runs/run_live/stream?after=3")
+        # A stream end is not a stopped run: resync applies the missed
+        # completion, keeps the run active, and reconnects from the last seq.
+        after_end = report["afterEnd"]
+        self.assertFalse(after_end["terminal"])
+        self.assertEqual(after_end["status"], "running")
+        self.assertEqual(after_end["running"], 1)
+        self.assertEqual(after_end["completed"], 1)
+        self.assertEqual(after_end["tools"], "1 tool call · 1 running")
+        self.assertEqual(report["secondUrl"], "/api/runs/run_live/stream?after=4")
+        self.assertEqual(len(after_end["streams"]), 2)
+        self.assertTrue(after_end["streams"][0]["closed"])
+        self.assertEqual(after_end["overview"], 1)
+        rows = after_end["rows"]
+        self.assertEqual(rows[0]["cls"], "ev tool ok")
+        self.assertIn("Running tests: pytest -q", rows[0]["text"])
+        self.assertEqual(rows[1]["cls"], "ev tool running")
+        for row in rows:
+            self.assertNotIn("stopped", row["cls"])
+        # A stream error behaves the same through the reconnect timer.
+        after_error = report["afterError"]
+        self.assertFalse(after_error["terminal"])
+        self.assertEqual(after_error["status"], "running")
+        self.assertEqual(after_error["running"], 0)
+        self.assertEqual(after_error["completed"], 2)
+        self.assertEqual(after_error["failed"], 1)
+        self.assertEqual(after_error["tools"], "2 tool calls · 1 failed")
+        self.assertEqual(report["thirdUrl"], "/api/runs/run_live/stream?after=5")
+        self.assertEqual(len(after_error["streams"]), 3)
+        self.assertTrue(after_error["streams"][1]["closed"])
+        rows = after_error["rows"]
+        self.assertEqual(rows[1]["cls"], "ev tool bad")
+        self.assertIn("Running command: git status", rows[1]["text"])
+        self.assertIn("/api/runs/run_live/events?after=3", report["apiCalls"])
+        self.assertIn("/api/runs/run_live/events?after=4", report["apiCalls"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the live stream")
+    def test_follow_stream_end_finalizes_only_when_the_run_is_terminal(self):
+        prelude = self._follow_stream_prelude()
+        body = r'''
+(async () => {
+  const ev = (seq, type, data) => ({
+    seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+  });
+  const baseEvents = [
+    ev(1, "assistant.turn_start", { turnId: "0" }),
+    ev(2, "tool.execution_start", { toolCallId: "call-1", toolName: "bash",
+      arguments: { command: "pytest -q" } }),
+  ];
+  apiHandler = async (path) => {
+    if (path === "/api/runs/run_live/events?after=0") {
+      return { run: { id: "run_live", status: "running", agent: "frontend",
+        started_at: "2026-01-01T00:00:00Z", usage: {} }, events: baseEvents };
+    }
+    if (path === "/api/runs/run_live/events?after=2") {
+      return {
+        run: { id: "run_live", status: "completed", usage: {},
+               ended_at: "2026-01-01T00:05:00Z" },
+        events: [ev(3, "tool.execution_complete", { toolCallId: "call-1",
+          success: true, result: { content: "all good" } })],
+      };
+    }
+    throw new Error("unexpected api " + path);
+  };
+  state.runId = "run_live";
+  await loadEvents("run_live");
+  startStream("run_live");
+  const es = streams[streams.length - 1];
+  es.emit("end");
+  await settle();
+  console.log(JSON.stringify({
+    terminal: followActivity.terminal,
+    status: progressEls["#rp-status"].textContent,
+    running: followActivity.running,
+    completed: followActivity.completed,
+    tools: progressEls["#rp-tools"].textContent,
+    streams: streams.map((s) => ({ url: s.url, closed: s.closed })),
+    rows: transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) })),
+    timeouts: Object.keys(__timeouts).length,
+  }));
+})();
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        self.assertTrue(report["terminal"])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["running"], 0)
+        self.assertEqual(report["completed"], 1)
+        self.assertEqual(report["tools"], "1 tool call")
+        # A terminal resync finalizes and does not open another stream.
+        self.assertEqual(len(report["streams"]), 1)
+        self.assertTrue(report["streams"][0]["closed"])
+        self.assertEqual(report["timeouts"], 0)
+        self.assertEqual(report["rows"][0]["cls"], "ev tool ok")
+        self.assertIn("Running tests: pytest -q", report["rows"][0]["text"])
+
+    def test_follow_duplicate_and_parallel_tool_calls_decrement_running(self):
+        prelude = self._follow_stream_prelude()
+        body = r'''
+const ev = (seq, type, data) => ({
+  seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+});
+const snap = () => ({
+  running: followActivity.running,
+  completed: followActivity.completed,
+  failed: followActivity.failed,
+  tools: progressEls["#rp-tools"].textContent,
+  rows: transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) })),
+});
+beginFollowRun({ id: "run_live", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z" });
+appendEvents([
+  ev(1, "tool.execution_start", { toolCallId: "c1", toolName: "bash",
+    arguments: { command: "pytest -q" } }),
+  ev(2, "tool.execution_start", { toolCallId: "c2", toolName: "bash",
+    arguments: { command: "git status" } }),
+  // The CLI reuses the same toolCallId for a retried call: one open slot and
+  // one row, never a second row that stays running forever.
+  ev(3, "tool.execution_start", { toolCallId: "c2", toolName: "bash",
+    arguments: { command: "git status" } }),
+]);
+const parallel = snap();
+appendEvents([ev(4, "tool.execution_complete", { toolCallId: "c2",
+  success: false, error: { message: "boom" }, result: { content: "" } })]);
+const firstDone = snap();
+appendEvents([ev(5, "tool.execution_complete", { toolCallId: "c1",
+  success: true, result: { content: "ok" } })]);
+const allDone = snap();
+beginFollowRun({ id: "run_denied", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z" });
+transcriptEl.innerHTML = "";
+appendEvents([ev(1, "tool.execution_start", { toolCallId: "d1", toolName: "bash",
+  arguments: { command: "rm -rf build" } })]);
+const deniedBefore = snap();
+appendEvents([ev(2, "tool.denied", { toolCallId: "d1", toolName: "bash",
+  reason: "blocked by guard" })]);
+const deniedAfter = snap();
+appendEvents([ev(3, "tool.execution_complete", { toolCallId: "d1", success: false,
+  error: { message: "blocked by guard" }, result: { content: "" } })]);
+const deniedComplete = snap();
+console.log(JSON.stringify({ parallel, firstDone, allDone,
+  deniedBefore, deniedAfter, deniedComplete }));
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        parallel = report["parallel"]
+        self.assertEqual(parallel["running"], 2)
+        self.assertEqual(parallel["completed"], 0)
+        self.assertEqual(parallel["tools"], "0 tool calls · 2 running")
+        self.assertEqual(len(parallel["rows"]), 2)
+        self.assertEqual([r["cls"] for r in parallel["rows"]],
+                         ["ev tool running", "ev tool running"])
+        first_done = report["firstDone"]
+        self.assertEqual(first_done["running"], 1)
+        self.assertEqual(first_done["completed"], 1)
+        self.assertEqual(first_done["failed"], 1)
+        self.assertEqual(first_done["tools"], "1 tool call · 1 running · 1 failed")
+        self.assertEqual(len(first_done["rows"]), 2)
+        self.assertEqual(first_done["rows"][0]["cls"], "ev tool running")
+        self.assertEqual(first_done["rows"][1]["cls"], "ev tool bad")
+        all_done = report["allDone"]
+        self.assertEqual(all_done["running"], 0)
+        self.assertEqual(all_done["completed"], 2)
+        self.assertEqual(all_done["failed"], 1)
+        self.assertEqual(all_done["tools"], "2 tool calls · 1 failed")
+        self.assertEqual([r["cls"] for r in all_done["rows"]],
+                         ["ev tool ok", "ev tool bad"])
+        self.assertIn("Running tests: pytest -q", all_done["rows"][0]["text"])
+        self.assertIn("Running command: git status", all_done["rows"][1]["text"])
+        # A denied tool releases its running slot; its completion then lands
+        # without a second decrement or an extra tool count.
+        self.assertEqual(report["deniedBefore"]["running"], 1)
+        self.assertEqual(report["deniedAfter"]["running"], 0)
+        denied_done = report["deniedComplete"]
+        self.assertEqual(denied_done["running"], 0)
+        self.assertEqual(denied_done["completed"], 1)
+        self.assertEqual(denied_done["failed"], 1)
+        self.assertEqual(denied_done["tools"], "1 tool call · 1 failed")
+        self.assertEqual(len(denied_done["rows"]), 1)
+        self.assertEqual(denied_done["rows"][0]["cls"], "ev tool bad")
+
+    def test_follow_append_events_isolates_a_throwing_event(self):
+        prelude = self._follow_stream_prelude()
+        body = r'''
+const ev = (seq, type, data) => ({
+  seq, type, ts: "2026-01-01T00:00:0" + seq + "Z", data: data || {},
+});
+beginFollowRun({ id: "run_live", agent: "frontend", status: "running",
+  started_at: "2026-01-01T00:00:00Z" });
+const bad = { seq: 10, type: "assistant.message" };
+Object.defineProperty(bad, "data", { get() { throw new Error("boom"); } });
+appendEvents([
+  bad,
+  ev(11, "tool.execution_start", { toolCallId: "ok1", toolName: "bash",
+    arguments: { command: "make test" } }),
+  ev(12, "tool.execution_complete", { toolCallId: "ok1", success: true,
+    result: { content: "fine" } }),
+]);
+console.log(JSON.stringify({
+  lastSeq: state.lastSeq,
+  running: followActivity.running,
+  completed: followActivity.completed,
+  failed: followActivity.failed,
+  tools: progressEls["#rp-tools"].textContent,
+  rows: transcriptEl.children.map((n) => ({ cls: n.className, text: allText(n) })),
+}));
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        # The cursor still moves past the whole batch so a reconnect never
+        # replays the same frame, and the later tool events are not dropped.
+        self.assertEqual(report["lastSeq"], 12)
+        self.assertEqual(report["running"], 0)
+        self.assertEqual(report["completed"], 1)
+        self.assertEqual(report["failed"], 0)
+        self.assertEqual(report["tools"], "1 tool call")
+        self.assertEqual(len(report["rows"]), 1)
+        self.assertEqual(report["rows"][0]["cls"], "ev tool ok")
+        self.assertIn("Running command: make test", report["rows"][0]["text"])
+
+    def test_following_panel_shows_previous_runs_when_available(self):
+        panel = self._block('id="follow-dock"', 'data-panel="agents"')
+        self.assertIn('id="prev-runs" class="prev-runs" hidden', panel)
+        self.assertIn('id="prev-runs-summary"', panel)
+        self.assertIn('id="prev-runs-list" class="prev-runs-list"', panel)
+        self.assertLess(panel.index('id="d-actions"'), panel.index('id="prev-runs"'))
+        self.assertLess(panel.index('id="prev-runs"'), panel.index('id="transcript"'))
+        self.assertIn("function previousRunsModel(", self.html)
+        self.assertIn("function renderPreviousRuns(", self.html)
+        message = self._block("async function openMessage", "// --8<-- run-failure:pure")
+        self.assertIn(
+            "renderPreviousRuns(data.runs, latest && !keepRun ? latest.id : state.runId);",
+            message)
+        run = self._block("async function openRun", '$("#send").addEventListener("submit"')
+        self.assertIn("renderPreviousRuns(m.runs, run.id);", run)
+        # One openRun call, inside the click handler: rendering never
+        # auto-selects a run (human decision ui.auto-follow-removed-by-human).
+        fn = self._block("function previousRunsModel", '$("#send").addEventListener("submit"')
+        self.assertEqual(fn.count("openRun("), 1)
+        before = fn[:fn.index("openRun(")]
+        self.assertIn("row.onclick = () => {", before[before.rindex("\n") + 1:])
+        self.assertNotIn("openRun(", run.split("renderPreviousRuns(m.runs, run.id);")[0]
+                         .split("renderRunFailure(run, run.events);")[1])
+        # Values land through textContent/followElement, never markup.
+        self.assertEqual(fn.count("innerHTML"), 1)
+        self.assertIn('listEl.innerHTML = "";', fn)
+        self.assertIn(".prev-runs[hidden] { display: none; }", self.html)
+        self.assertIn(".prev-runs > summary {", self.html)
+        self.assertIn(".prev-run:focus-visible { outline: 2px solid var(--accent);", self.html)
+        self.assertIn("@media (max-width: 600px)", self.html)
+        self.assertIn(".prev-run-meta { margin-left: 0; white-space: normal; }", self.html)
+
+    @unittest.skipUnless(NODE, "node is required to exercise previous runs")
+    def test_previous_runs_render_only_for_other_runs_and_open_on_click(self):
+        prelude = r'''
+class El {
+  constructor(tag) {
+    this.tag = tag; this.tagName = String(tag).toUpperCase();
+    this.className = ""; this.title = ""; this.hidden = false;
+    this.children = []; this.attrs = {}; this.listeners = {}; this.dataset = {};
+    this.type = ""; this.onclick = null;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  get textContent() { return this._text || ""; }
+  set textContent(v) { this._text = String(v == null ? "" : v); }
+  set innerHTML(v) { this._html = String(v); if (!v) this.children = []; }
+  get innerHTML() { return this._html || ""; }
+}
+const document = { createElement: (tag) => new El(tag) };
+const boxes = {
+  "#prev-runs": new El("details"),
+  "#prev-runs-list": new El("div"),
+  "#prev-runs-summary": new El("summary"),
+};
+const $ = (sel) => boxes[sel] || null;
+const STATUS = {
+  completed: { label: "completed", cls: "completed" },
+  failed: { label: "failed", cls: "failed" },
+  running: { label: "running", cls: "running" },
+};
+function followStatusInfo(status) {
+  return STATUS[status] || { label: String(status == null ? "unknown" : status), cls: "" };
+}
+function ago(iso) { return iso ? "5m" : ""; }
+const opened = [];
+function openRun(id, opts) { opened.push({ id, opts: opts || null }); return Promise.resolve(); }
+''' + self._block("function followElement", "function followSetText") + "\n" + \
+            self._block("function stampAgo", "function tickTimes")
+        body = r'''
+boxes["#prev-runs"].hidden = true;
+const runs = [
+  { id: "run-current", status: "running", started_at: "2026-01-01T00:10:00Z", exit_code: null },
+  { id: "run-old", status: "failed", started_at: "2026-01-01T00:00:00Z", exit_code: 1 },
+  { id: "run-mid", status: "completed", started_at: "2026-01-01T00:05:00Z", exit_code: 0 },
+];
+renderPreviousRuns(runs, "run-current");
+const shown = {
+  hidden: boxes["#prev-runs"].hidden,
+  summary: boxes["#prev-runs-summary"].textContent,
+  rows: boxes["#prev-runs-list"].children.map((row) => ({
+    tag: row.tag, cls: row.className, title: row.title, type: row.type,
+    cells: row.children.map((c) => ({ tag: c.tag, cls: c.className, text: c.textContent })),
+  })),
+  autoOpened: opened.length,
+};
+boxes["#prev-runs-list"].children[0].onclick();
+const clicked = opened.slice();
+renderPreviousRuns(runs.filter((r) => r.id === "run-current"), "run-current");
+const single = {
+  hidden: boxes["#prev-runs"].hidden,
+  rows: boxes["#prev-runs-list"].children.length,
+  summary: boxes["#prev-runs-summary"].textContent,
+};
+renderPreviousRuns([], "");
+const empty = { hidden: boxes["#prev-runs"].hidden, rows: boxes["#prev-runs-list"].children.length };
+renderPreviousRuns(null, null);
+const none = { hidden: boxes["#prev-runs"].hidden, rows: boxes["#prev-runs-list"].children.length };
+const hostile = [
+  { id: '<img src=x onerror="boom()">', status: "completed",
+    started_at: "2026-01-01T00:00:00Z", exit_code: 0 },
+  { id: "cur", status: "running", started_at: "2026-01-01T00:01:00Z" },
+];
+renderPreviousRuns(hostile, "cur");
+const hostileRow = boxes["#prev-runs-list"].children[0];
+const hostileCheck = {
+  rowTag: hostileRow.tag,
+  cellTags: hostileRow.children.map((c) => c.tag),
+  texts: hostileRow.children.map((c) => c.textContent),
+};
+console.log(JSON.stringify({
+  shown, clicked, single, empty, none, hostileCheck,
+  model: previousRunsModel(runs, "run-current").map((r) => r.id),
+}));
+'''
+        js = (prelude + "\n" +
+              self._block("function previousRunsModel",
+                          '$("#send").addEventListener("submit"') + "\n" + body)
+        out = subprocess.run([NODE, "-"], input=js, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        report = json.loads(out.stdout)
+        shown = report["shown"]
+        # Only runs other than the followed one are listed, newest first, and
+        # rendering alone never selects one.
+        self.assertFalse(shown["hidden"])
+        self.assertEqual(shown["summary"], "Previous runs (2)")
+        self.assertEqual(shown["autoOpened"], 0)
+        self.assertEqual(report["model"], ["run-mid", "run-old"])
+        rows = shown["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["title"] for r in rows],
+                         ["Open run run-mid", "Open run run-old"])
+        for row in rows:
+            self.assertEqual(row["tag"], "button")
+            self.assertEqual(row["type"], "button")
+            self.assertEqual(row["cls"], "prev-run")
+            self.assertEqual([c["tag"] for c in row["cells"]], ["span", "span", "span"])
+        self.assertEqual(rows[0]["cells"][0]["cls"], "badge done")
+        self.assertEqual(rows[0]["cells"][0]["text"], "completed")
+        self.assertEqual(rows[0]["cells"][1]["text"], "run-mid")
+        self.assertEqual(rows[0]["cells"][2]["text"], "5m ago · exit 0")
+        self.assertEqual(rows[1]["cells"][0]["cls"], "badge failed")
+        self.assertEqual(rows[1]["cells"][0]["text"], "failed")
+        self.assertEqual(rows[1]["cells"][2]["text"], "5m ago · exit 1")
+        # Selecting a previous run opens it through openRun.
+        self.assertEqual(report["clicked"], [{"id": "run-mid", "opts": None}])
+        # Hidden when the message has no other runs, empty, or no runs at all.
+        self.assertEqual(report["single"],
+                         {"hidden": True, "rows": 0, "summary": "Previous runs (0)"})
+        self.assertEqual(report["empty"], {"hidden": True, "rows": 0})
+        self.assertEqual(report["none"], {"hidden": True, "rows": 0})
+        # A hostile run id stays text, never markup.
+        hostile = report["hostileCheck"]
+        self.assertEqual(hostile["rowTag"], "button")
+        self.assertEqual(hostile["cellTags"], ["span", "span", "span"])
+        self.assertEqual(hostile["texts"][1], '<img src=x onerror="boom()">')
+        self.assertNotIn("img", [t.lower() for t in hostile["cellTags"]])
 
     @unittest.skipUnless(NODE, "node is required to exercise event paging")
     def test_follow_history_replays_past_the_1000_event_page_through_stop(self):
@@ -10475,11 +16312,13 @@ const progressEls = {
   "#rp-tokens": new El("span"), "#rp-last": new El("span"),
   "#rp-tools": new El("span"), "#rp-timing": new El("div"),
   "#rp-api": new El("span"), "#rp-tooltime": new El("span"),
+  "#rp-api-label": new El("span"), "#rp-tooltime-label": new El("span"),
   "#rp-turntiming": new El("span"), "#rp-phases": new El("div"),
   "#rp-action": new El("div"),
 };
 for (const sel of ["#rp-turn", "#rp-tokens", "#rp-last", "#rp-timing",
-                   "#rp-api", "#rp-tooltime", "#rp-turntiming", "#rp-phases"]) {
+                   "#rp-api", "#rp-tooltime", "#rp-api-label",
+                   "#rp-tooltime-label", "#rp-turntiming", "#rp-phases"]) {
   progressEls[sel].hidden = true;
 }
 progressEls["#run-progress"].hidden = true;
@@ -10559,14 +16398,16 @@ function allText(el) {
         self.assertEqual(report["lastSeq"], 1012)
         self.assertEqual(report["stateLastSeq"], 1012)
         self.assertEqual(report["status"], "failed")
-        self.assertEqual(report["turn"],
-                         "turn 60 main · 59 subagent turns · 119 total turns")
+        self.assertEqual(report["turn"], "60")
         self.assertEqual(report["tools"], "1 tool call")
         self.assertNotIn("running", report["tools"])
         self.assertEqual(report["timers"], 0)
         self.assertEqual(report["running"], 0)
         self.assertTrue(report["terminal"])
-        self.assertIn("tail event 1012", report["lastRowText"])
+        # The run record closes out a failed run without a result event.
+        self.assertEqual(report["rows"][-1]["cls"], "ev result dim run-terminal")
+        self.assertIn("failed", report["rows"][-1]["text"])
+        self.assertIn("tail event 1012", report["rows"][-2]["text"])
         stopped = [r for r in report["rows"] if r["cls"] == "ev tool stopped"]
         self.assertEqual(len(stopped), 1)
         self.assertIn("late.py", stopped[0]["text"])
@@ -10574,6 +16415,129 @@ function allText(el) {
         ok_rows = [r for r in report["rows"] if r["cls"] == "ev tool ok"]
         self.assertEqual(len(ok_rows), 1)
         self.assertIn("Running tests: pytest", ok_rows[0]["text"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise terminal transcript rows")
+    def test_follow_terminal_run_closes_out_from_run_record_and_keeps_result(self):
+        prelude = self._follow_stream_prelude()
+        body = self._block("// --8<-- run-failure:pure",
+                           "// --8<-- end run-failure:pure") + "\n" + r'''
+(async () => {
+  const ev = (seq, ts, type, data) => ({
+    seq, ts, type, data: data || {},
+  });
+  const fixtures = {
+    run_dup_seq: {
+      run: { id: "run_dup_seq", status: "completed", exit_code: 0,
+        result: { status: "done", summary: "Fixed the tail" }, usage: {},
+        started_at: "2026-12-27T15:15:50Z", ended_at: "2026-12-27T15:29:26Z" },
+      events: [
+        ev(5, "2026-12-27T15:29:19Z", "assistant.message",
+          { content: "final assistant answer" }),
+        ev(5, "2026-12-27T15:16:00Z", "assistant.message",
+          { content: "earlier same-seq message" }),
+        ev(6000, "2026-12-27T15:25:00Z", "model.call_start",
+          { turnId: "2", model: "m" }),
+        ev(6, "2026-12-27T15:29:20Z", "result", { exitCode: 0, usage: {} }),
+        ev(6028, "2026-12-27T15:28:52Z", "raw", {}),
+      ],
+    },
+    run_no_result: {
+      run: { id: "run_no_result", status: "completed", exit_code: 0,
+        result: { status: "done",
+          summary: "Opened PR #1712 <img src=x onerror=boom>" }, usage: {} },
+      events: [
+        ev(8, "2026-12-27T15:25:18Z", "assistant.message",
+          { content: "finishing note" }),
+        ev(9, "2026-12-27T15:26:05Z", "model.call_start",
+          { turnId: "5", model: "m" }),
+      ],
+    },
+    run_failed: {
+      run: { id: "run_failed", status: "failed", exit_code: 1,
+        error: "400 content[].thinking must be passed back",
+        result: { status: "failed", summary: "hit thinking 400" }, usage: {} },
+      events: [
+        ev(1, "2026-12-27T15:00:00Z", "assistant.message", { content: "partial" }),
+      ],
+    },
+    run_dead: {
+      run: { id: "run_dead", status: "dead", exit_code: null,
+        error: "abandoned: stalled", usage: {} },
+      events: [],
+    },
+    run_own_result: {
+      run: { id: "run_own_result", status: "completed", exit_code: 0,
+        result: { status: "done", summary: "kept out of the row" }, usage: {} },
+      events: [
+        ev(1, "2026-12-27T16:06:40Z", "assistant.message", { content: "done work" }),
+        ev(2, "2026-12-27T16:06:41Z", "result", { exitCode: 0, usage: {} }),
+        ev(3, "2026-12-27T16:06:59Z", "session.warning",
+          { message: "Read cluster notice" }),
+      ],
+    },
+  };
+  apiHandler = async (path) => {
+    const m = path.match(/^\/api\/runs\/([^/]+)\/events\?after=0$/);
+    if (m && fixtures[m[1]]) return fixtures[m[1]];
+    throw new Error("unexpected api " + path);
+  };
+  const snap = () => {
+    const rows = transcriptEl.children.map((n) => ({
+      cls: n.className, text: allText(n),
+    }));
+    return {
+      rows,
+      lastCls: rows.length ? rows[rows.length - 1].cls : "",
+      last: rows.length ? rows[rows.length - 1].text : "",
+    };
+  };
+  await loadEvents("run_dup_seq");
+  const dup = snap();
+  await loadEvents("run_no_result");
+  const noResult = snap();
+  await loadEvents("run_failed");
+  const failed = snap();
+  await loadEvents("run_dead");
+  const dead = snap();
+  await loadEvents("run_own_result");
+  const own = snap();
+  console.log(JSON.stringify({ dup, noResult, failed, dead, own }));
+})();
+'''
+        report = json.loads(self._follow_stream_js(prelude, body))
+        dup = report["dup"]
+        self.assertEqual(dup["lastCls"], "ev result dim")
+        self.assertIn("done · exit 0", dup["last"])
+        for row in dup["rows"]:
+            self.assertNotIn("run-terminal", row["cls"])
+        texts = [row["text"] for row in dup["rows"]]
+        self.assertIn("final assistant answer", " ".join(texts))
+        self.assertLess(next(i for i, t in enumerate(texts)
+                             if "earlier same-seq message" in t),
+                        next(i for i, t in enumerate(texts)
+                             if "final assistant answer" in t))
+        no_result = report["noResult"]
+        self.assertEqual(no_result["lastCls"], "ev result dim run-terminal")
+        self.assertIn("done · exit 0", no_result["last"])
+        self.assertIn("Opened PR #1712", no_result["last"])
+        # Summary markup stays literal text on the generated row.
+        self.assertIn("<img src=x onerror=boom>", no_result["last"])
+        self.assertIn("finishing note", " ".join(r["text"] for r in no_result["rows"]))
+        failed = report["failed"]
+        self.assertEqual(failed["lastCls"], "ev result dim run-terminal")
+        self.assertIn("failed · exit 1 · thinking_400", failed["last"])
+        self.assertIn("hit thinking 400", failed["last"])
+        self.assertIn("dead", report["dead"]["last"])
+        own = report["own"]
+        for row in own["rows"]:
+            self.assertNotIn("run-terminal", row["cls"])
+        results = [r for r in own["rows"] if r["cls"] == "ev result dim"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["text"], "done · exit 0")
+        self.assertIn("Read cluster notice", own["last"])
+        self.assertIn("followCloseTerminalTranscript(data.run, data.events);", self.html)
+        self.assertIn("function followTerminalRowNode(run)", self.html)
+        self.assertIn("ordered.sort((a, b) => {", self.html)
 
     def test_follow_terminal_subagent_and_replay_wiring(self):
         core = self._block("// --8<-- follow-activity:pure",
@@ -10848,6 +16812,300 @@ console.log(JSON.stringify({
         self.assertEqual(report["liveBeforeTerminal"], 1)
         self.assertEqual(report["afterTerminal"], [])
         self.assertEqual(report["afterStreamEnd"], [])
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_subject_rows_carry_full_subject_tooltips(self):
+        body = (
+            "const items = [\n"
+            "  { id: \"q1\", subject: \"A very long subject that ellipsizes in a narrow queue card\","
+            " state: \"queued\", created_at: \"2026-12-27T00:00:00Z\" },\n"
+            "  { id: \"q2\", state: \"queued\", created_at: \"2026-12-27T00:01:00Z\" },\n"
+            "  { id: \"r1\", subject: \"Running subject text\", state: \"running\","
+            " created_at: \"2026-12-27T00:02:00Z\" }\n"
+            "];\n"
+            "renderQueue({ agents: [{ name: \"busy\", queued: 2, running: 1, items }] });\n"
+            "const rows = nodes[\"#queue\"].querySelectorAll(\".q-item\");\n"
+            "console.log(JSON.stringify(rows.map((r) => ({\n"
+            "  text: r.children[0].textContent, title: r.children[0].title }))));\n"
+        )
+        sources = {
+            "legacy": self.html,
+            "panel-queue.js": PANEL_QUEUE.read_text(encoding="utf-8"),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                report = json.loads(self._render_queue_js(body, source))
+                # Running is pinned first, then queued rows oldest first.
+                self.assertEqual([r["text"] for r in report], [
+                    "Running subject text",
+                    "A very long subject that ellipsizes in a narrow queue card",
+                    "q2",
+                ])
+                # Every subject row carries its full text as the hover title.
+                self.assertEqual([r["title"] for r in report],
+                                 [r["text"] for r in report])
+
+
+class SubjectTooltipTests(unittest.TestCase):
+    """Ellipsized subject rows expose their full text as a hover tooltip."""
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+        panel = INDEX.parent / "panel"
+        self.panel_queue = (panel / "panel-queue.js").read_text(encoding="utf-8")
+        self.panel_history = (panel / "panel-history.js").read_text(encoding="utf-8")
+        self.panel_mobile = (panel / "panel-notes-mobile.js").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _slice(text: str, start: str, end: str) -> str:
+        at = text.index(start)
+        return text[at:text.index(end, at)]
+
+    @unittest.skipUnless(NODE, "node is required to exercise subject rows")
+    def test_subject_rows_carry_full_text_tooltips(self):
+        prelude = r"""
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "", innerHTML: "",
+    children: [], dataset: {}, attrs: {}, options: [], tabIndex: 0,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; },
+    querySelector() { return null; }, querySelectorAll() { return []; } };
+}
+const nodes = {};
+const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));
+const document = { createElement: (tag) => makeEl(tag) };
+const escHtml = (v) => String(v == null ? "" : v);
+const state = { messageId: null, statuses: {}, categories: {}, inbox: { rows: null },
+  overview: { supervisor: { pid: 1 }, stale_after: 600, agents: [{ name: "ops" }],
+    active: [{ run_id: "run_1", agent: "ops", subject: "Active long subject",
+      message_id: "msg_active", started_at: "2026-12-27T00:00:00Z" }],
+    messages: [{ id: "msg_1", state: "queued", category: "work",
+      subject: "Inbox long subject", recipient: "main",
+      created_at: "2026-12-27T00:00:00Z" }],
+    categories: [] } };
+const activeLiveRows = (active) => active;
+const activeSummary = () => "";
+const renderAgentRow = () => makeEl("div");
+const renderFilters = () => {};
+const anyStatusOn = () => true;
+const inboxStatusesNarrowed = () => false;
+const inboxUsesFetched = () => false;
+const inboxSource = (messages) => messages;
+const messagePassesFilters = () => true;
+const messagePassesCategory = () => true;
+const categoryKey = (c) => c || "work";
+const categoryOn = () => true;
+const saveCategoryFilters = () => {};
+const allCategoriesOn = () => true;
+const inboxSliceNote = () => "";
+const ensureTimeTicker = () => {};
+const badge = (text) => { const el = makeEl("span"); el.textContent = text; return el; };
+function stampAgo(el, iso, suffix) { el.textContent = (iso || "") + (suffix || ""); return el; }
+const openMessage = () => {};
+const openRun = () => {};
+let outboxExpanded = null;
+const historyDurationNode = () => null;
+const historyRowSeconds = () => null;
+const historyProject = (m) => String((m && m.project) || "").trim();
+"""
+        body = r"""
+renderOverview();
+const inbox = nodes["#messages"].children.map((el) => ({
+  cls: el.children[0].className, text: el.children[0].textContent,
+  title: el.children[0].title }));
+const active = nodes["#active"].children.map((el) => ({
+  cls: el.className, title: el.title }));
+const outboxRow = renderOutboxRow({ id: "msg_2", subject: "Outbox long subject",
+  state: "queued", recipient: "main", created_at: "2026-12-27T00:00:00Z" }, new Set());
+const outboxFallback = renderOutboxRow({ id: "msg_3", state: "queued",
+  recipient: "main" }, new Set());
+console.log(JSON.stringify({
+  inbox: inbox,
+  active: active,
+  outbox: { cls: outboxRow.children[0].className, text: outboxRow.children[0].textContent,
+    title: outboxRow.children[0].title },
+  outboxFallback: { text: outboxFallback.children[0].textContent,
+    title: outboxFallback.children[0].title } }));
+"""
+        cases = {
+            "legacy": (
+                self._slice(self.html, "function renderOutboxRow", "function outboxEmptyText"),
+                self._slice(self.html, "function renderOverview", "function renderFilters"),
+            ),
+            "split": (
+                self._slice(self.panel_queue, "function renderOutboxRow", "function outboxEmptyText"),
+                self._slice(self.panel_queue, "function renderOverview", "function renderFilters"),
+            ),
+        }
+        for label, (outbox, overview) in cases.items():
+            with self.subTest(source=label):
+                out = subprocess.run(
+                    [NODE, "-"],
+                    input=prelude + "\n" + outbox + "\n" + overview + "\n" + body,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                report = json.loads(out.stdout)
+                self.assertEqual(report["inbox"], [{
+                    "cls": "subj", "text": "Inbox long subject",
+                    "title": "Inbox long subject"}])
+                self.assertEqual(report["active"], [{
+                    "cls": "active-run", "title": "Active long subject"}])
+                self.assertEqual(report["outbox"], {
+                    "cls": "ob-subj", "text": "Outbox long subject",
+                    "title": "Outbox long subject"})
+                self.assertEqual(report["outboxFallback"], {
+                    "text": "msg_3", "title": "msg_3"})
+
+    @unittest.skipUnless(NODE, "node is required to render the mobile home")
+    def test_mobile_subject_tooltips_escape_and_clip_safely(self):
+        start = "// --8<-- mobile-drive:pure"
+        end = "// --8<-- end mobile-drive:pure"
+        body = r"""
+const view = { counts: { running: 0, queued: 1, failed: 0, needs: 1 },
+  capacity: 1, supervisorPid: 1, limit: { supported: false },
+  needs: [{ id: "msg_n", agent: "main", subject: "Pick \"one\" & <two>" }],
+  running: [], failed: [],
+  queued: [{ agent: "ops", subject: "Long <queued> \"subject\"" }] };
+console.log(JSON.stringify({ html: msHomeHTML(view) }));
+"""
+        cases = {
+            "legacy": self._slice(self.html, start, end),
+            "split": self._slice(self.panel_mobile, start, end),
+        }
+        for label, block in cases.items():
+            with self.subTest(source=label):
+                out = subprocess.run([NODE, "-"], input=block + "\n" + body,
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                html = json.loads(out.stdout)["html"]
+                # Quotes and angle brackets stay inside the title attribute.
+                self.assertIn(
+                    'class="ms-nb-sub" title="main: Pick &quot;one&quot; &amp; &lt;two&gt;"',
+                    html)
+                self.assertIn(
+                    'class="ms-upnext-title" title="Long &lt;queued&gt; &quot;subject&quot;"',
+                    html)
+                self.assertNotIn('title="main: Pick "one"', html)
+
+    def test_history_subject_label_tooltips_from_pr_259_are_preserved(self):
+        for label, text in (("legacy", self.html), ("split", self.panel_history)):
+            with self.subTest(source=label):
+                at = text.index("function historyRow")
+                row = text[at:text.index("function renderHistory", at)]
+                self.assertIn('li.title = label + " · " + id;', row)
+
+
+class InboxProjectTests(unittest.TestCase):
+    """Inbox items show their project slug when the task is tagged."""
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+        panel = INDEX.parent / "panel"
+        self.panel_queue = (panel / "panel-queue.js").read_text(encoding="utf-8")
+        self.panel_core = (panel / "panel-core.js").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _slice(text: str, start: str, end: str) -> str:
+        at = text.index(start)
+        return text[at:text.index(end, at)]
+
+    @unittest.skipUnless(NODE, "node is required to render inbox rows")
+    def test_inbox_rows_show_project_slug_when_set(self):
+        # Human report 2026-12-28: inbox rows did not display the task's
+        # project. Both shells share the meta order badge, category, recipient,
+        # project, time; untagged rows (blank or "-") stay unchanged.
+        prelude = r"""
+function makeEl(tag) {
+  return { tag: tag, className: "", textContent: "", title: "", innerHTML: "",
+    children: [], dataset: {}, attrs: {}, options: [], tabIndex: 0,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k]; },
+    append(...els) { this.children.push(...els); },
+    appendChild(el) { this.children.push(el); return el; },
+    querySelector() { return null; }, querySelectorAll() { return []; } };
+}
+const nodes = {};
+const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl("div"));
+const document = { createElement: (tag) => makeEl(tag) };
+const escHtml = (v) => String(v == null ? "" : v);
+const state = { messageId: null,
+  statuses: { queued: true, claimed: true, done: true, needs_input: true,
+    user_review: true, user_answer: true, dead: true, failed: true, cancelled: true },
+  categories: {}, inbox: { rows: null },
+  overview: { supervisor: { pid: 1 }, stale_after: 600, agents: [{ name: "ops" }],
+    active: [],
+    messages: [
+      { id: "msg_1", state: "queued", category: "work",
+        subject: "Tagged inbox task", recipient: "main", project: "agents",
+        created_at: "2026-12-27T00:00:00Z" },
+      { id: "msg_2", state: "queued", category: "work",
+        subject: "Untagged inbox task", recipient: "main",
+        created_at: "2026-12-27T00:01:00Z" },
+      { id: "msg_3", state: "queued", category: "work",
+        subject: "Dash inbox task", recipient: "main", project: "-",
+        created_at: "2026-12-27T00:02:00Z" }
+    ],
+    categories: [] } };
+const activeLiveRows = () => [];
+const activeSummary = () => "";
+const renderAgentRow = () => makeEl("div");
+const renderFilters = () => {};
+const anyStatusOn = () => true;
+const inboxStatusesNarrowed = () => false;
+const inboxUsesFetched = () => false;
+const inboxSource = (messages) => messages;
+const messagePassesFilters = () => true;
+const messagePassesCategory = () => true;
+const categoryKey = (c) => c || "work";
+const categoryOn = () => true;
+const saveCategoryFilters = () => {};
+const allCategoriesOn = () => true;
+const inboxSliceNote = () => "";
+const ensureTimeTicker = () => {};
+const badge = (text) => { const el = makeEl("span"); el.textContent = text; return el; };
+const HISTORY_MAX_PROJECT = 64;
+function stampAgo(el, iso, suffix) { el.textContent = (iso || "") + (suffix || ""); return el; }
+const openMessage = () => {};
+const openRun = () => {};
+const historyProject = (m) => historyProjectName(m && m.project);
+"""
+        body = r"""
+renderOverview();
+const rows = nodes["#messages"].children.map((el) => ({
+  subject: el.children[0].textContent,
+  meta: el.children[1].children.map((c) => c.textContent) }));
+console.log(JSON.stringify(rows));
+"""
+        cases = {
+            "legacy": (self.html, self.html),
+            "split": (self.panel_queue, self.panel_core),
+        }
+        for label, (queue_src, core_src) in cases.items():
+            with self.subTest(source=label):
+                overview = self._slice(queue_src, "function renderOverview",
+                                       "function renderFilters")
+                project = self._slice(core_src, "function historyProjectName",
+                                      "function loadHistoryPrefs")
+                out = subprocess.run(
+                    [NODE, "-"],
+                    input=prelude + "\n" + project + "\n" + overview + "\n" + body,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(json.loads(out.stdout), [
+                    {"subject": "Tagged inbox task",
+                     "meta": ["queued", "work", "→ main", "agents",
+                              "2026-12-27T00:00:00Z ago"]},
+                    {"subject": "Untagged inbox task",
+                     "meta": ["queued", "work", "→ main",
+                              "2026-12-27T00:01:00Z ago"]},
+                    {"subject": "Dash inbox task",
+                     "meta": ["queued", "work", "→ main",
+                              "2026-12-27T00:02:00Z ago"]},
+                ])
 
 
 class TestLogFollowerPanel(unittest.TestCase):
@@ -11556,25 +17814,23 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
         self.assertIn(".low-power[hidden] { display: none; }", self.html)
         self.assertLess(panel.index('id="low-power"'), panel.index('<form id="send">'))
 
-    def test_defer_control_is_css_and_queue_wired(self):
-        self.assertIn(".q-defer { flex: none; font-size: 11px;", self.html)
+    def test_deferred_badge_kept_but_defer_buttons_are_gone(self):
         self.assertIn(".badge.deferred { color: var(--warn);", self.html)
-        self.assertIn(".q-defer-wrap { display: inline-flex;", self.html)
+        # Defer is agent-driven: no human button, endpoint or write helper.
+        for gone in (".q-defer {", ".q-defer-wrap", "Defer to non-peak", "Clear defer",
+                     "queueDeferEndpoint", "setQueueDefer", "queueDeferControl",
+                     "state.queueDefer", "queueDeferSupported"):
+            self.assertNotIn(gone, self.html)
         renderer = self._block("function renderQueue(raw)", "async function loadQueue")
-        self.assertIn("? queueDeferSupported(data) : false;", renderer)
-        self.assertIn("if (state.queueDefer) {", renderer)
-        self.assertIn("queueDeferControl(m)", renderer)
-        # Defer writes are isolated behind one endpoint helper.
-        self.assertIn('const queueDeferEndpoint = (id) =>', self.html)
-        self.assertIn("setQueueDefer(m.id, true, btn)", self.html)
-        self.assertIn("setQueueDefer(m.id, false, clear)", self.html)
+        self.assertIn("queueDeferredBadge(m)", renderer)
+        self.assertNotIn("state.queueDefer", renderer)
         # Server-supplied hold flag and reason are read, never re-derived.
         self.assertIn("m.defer_reason", self.html)
 
     def test_payload_fields_reuse_existing_cost_names(self):
         """The control reads low_power from the same metrics/overview payload."""
         loader = self._block("async function loadLowPower", "function metricsViewModel")
-        self.assertIn('api("/api/metrics?days=1")', loader)
+        self.assertIn('api("/api/low-power")', loader)
         self.assertIn("renderLowPower(lowPowerModel(raw));", loader)
         self.assertIn("cost.low_power", self.html)
         self.assertNotIn("low_power_est_usd", self.html)
@@ -11631,43 +17887,30 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
         self.assertEqual(report["engaged"]["maxAgents"], 4)
         self.assertEqual(report["engaged"]["endpoint"], "/api/low-power")
         self.assertTrue(report["engaged"]["engaged"])
-        self.assertEqual(report["engagedNote"], "2 of 4 agents active")
+        self.assertEqual(report["engagedNote"], "2 of 4")
         self.assertFalse(report["full"]["engaged"])
-        self.assertEqual(report["fullNote"], "4 of 4 agents active")
+        self.assertEqual(report["fullNote"], "4 of 4")
         self.assertEqual(report["off"]["agents"], 0)
-        self.assertEqual(report["offNote"], "0 of 4 agents active · off")
+        self.assertEqual(report["offNote"], "0 of 4 · off")
         # Older servers: agents falls back to cap, max_agents to normal_cap.
         self.assertEqual(report["legacy"]["agents"], 2)
         self.assertEqual(report["legacy"]["maxAgents"], 4)
-        self.assertEqual(report["legacyNote"], "2 of 4 agents active")
+        self.assertEqual(report["legacyNote"], "2 of 4")
 
     @unittest.skipUnless(NODE, "node is required to exercise the feature gates")
-    def test_queue_defer_model_present_and_absent(self):
+    def test_queue_defer_model_reads_server_hold_and_reason(self):
         body = (
-            'const absent = queueDeferSupported({});\n'
-            'const flag = queueDeferSupported({ defer: true });\n'
-            'const caps = queueDeferSupported({ capabilities: { defer: true } });\n'
-            'const rowFlag = queueDeferSupported({ agents: [{ items: [\n'
-            '  { id: "m1", deferrable: true }] }] });\n'
-            'const deferredRow = queueDeferSupported({ agents: [{ items: [\n'
-            '  { id: "m1", deferred: true, deferred_until: null }] }] });\n'
             'const held = queueDeferModel({ id: "m1", state: "queued",\n'
             '  deferred_until: "2026-11-26T09:00:00Z" });\n'
             'const heldNoWake = queueDeferModel({ id: "m4", state: "queued",\n'
             '  deferred: true, deferred_until: null, defer_reason: "peak window" });\n'
             'const plain = queueDeferModel({ id: "m2", state: "queued" });\n'
             'const refused = queueDeferModel({ id: "m3", state: "queued", deferrable: false });\n'
-            'console.log(JSON.stringify({ absent, flag, caps, rowFlag, deferredRow,\n'
-            '  held, heldNoWake, plain, refused }));\n'
+            'console.log(JSON.stringify({ held, heldNoWake, plain, refused }));\n'
         )
         report = json.loads(self._node(self._block(
             "// --8<-- mbt:pure", "// --8<-- end mbt:pure") + "\n" + self._block(
-            "function queueDeferSupported", "// --8<-- end queue-defer:pure") + "\n" + body))
-        self.assertFalse(report["absent"])
-        self.assertTrue(report["flag"])
-        self.assertTrue(report["caps"])
-        self.assertTrue(report["rowFlag"])
-        self.assertTrue(report["deferredRow"])
+            "function queueDeferWake", "// --8<-- end queue-defer:pure") + "\n" + body))
         self.assertTrue(report["held"]["deferred"])
         self.assertEqual(report["held"]["wake"], "11-26 04:00 MBT")
         # `deferred` alone holds the row even when no wake time is sent.
@@ -11690,11 +17933,23 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
     @unittest.skipUnless(NODE, "node is required to exercise the queue age helpers")
     def test_queue_age_and_countdown_render_deferred_queues(self):
         body = (
+            'Date.now = () => Date.parse("2026-11-26T06:00:00Z");\n'
             'const now = Date.parse("2026-11-26T06:00:00Z");\n'
             'const held = { id: "m1", state: "queued", deferred: true,\n'
             '  deferred_until: "2026-11-26T09:00:00Z", defer_reason: "peak window" };\n'
+            'const heldOld = { id: "h", state: "queued", deferred: true,\n'
+            '  deferred_until: "2026-11-26T09:00:00Z", created_at: "2026-11-20T00:00:00Z" };\n'
+            'const heldFlagOnly = { id: "hf", state: "queued", deferred: true,\n'
+            '  deferred_until: null, created_at: "2026-11-19T00:00:00Z" };\n'
+            'const ready = { id: "r", state: "queued",\n'
+            '  created_at: "2026-11-26T05:00:00Z" };\n'
+            'const released = { id: "p", state: "queued", deferred: false,\n'
+            '  deferred_until: "2026-11-26T05:00:00Z", created_at: "2026-11-25T06:00:00Z" };\n'
             'const review = { id: "m2", state: "user_review", created_at: "2026-11-20T00:00:00Z" };\n'
             'const queue = { agents: [{ name: "a", items: [review, held] }] };\n'
+            'const mixed = { agents: [{ name: "a", items: [heldOld, heldFlagOnly, ready] }] };\n'
+            'const allHeld = { agents: [{ name: "a", items: [heldOld, heldFlagOnly] }] };\n'
+            'const releasedQueue = { agents: [{ name: "a", items: [heldOld, released] }] };\n'
             'console.log(JSON.stringify({\n'
             '  soon: queueCountdown("2026-11-26T06:00:45Z", now),\n'
             '  minutes: queueCountdown("2026-11-26T06:03:20Z", now),\n'
@@ -11706,7 +17961,12 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
             '  labelPlain: queueHoldLabel("", "", now),\n'
             '  age: queueAgeLabel(4972),\n'
             '  sent: oldestQueuedSeconds(queue, { oldest_queued_seconds: 4972 }),\n'
-            '  none: oldestQueuedSeconds({ agents: [{ name: "a", items: [review] }] }, null)\n'
+            '  none: oldestQueuedSeconds({ agents: [{ name: "a", items: [review] }] }, null),\n'
+            '  mixed: oldestQueuedSeconds(mixed, { oldest_queued_seconds: null }),\n'
+            '  mixedAbsent: oldestQueuedSeconds(mixed, {}),\n'
+            '  allHeld: oldestQueuedSeconds(allHeld, { oldest_queued_seconds: null }),\n'
+            '  allHeldAbsent: oldestQueuedSeconds(allHeld, {}),\n'
+            '  released: oldestQueuedSeconds(releasedQueue, { oldest_queued_seconds: null })\n'
             '}));\n'
         )
         report = json.loads(self._node(self._block(
@@ -11723,6 +17983,15 @@ class LowPowerAndQueueDeferTests(unittest.TestCase):
         self.assertEqual(report["sent"], 4972)
         # Only rows in state `queued` carry the age: a review row does not.
         self.assertIsNone(report["none"])
+        # Older deferred rows are skipped; the age reflects the eligible row.
+        self.assertEqual(report["mixed"], 3600)
+        self.assertEqual(report["mixedAbsent"], 3600)
+        # Every queued row held: no age at all, never 0.
+        self.assertIsNone(report["allHeld"])
+        self.assertIsNone(report["allHeldAbsent"])
+        # A lapsed hold (deferred_until in the past) is eligible again.
+        self.assertEqual(report["released"], 86400)
+
 
 
 class MobileShellTests(unittest.TestCase):
@@ -11784,7 +18053,7 @@ class MobileShellTests(unittest.TestCase):
         self.assertIn("padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));",
                       self.css)
         self.assertIn('btn.setAttribute("form", "send");', self.js)
-        self.assertIn('btn.textContent = composing ? "Send" : "Send work";', self.js)
+        self.assertIn('btn.textContent = composing ? "Send" : "Interact";', self.js)
         self.assertIn("#mobile-tabs button { font-size: 16px; }", " ".join(self.css.split()))
         self.assertIn("#mobile-send {\n      flex: 1 1 auto; border-radius: 8px;",
                       self.css)
@@ -12678,6 +18947,1751 @@ console.log(JSON.stringify(out));
                       render)
         self.assertIn(".m-seg-head { display: flex; flex-wrap: wrap;", self.html)
         self.assertIn(".m-seg-fill { display: block; height: 100%;", self.html)
+
+
+class MessageReferencePanelTests(unittest.TestCase):
+    """History msg-id links attach referenced messages to the Send-work composer.
+
+    The History row's msg_ id is an interactive button that stops propagation
+    (row click still opens detail) and toggles a reference chip under the Send
+    body. The submit handler posts refs.referenced_messages and clears the
+    chips only after a successful POST. Both the legacy shell and the split
+    panel assets carry the same markup, CSS and pure helpers.
+    """
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+        self.panel_dir = INDEX.parent / "panel"
+        self.shell = (self.panel_dir / "index.html").read_text(encoding="utf-8")
+        self.history_js = (self.panel_dir / "panel-history.js").read_text(encoding="utf-8")
+        self.send_js = (self.panel_dir / "panel-send-project.js").read_text(encoding="utf-8")
+        self.views_js = (self.panel_dir / "panel-views.js").read_text(encoding="utf-8")
+        self.notes_js = (self.panel_dir / "panel-notes-mobile.js").read_text(encoding="utf-8")
+        self.css = (self.panel_dir / "panel.css").read_text(encoding="utf-8")
+        self.pure_legacy = self._slice(
+            self.html, "// --8<-- send-refs:pure", "// --8<-- end send-refs:pure")
+        self.pure_split = self._slice(
+            self.send_js, "// --8<-- send-refs:pure", "// --8<-- end send-refs:pure")
+
+    @staticmethod
+    def _slice(source: str, start: str, end: str) -> str:
+        at = source.index(start)
+        return source[at:source.index(end, at)]
+
+    def _form(self, html: str) -> str:
+        start = html.index('<form id="send">')
+        return html[start:html.index("</form>", start)]
+
+    def test_history_msg_id_is_a_link_button_that_stops_propagation(self) -> None:
+        for label, source in (("legacy", self.html), ("split", self.history_js)):
+            with self.subTest(source=label):
+                row = self._slice(source, "function historyRow(m)", "// Painting is separate")
+                self.assertIn('document.createElement("button")', row)
+                self.assertIn('ref.className = "q-id";', row)
+                self.assertIn('ref.classList.add("q-ref");', row)
+                self.assertIn("ref.appendChild(historyMsgIcon());", row)
+                self.assertNotIn("ref.textContent = id;", row)
+                self.assertIn("ref.title = label;", row)
+                self.assertIn('ref.setAttribute("aria-label", "Attach message to Send work");',
+                              row)
+                self.assertIn('ref.setAttribute("aria-pressed"', row)
+                self.assertIn("ev.stopPropagation()", row)
+                self.assertIn("toggleSendReference(id, label);", row)
+                # The row still opens its message detail as before.
+                self.assertIn("li.onclick = () => openMessage(m.id, { trigger: li });", row)
+                self.assertNotRegex(row, r"innerHTML\s*=")
+                icon = self._slice(source, "function historyMsgIcon()", "function historyRow")
+                self.assertIn("document.createElementNS(HISTORY_MSG_SVG_NS", icon)
+                self.assertIn('svg.setAttribute("stroke", "currentColor");', icon)
+                self.assertNotRegex(icon, r"#[0-9a-fA-F]{3,8}\b")
+        # Icon-button styling: compact bubble hit target, accent hover/focus,
+        # theme variables only.
+        rule_start = self.html.index(".q-meta button.q-id.q-ref")
+        rule = self._slice(self.html, ".q-meta button.q-id.q-ref",
+                           "  .q-meta .q-duration {")
+        self.assertIn("width: 22px; height: 22px;", rule)
+        self.assertIn("color: var(--accent);", rule)
+        self.assertIn("outline: 2px solid var(--accent);", rule)
+        self.assertIn('aria-pressed="true"', rule)
+        self.assertNotRegex(rule, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertGreater(rule_start, 0)
+
+    def test_send_refs_markup_sits_directly_under_the_body_row(self) -> None:
+        for label, html in (("legacy", self.html), ("split", self.shell)):
+            with self.subTest(source=label):
+                form = self._form(html)
+                send_start = form.index('<div class="compose-send">')
+                send_end = form.index("</div>", send_start) + len("</div>")
+                after = form[send_end:]
+                refs_at = after.index('<div class="compose-refs" id="send-refs"')
+                self.assertEqual(after[:refs_at].strip(), "")
+                tag = after[refs_at:after.index(">", refs_at) + 1]
+                self.assertIn('role="list"', tag)
+                self.assertIn('aria-label="Referenced messages"', tag)
+                self.assertIn("hidden", tag)
+                self.assertLess(refs_at, after.index('name="notify_email"'))
+        # CSS: hidden when empty, theme variables only, mobile <= 600px wrap.
+        css = self._slice(self.html, ".compose-refs { display: flex;",
+                          "  /* One control surface:")
+        self.assertIn(".compose-refs[hidden] { display: none; }", css)
+        self.assertIn(".send-ref {", css)
+        self.assertIn(".send-ref-subject {", css)
+        self.assertIn(".send-ref-remove {", css)
+        self.assertIn("@media (max-width: 600px)", css)
+        self.assertNotRegex(css, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertIn("background: var(--panel-2);", css)
+        self.assertIn("border: 1px solid var(--line);", css)
+        self.assertIn("color: var(--accent);", css)
+
+    def test_send_refs_chips_are_accessible_text_only_nodes(self) -> None:
+        for label, source in (("legacy", self.html), ("split", self.send_js)):
+            with self.subTest(source=label):
+                dom = self._slice(source, "// ---- Send work references: DOM wiring",
+                                  "// ---- Project dashboards: dynamic dock panels")
+                self.assertIn('box.textContent = "";', dom)
+                self.assertIn("box.hidden = refs.length === 0;", dom)
+                self.assertIn('chip.setAttribute("role", "listitem");', dom)
+                self.assertIn("chip.title = ref.subject || ref.id;", dom)
+                self.assertIn('chip.setAttribute("data-ref-id", ref.id);', dom)
+                self.assertIn('remove.setAttribute("aria-label", "Remove reference " + ref.id);', dom)
+                self.assertIn("state.sendRefs = removeSendRef(state.sendRefs, ref.id);", dom)
+                self.assertIn("ev.stopPropagation()", dom)
+                self.assertNotRegex(dom, r"innerHTML\s*=")
+
+    def test_send_refs_pure_block_matches_split_asset(self) -> None:
+        self.assertEqual(self.pure_legacy, self.pure_split)
+        self.assertIn("const SEND_REFS_MAX = 20;", self.pure_legacy)
+        self.assertIn("refs.referenced_messages", self.pure_legacy)
+
+    @unittest.skipUnless(NODE, "node is required to exercise send reference helpers")
+    def test_send_refs_helpers_validate_dedupe_cap_toggle_and_payload(self) -> None:
+        body = (
+            "const refs = [\n"
+            "  { id: 'msg_aaa', subject: '  one\\n two ' },\n"
+            "  { id: 'msg_bbb', subject: 'two' },\n"
+            "  { id: 'msg_aaa', subject: 'dup' },\n"
+            "  { id: 'not-a-msg', subject: 'bad' },\n"
+            "  null, 'msg_ccc',\n"
+            "];\n"
+            "const many = Array.from({ length: 25 }, (_, i) =>\n"
+            "  ({ id: 'msg_' + String(i).padStart(2, '0'), subject: 's' + i }));\n"
+            "const added = toggleSendRef([], 'msg_aaa', 'first');\n"
+            "const toggled = toggleSendRef(added, 'msg_aaa', 'first');\n"
+            "const badToggle = toggleSendRef(added, 'bogus', 'x');\n"
+            "const removed = removeSendRef(added, 'msg_aaa');\n"
+            "const capped = toggleSendRef(normalizeSendRefs(many), 'msg_extra', 'x');\n"
+            "console.log(JSON.stringify({\n"
+            "  norm: normalizeSendRefs(refs),\n"
+            "  notArray: normalizeSendRefs('msg_aaa'),\n"
+            "  added, toggled, badToggle, removed,\n"
+            "  payloadEmpty: sendRefsPayload([]),\n"
+            "  payloadBad: sendRefsPayload([{ id: 'nope' }]),\n"
+            "  payload: sendRefsPayload(refs),\n"
+            "  capLen: normalizeSendRefs(many).length,\n"
+            "  capToggleLen: capped.length,\n"
+            "  capFirst: capped[0].id, capLast: capped[capped.length - 1].id,\n"
+            "  cappedPayload: sendRefsPayload(many).referenced_messages.length,\n"
+            "}));\n"
+        )
+        proc = subprocess.run([NODE, "-"], input=self.pure_legacy + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["norm"], [
+            {"id": "msg_aaa", "subject": "one two"},
+            {"id": "msg_bbb", "subject": "two"},
+            {"id": "msg_ccc", "subject": ""},
+        ])
+        self.assertEqual(report["notArray"], [])
+        self.assertEqual(report["added"], [{"id": "msg_aaa", "subject": "first"}])
+        self.assertEqual(report["toggled"], [])
+        self.assertEqual(report["badToggle"], [{"id": "msg_aaa", "subject": "first"}])
+        self.assertEqual(report["removed"], [])
+        self.assertIsNone(report["payloadEmpty"])
+        self.assertIsNone(report["payloadBad"])
+        self.assertEqual(report["payload"],
+                         {"referenced_messages": ["msg_aaa", "msg_bbb", "msg_ccc"]})
+        self.assertEqual(report["capLen"], 20)
+        self.assertEqual(report["capToggleLen"], 20)
+        self.assertEqual(report["capFirst"], "msg_00")
+        self.assertEqual(report["capLast"], "msg_19")
+        self.assertEqual(report["cappedPayload"], 20)
+
+    def test_send_submit_posts_refs_and_clears_only_after_success(self) -> None:
+        for label, source in (("legacy", self.html), ("split", self.views_js)):
+            with self.subTest(source=label):
+                handler = self._slice(
+                    source, '$("#send").addEventListener("submit"',
+                    "// ---- Help:")
+                self.assertIn("const refs = sendRefsPayload(state.sendRefs || []);", handler)
+                self.assertIn("if (refs) body.refs = refs;", handler)
+                post_at = handler.index('await post("/api/messages", body)')
+                reset_at = handler.index("ev.target.reset();")
+                clear_at = handler.index("clearSendRefs();", reset_at)
+                catch_at = handler.index("} catch (err) {")
+                self.assertLess(post_at, reset_at)
+                self.assertLess(reset_at, clear_at)
+                self.assertLess(clear_at, catch_at)
+                self.assertNotIn("clearSendRefs", handler[catch_at:])
+        self.assertIn("initSendRefs();", self.html)
+        self.assertIn("initSendRefs();", self.notes_js)
+        # The submit handler in the split panel carries the same payload wiring
+        # as the legacy shell (the reassembly test pins byte equality).
+        self.assertIn('const refs = sendRefsPayload(state.sendRefs || []);',
+                      self.html)
+class MessageEditUiTests(unittest.TestCase):
+    """Queued web message view/edit affordance, dialog markup, payload, escaping."""
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+        self.static = INDEX.parent
+        self.shell = (self.static / "panel" / "index.html").read_text(encoding="utf-8")
+        self.queue_js = PANEL_QUEUE.read_text(encoding="utf-8")
+        self.css = (self.static / "panel" / "panel.css").read_text(encoding="utf-8")
+
+    def test_edit_dialog_markup_and_controls_in_both_shells(self) -> None:
+        for name, text in (("legacy", self.html), ("split", self.shell)):
+            self.assertIn('id="msg-edit" hidden', text, name)
+            self.assertIn('id="msg-edit-backdrop"', text, name)
+            self.assertIn('role="dialog" aria-modal="true"', text, name)
+            self.assertIn('aria-labelledby="msg-edit-title"', text, name)
+            self.assertIn('aria-describedby="msg-edit-note"', text, name)
+            self.assertIn('<label for="msg-edit-subject">Subject</label>', text, name)
+            self.assertIn('id="msg-edit-subject" type="text" maxlength="200"', text, name)
+            self.assertIn('<label for="msg-edit-body">Body</label>', text, name)
+            self.assertIn('id="msg-edit-body" rows="8" maxlength="100000"', text, name)
+            self.assertIn('id="msg-edit-loading" role="status"', text, name)
+            self.assertIn('id="msg-edit-error" role="alert" hidden', text, name)
+            self.assertIn('id="msg-edit-cancel"', text, name)
+            self.assertIn('id="msg-edit-save"', text, name)
+            self.assertIn('id="msg-edit-toast" role="status" aria-live="polite"', text, name)
+
+    def test_desktop_queue_edit_action_is_gated_and_uses_safe_text(self) -> None:
+        self.assertIn('if (m.state === "queued" && m.editable === true)', self.queue_js)
+        self.assertIn('edit.textContent = "View / edit";', self.queue_js)
+        self.assertIn('edit.className = "q-edit";', self.queue_js)
+        self.assertIn("ev.stopPropagation();", self.queue_js)
+        self.assertIn("openMessageEdit(m.id);", self.queue_js)
+        self.assertIn('fetch("/api/messages/" + encodeURIComponent(msgEditId)', self.queue_js)
+        self.assertIn('method: "PUT"', self.queue_js)
+        self.assertIn('headers({ "Content-Type": "application/json" })', self.queue_js)
+        self.assertIn("JSON.stringify(model.body)", self.queue_js)
+        self.assertIn('p.error.textContent = message || "";', self.queue_js)
+        self.assertIn('msgEditToast("Message updated");', self.queue_js)
+        # Edit control is in the row meta/actions area, not the card top-right.
+        render = self.queue_js[self.queue_js.index("function renderQueue"):
+                               self.queue_js.index("async function loadQueue")]
+        self.assertIn("meta.append(edit);", render)
+        self.assertNotIn("card-top", render[render.index("meta.append(edit);") - 400:
+                                        render.index("meta.append(edit);")])
+
+    def test_edit_css_covers_mobile_sheet_and_light_dark_tokens(self) -> None:
+        for fragment in (
+            ".msg-edit[hidden]", ".msg-edit-sheet", ".msg-edit-toast",
+            "body.mobile-drive .msg-edit-sheet",
+            "background: var(--ms-panel); color: var(--ms-fg);",
+            "background: var(--ms-accent); color: var(--ms-accent-fg);",
+            "@media (max-width: 600px)",
+            ".msg-edit .msg-edit-sheet {",
+            ".q-item .q-edit",
+        ):
+            self.assertIn(fragment, self.css, fragment)
+        # The legacy style block mirrors the split CSS.
+        self.assertIn(".msg-edit-sheet", self.html)
+        self.assertIn("body.mobile-drive .msg-edit-sheet", self.html)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the message-edit block")
+    def test_message_edit_payload_validation_and_normalisation(self) -> None:
+        block = self._block("// --8<-- message-edit:pure",
+                            "// --8<-- end message-edit:pure")
+        self.assertIn(block, self.html)
+        body = (
+            "console.log(JSON.stringify({\n"
+            " eligible: [\n"
+            "  messageEditEligible({id:'m', state:'queued', editable:true}),\n"
+            "  messageEditEligible({id:'m', state:'queued', editable:false}),\n"
+            "  messageEditEligible({id:'m', state:'running', editable:true}),\n"
+            "  messageEditEligible({id:'', state:'queued', editable:true})],\n"
+            " ok: messageEditPayload('  Fix <b>x</b>\\nline  ', 'Body & <script>'),\n"
+            " empty: messageEditPayload('   ', 'body'),\n"
+            " longSubject: messageEditPayload('x'.repeat(201), ''),\n"
+            " longBody: messageEditPayload('ok', 'x'.repeat(100001)),\n"
+            " newline: messageEditPayload('a\\nb\\r\\nc', 'body')\n"
+            "}));\n"
+        )
+        out = subprocess.run([NODE, "-e", block + "\n" + body],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        report = json.loads(out.stdout)
+        self.assertEqual(report["eligible"], [True, False, False, False])
+        self.assertTrue(report["ok"]["ok"])
+        self.assertEqual(report["ok"]["body"], {
+            "subject": "Fix <b>x</b> line", "body": "Body & <script>",
+        })
+        self.assertFalse(report["empty"]["ok"])
+        self.assertIn("required", report["empty"]["error"])
+        self.assertFalse(report["longSubject"]["ok"])
+        self.assertIn("200", report["longSubject"]["error"])
+        self.assertFalse(report["longBody"]["ok"])
+        self.assertIn("100000", report["longBody"]["error"])
+        self.assertEqual(report["newline"]["body"]["subject"], "a b c")
+
+    def _block(self, start: str, end: str) -> str:
+        index = self.queue_js.index(start)
+        return self.queue_js[index:self.queue_js.index(end, index)]
+
+    @unittest.skipUnless(NODE, "node is required to exercise the queue renderer")
+    def test_queue_renders_edit_button_only_for_editable_queued_rows(self) -> None:
+        harness = StaticIndexTests("test_dollar_id_lookups_use_a_hash_selector")
+        harness.html = self.html
+        body = (
+            "const items = [\n"
+            "  { id: 'msg_web', subject: 'Fix <img src=x onerror=1>', state: 'queued',\n"
+            "    editable: true, priority: 1, created_at: '2026-12-25T10:00:00Z' },\n"
+            "  { id: 'msg_agent', subject: 'Agent work', state: 'queued',\n"
+            "    editable: false, priority: 1, created_at: '2026-12-25T10:01:00Z' },\n"
+            "  { id: 'msg_run', subject: 'Running now', state: 'running',\n"
+            "    editable: true, priority: 1, created_at: '2026-12-25T10:02:00Z' }];\n"
+            "renderQueue({ defer: true, agents: [{ name: 'busy', queued: 2, running: 1, items }] });\n"
+            "const edits = flatten(nodes['#queue'], []).filter((n) => n.cls === 'q-edit');\n"
+            "console.log(JSON.stringify(edits));\n"
+        )
+        report = json.loads(harness._render_queue_js(body))
+        self.assertEqual(len(report), 1)
+        self.assertEqual(report[0]["text"], "View / edit")
+        self.assertIn("Fix <img src=x onerror=1>", report[0]["attrs"]["aria-label"])
+        self.assertNotIn("Agent work", report[0]["attrs"]["aria-label"])
+        self.assertNotIn("Running now", report[0]["attrs"]["aria-label"])
+
+
+
+FILE_LINKS = INDEX.parent / "panel" / "panel-links.js"
+
+_MINI_DOM = r'''
+class MiniNode {
+  constructor(type, tag) {
+    this.nodeType = type; this.tagName = tag ? String(tag).toUpperCase() : "";
+    this.childNodes = []; this.parentNode = null; this._text = "";
+    this.className = ""; this.dataset = {}; this.attrs = {}; this.title = "";
+    this.type = ""; this.hidden = false; this._innerHTML = "";
+    this.classList = { add: (c) => { if (this.className.split(/\s+/).indexOf(c) === -1) this.className = (this.className + " " + c).trim(); },
+      remove: (c) => { this.className = this.className.split(/\s+/).filter((x) => x !== c).join(" "); },
+      contains: (c) => this.className.split(/\s+/).indexOf(c) !== -1, toggle: () => {} };
+  }
+  get children() { return this.childNodes; }
+  get nodeValue() { return this._text; }
+  set nodeValue(v) { this._text = String(v); }
+  get textContent() { return this.nodeType === 3 ? this._text : this.childNodes.map((c) => c.textContent).join(""); }
+  set textContent(v) {
+    if (this.nodeType === 3) { this._text = String(v); return; }
+    this.childNodes.forEach((c) => { c.parentNode = null; }); this.childNodes = [];
+    if (v != null && String(v) !== "") { const t = new MiniNode(3); t._text = String(v); t.parentNode = this; this.childNodes.push(t); }
+  }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(v) { this._innerHTML = String(v); this.childNodes = []; }
+  get firstChild() { return this.childNodes[0] || null; }
+  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.childNodes.indexOf(this); return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null; }
+  appendChild(n) { return this._insert(n); }
+  append(...ns) { ns.forEach((n) => this.appendChild(n)); }
+  replaceChildren(...ns) { this.childNodes.forEach((c) => { c.parentNode = null; }); this.childNodes = []; ns.forEach((n) => this.appendChild(n)); }
+  _insert(n) {
+    if (n.nodeType === 11) { n.childNodes.slice().forEach((c) => this.appendChild(c)); n.childNodes = []; return n; }
+    if (n.parentNode) n.parentNode.removeChild(n);
+    n.parentNode = this; this.childNodes.push(n); return n;
+  }
+  removeChild(n) { this.childNodes = this.childNodes.filter((c) => c !== n); n.parentNode = null; return n; }
+  replaceChild(frag, old) {
+    const i = this.childNodes.indexOf(old); if (i < 0) return old;
+    const kids = frag.nodeType === 11 ? frag.childNodes.slice() : [frag];
+    if (frag.nodeType === 11) frag.childNodes = [];
+    old.parentNode = null;
+    kids.forEach((k) => { k.parentNode = this; });
+    this.childNodes.splice(i, 1, ...kids);
+    return old;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  addEventListener() {}
+  focus() { this.focused = (this.focused || 0) + 1; }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  closest(sel) {
+    const parts = sel.split(",").map((s) => s.trim());
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      const tag = cur.tagName;
+      const hit = parts.some((p) => {
+        if (p.charAt(0) === "[") { const attr = p.slice(1, -1); return cur.getAttribute(attr) !== null; }
+        if (p.charAt(0) === ".") return cur.className.split(/\s+/).indexOf(p.slice(1)) !== -1;
+        return tag === p.toUpperCase();
+      });
+      if (hit) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+}
+function textNode(t) { const n = new MiniNode(3); n._text = String(t); return n; }
+function elNode(tag) { return new MiniNode(1, tag); }
+const document = {
+  createElement: (tag) => elNode(tag),
+  createTextNode: (t) => textNode(t),
+  createDocumentFragment: () => new MiniNode(11, ""),
+  addEventListener: () => {}, querySelectorAll: () => [], body: elNode("body"),
+};
+'''
+
+_DOM_TEST_PRELUDE = _MINI_DOM + r'''
+const artifactAuthedUrl = (u) => u;
+const dlCalls = [];
+function artifactDialogOpen(item, trigger) { dlCalls.push({ item: item, trigger: trigger }); }
+// Deterministic sync resolver for legacy DOM tests; async batches are covered
+// separately by tests that do not install this hook.
+globalThis.fileLinkResolveSync = (path, base, ref) => ({
+  status: "resolved", path: path, kind: fileViewKind(path),
+  line: (ref && ref.line) || 0, line_end: (ref && ref.lineEnd) || 0,
+});
+'''
+
+_VIEWER_DOM_PRELUDE = _MINI_DOM + r'''
+const artifactNode = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  el.className = cls || "";
+  if (text != null) el.textContent = text;
+  return el;
+};
+MiniNode.prototype.querySelector = function (sel) {
+  const classes = sel.split(".").filter((part) => part !== "");
+  const walk = (n) => {
+    for (const c of n.childNodes) {
+      if (c.nodeType !== 1) continue;
+      const own = c.className.split(/\s+/);
+      if (classes.length && classes.every((cls) => own.indexOf(cls) !== -1)) return c;
+      const found = walk(c);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(this);
+};
+MiniNode.prototype.scrollIntoView = function (opts) {
+  (globalThis.__scrolls = globalThis.__scrolls || []).push({
+    line: this.attrs["data-line"], cls: this.className, opts: opts });
+};
+function viewDump(pre) {
+  const ownClasses = (node) => String(node.className || "").split(/\s+/).filter((c) => c !== "");
+  const lines = [];
+  const tags = [];
+  const innerHtmlUsed = [];
+  const walk = (node) => {
+    if (node.nodeType !== 1) return;
+    const cls = ownClasses(node);
+    if (node._innerHTML) innerHtmlUsed.push(node.tagName + ":" + node._innerHTML);
+    if (cls.indexOf("file-line") !== -1) {
+      const row = { cls: cls.join(" "), n: node.getAttribute("data-line"),
+        text: node.textContent, tokens: [] };
+      lines.push(row);
+      node.childNodes.forEach((kid) => {
+        if (kid.nodeType !== 1) return;
+        if (kid._innerHTML) innerHtmlUsed.push(kid.tagName + ":" + kid._innerHTML);
+        row.tokens.push({ tag: kid.tagName,
+          cls: ownClasses(kid).join(" "), text: kid.textContent });
+      });
+      return;
+    }
+    if (node.tagName !== "PRE") tags.push(node.tagName);
+    node.childNodes.forEach(walk);
+  };
+  walk(pre);
+  const tokens = [];
+  lines.forEach((row) => row.tokens.forEach((tok) => tokens.push(tok)));
+  return {
+    cls: ownClasses(pre).join(" "),
+    lang: pre.getAttribute("data-lang"),
+    digits: pre.getAttribute("data-ln-digits"),
+    text: pre.textContent,
+    lines: lines,
+    tokens: tokens,
+    tags: tags,
+    innerHtmlUsed: innerHtmlUsed,
+  };
+}
+'''
+
+
+class FileLinksViewerTests(unittest.TestCase):
+    """Shared file-reference linkifier and viewer integration."""
+
+    def setUp(self) -> None:
+        self.html = INDEX.read_text(encoding="utf-8")
+        self.panel_dir = INDEX.parent / "panel"
+        self.shell = (self.panel_dir / "index.html").read_text(encoding="utf-8")
+        self.links = FILE_LINKS.read_text(encoding="utf-8")
+        self.history = (self.panel_dir / "panel-history.js").read_text(encoding="utf-8")
+        self.css = (self.panel_dir / "panel.css").read_text(encoding="utf-8")
+
+    def _pure(self) -> str:
+        src = self.links
+        return src[src.index("// --8<-- file-links:pure"):src.index("// --8<-- end file-links:pure")]
+
+    def _block(self, start: str, end: str) -> str:
+        at = self.html.index(start)
+        return self.html[at:self.html.index(end, at)]
+
+    def _link_helpers(self) -> str:
+        src = self.links
+        start = src.index("function fileRefDialogItem(")
+        return src[start:src.index("let fileRefOpenSeq = 0;")]
+
+    def test_panel_links_is_loaded_in_both_shells_and_legacy(self) -> None:
+        self.assertIn('<script src="/static/panel/panel-links.js"></script>', self.shell)
+        self.assertIn("// --8<-- file-links:pure", self.html)
+        self.assertIn("initFileLinks();", self.links)
+        self.assertIn("MutationObserver", self.links)
+        self.assertIn("linkifyTree(document.body);", self.links)
+        self.assertIn("document.addEventListener(\"click\"", self.links)
+        # Legacy and split panel-history mirror each other for file support.
+        for source in (self.html, self.history):
+            self.assertIn("if (item && item.view_url) return artifactAuthedUrl(String(item.view_url));", source)
+            self.assertIn("item.kind === \"image\" ? artifactDownloadUrl(item) : \"\"", source)
+            self.assertIn("if (item && item.file_path) {", source)
+        # Theme tokens only, mobile <= 600px and light/dark mobile tokens.
+        tail = self.css[self.css.index("/* Clickable file references (panel-links.js)"):]
+        for needle in (".file-ref {", ".file-text-view {", ".file-line.hit {",
+                       "var(--accent)", "var(--panel-2)", "var(--ms-accent)",
+                       "@media (max-width: 600px)"):
+            self.assertIn(needle, tail)
+        self.assertNotRegex(tail, r"#[0-9a-fA-F]{3,8}\b")
+
+    @unittest.skipUnless(NODE, "node is required to exercise file link detection")
+    def test_link_detection_handles_paths_lines_temp_artifacts_and_skips_urls(self) -> None:
+        body = r'''
+const cases = {
+  rel: "Reading system/agentsctl/web.py:47 now",
+  abs: "Edit /home/user/projects/agents/system/agentsctl/static/index.html",
+  temp: "see $TMPDIR/run-123.txt and runtime/tmp/out.log:12-20 and /tmp/x/foo.md",
+  url: "https://github.com/Qwarkster/agents/blob/main/README.md and http://x/y/foo.txt",
+  bin: "a.out run.so package.zip",
+  art: "artifact art-20261229-abcdef here, xart-20261229-012345 not",
+  prose: "e.g. version 1.2.3 and email a@b.com",
+  trailing: "file.txt. and (panel/core.js:5) end",
+  tilde: "edit ~/notes/todo.md now",
+  fileurl: "open file:///tmp/x/foo.md and https://x/y/foo.md",
+  dots: "see ./panel/core.js and ../shared/report.md#L12-L20",
+};
+const out = {};
+for (const key of Object.keys(cases)) {
+  out[key] = findFileRefs(cases[key]).map((m) => ({
+    t: m.text, p: m.ref.path, a: m.ref.artifact, l: m.ref.line, e: m.ref.lineEnd, k: m.ref.kind,
+  }));
+}
+out.kinds = {
+  md: fileViewKind("a.md"), py: fileViewKind("a.PY"), pdf: fileViewKind("x.pdf"),
+  png: fileViewKind("x.png"), bin: fileViewKind("a.bin"), env: fileViewKind("copilot.env"),
+  mk: fileViewKind("Makefile"), none: fileViewKind("plainword"),
+};
+out.urls = {
+  path: fileViewUrl({ path: "/tmp/a b.txt", line: 3 }),
+  art: fileViewUrl({ artifact: "art-20261229-abcdef" }),
+  disp: fileViewDisplay({ path: "runtime/tmp/a.txt", line: 9 }),
+};
+console.log(JSON.stringify(out));
+'''
+        proc = subprocess.run([NODE, "-"], input=self._pure() + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["rel"], [
+            {"t": "system/agentsctl/web.py:47", "p": "system/agentsctl/web.py",
+             "a": "", "l": 47, "e": 0, "k": "text"}])
+        self.assertEqual(report["abs"], [
+            {"t": "/home/user/projects/agents/system/agentsctl/static/index.html",
+             "p": "/home/user/projects/agents/system/agentsctl/static/index.html",
+             "a": "", "l": 0, "e": 0, "k": "text"}])
+        self.assertEqual([m["t"] for m in report["temp"]], [
+            "$TMPDIR/run-123.txt", "runtime/tmp/out.log:12-20", "/tmp/x/foo.md"])
+        self.assertEqual(report["temp"][1]["l"], 12)
+        self.assertEqual(report["temp"][1]["e"], 20)
+        self.assertEqual(report["url"], [])
+        self.assertEqual(report["bin"], [])
+        self.assertEqual(report["art"], [
+            {"t": "art-20261229-abcdef", "p": "", "a": "art-20261229-abcdef",
+             "l": 0, "e": 0, "k": "artifact"}])
+        self.assertEqual(report["prose"], [])
+        self.assertEqual([m["t"] for m in report["trailing"]],
+                         ["file.txt", "panel/core.js:5"])
+        self.assertEqual([m["p"] for m in report["tilde"]], ["~/notes/todo.md"])
+        self.assertEqual([m["p"] for m in report["fileurl"]], ["file:///tmp/x/foo.md"])
+        self.assertEqual(report["dots"], [
+            {"t": "./panel/core.js", "p": "./panel/core.js", "a": "", "l": 0,
+             "e": 0, "k": "text"},
+            {"t": "../shared/report.md#L12-L20", "p": "../shared/report.md", "a": "",
+             "l": 12, "e": 20, "k": "markdown"}])
+        self.assertEqual(report["kinds"], {
+            "md": "markdown", "py": "text", "pdf": "pdf", "png": "image",
+            "bin": "", "env": "", "mk": "text", "none": ""})
+        self.assertEqual(report["urls"], {
+            "path": "/api/view?path=%2Ftmp%2Fa%20b.txt&line=3&download=1",
+            "art": "/api/view?artifact=art-20261229-abcde" + "f&download=1",
+            "disp": "runtime/tmp/a.txt:9"})
+
+    @unittest.skipUnless(NODE, "node is required to exercise DOM linkification")
+    def test_dom_linkify_preserves_text_escapes_and_skips_existing_controls(self) -> None:
+        body = r'''
+const box = elNode("div");
+box.appendChild(textNode("Read <img src=x onerror=1> in panel/core.js:4 and a.out; see art-20261229-abcdef"));
+const link = elNode("a"); link.appendChild(textNode("link /tmp/in-link.txt")); box.appendChild(link);
+const noLink = elNode("span"); noLink.setAttribute("data-no-linkify", "1");
+noLink.appendChild(textNode("plain /tmp/skip.txt")); box.appendChild(noLink);
+const count = linkifyTree(box);
+const buttons = [];
+(function walk(n) { n.childNodes.forEach((c) => { if (c.nodeType === 1 && c.className === "file-ref") buttons.push(c); walk(c); }); })(box);
+console.log(JSON.stringify({
+  count: count,
+  text: box.textContent,
+  buttons: buttons.map((b) => ({ text: b.textContent, path: b.dataset.filePath || "",
+    art: b.dataset.artifact || "", line: b.dataset.fileLine || "", kind: b.dataset.fileKind,
+    title: b.title, aria: b.getAttribute("aria-label"), tag: b.tagName })),
+  innerHTML: box.innerHTML,
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=_DOM_TEST_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["count"], 2)
+        self.assertEqual(report["text"],
+                         "Read <img src=x onerror=1> in panel/core.js:4 and a.out; see art-20261229-abcdef"
+                         "link /tmp/in-link.txtplain /tmp/skip.txt")
+        self.assertEqual(report["innerHTML"], "")
+        self.assertEqual(report["buttons"][0], {
+            "text": "panel/core.js:4", "path": "panel/core.js", "art": "", "line": "4",
+            "kind": "text", "title": "Open panel/core.js:4 in the viewer",
+            "aria": "Open panel/core.js:4 in the viewer", "tag": "BUTTON"})
+        self.assertEqual(report["buttons"][1]["art"], "art-20261229-abcdef")
+
+    @unittest.skipUnless(NODE, "node is required to exercise file-link wiring")
+    def test_init_observes_all_surfaces_and_clicks_open_the_viewer(self) -> None:
+        prelude = _DOM_TEST_PRELUDE + r'''
+const listeners = []; const observers = [];
+document.addEventListener = (t, fn, opts) => listeners.push({ t: t, fn: fn,
+  capture: opts === true || !!(opts && opts.capture) });
+class MutationObserver {
+  constructor(cb) { this.cb = cb; observers.push(this); }
+  observe(target, opts) { this.target = target; this.opts = opts; }
+}
+'''
+        body = r'''
+const samples = [
+  ["following", "Reading system/agentsctl/web.py:47"],
+  ["history", "Edited docs/report.md"],
+  ["notes", "remember runtime/tmp/out.log"],
+  ["messages", "see /tmp/tool-output.txt"],
+  ["outbox", "attached art-20261229-abcdef"],
+  ["logs", "loaded system/agentsctl/static/panel/panel.css"],
+];
+const boxes = [];
+samples.forEach(([name, text]) => {
+  const box = elNode("div"); box.className = "surface-" + name;
+  box.appendChild(textNode(text)); boxes.push(box);
+});
+observers[0].cb([{ type: "childList", addedNodes: boxes }]);
+const perSurface = boxes.map((b) => {
+  const btns = []; (function walk(n) { n.childNodes.forEach((c) => {
+    if (c.nodeType === 1 && c.className === "file-ref") btns.push(c.textContent); walk(c); }); })(b);
+  return btns;
+});
+const btn = elNode("button"); btn.className = "file-ref"; btn.dataset.filePath = "docs/report.md";
+btn.dataset.fileLine = "9"; btn.dataset.fileKind = "markdown"; btn.textContent = "docs/report.md:9";
+let prevented = 0, stopped = 0;
+listeners[0].fn({ target: btn, preventDefault: () => { prevented += 1; },
+  stopPropagation: () => { stopped += 1; } });
+console.log(JSON.stringify({
+  events: listeners.map((l) => [l.t, l.capture]),
+  observed: observers[0].opts,
+  surfaceTarget: observers[0].target === document.body,
+  perSurface: perSurface,
+  dialogCalls: dlCalls.map((c) => ({ item: c.item, sameTrigger: c.trigger === btn })),
+  prevented: prevented, stopped: stopped,
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["events"], [["click", True]])
+        self.assertEqual(report["observed"], {"childList": True, "subtree": True, "characterData": True})
+        self.assertTrue(report["surfaceTarget"])
+        self.assertEqual(report["perSurface"], [
+            ["system/agentsctl/web.py:47"], ["docs/report.md"], ["runtime/tmp/out.log"],
+            ["/tmp/tool-output.txt"], ["art-20261229-abcdef"],
+            ["system/agentsctl/static/panel/panel.css"]])
+        self.assertEqual(report["prevented"], 1)
+        self.assertEqual(report["stopped"], 1)
+        call = report["dialogCalls"][0]
+        self.assertTrue(call["sameTrigger"])
+        self.assertEqual(call["item"]["file_path"], "docs/report.md")
+        self.assertEqual(call["item"]["title"], "docs/report.md:9")
+        self.assertEqual(call["item"]["line"], 9)
+        self.assertEqual(call["item"]["kind"], "markdown")
+        self.assertEqual(call["item"]["view_url"],
+                         "/api/view?path=docs%2Freport.md&line=9&download=1")
+
+    @unittest.skipUnless(NODE, "node is required to exercise context-aware linking")
+    def test_base_context_sync_resolution_uses_resolved_path_and_plain_unresolved(self) -> None:
+        body = r'''
+const calls = [];
+globalThis.fileLinkResolveSync = (path, base, ref) => {
+  calls.push([path, base]);
+  if (path === "missing.md") return { status: "missing" };
+  if (path === "ambig.md") {
+    return { status: "ambiguous", candidates: [{ path: "/x/ambig.md" }, { path: "/y/ambig.md" }] };
+  }
+  return { status: "resolved", path: base + "/" + path, kind: fileViewKind(path),
+    line: (ref && ref.line) || 0, line_end: (ref && ref.lineEnd) || 0 };
+};
+const tree = elNode("div");
+const a = elNode("section"); a.setAttribute("data-link-base", "/repo/wtA");
+a.appendChild(textNode("read panel-links.js:4 and missing.md and ambig.md"));
+const b = elNode("section"); b.setAttribute("data-link-base", "/repo/wtB");
+b.appendChild(textNode("read docs/report.md"));
+tree.append(a, b);
+const count = linkifyTree(tree);
+function buttonsOf(node) {
+  const out = [];
+  (function walk(n) { n.childNodes.forEach((c) => {
+    if (c.nodeType === 1 && c.className === "file-ref") out.push({
+      text: c.textContent, path: c.dataset.filePath || "", line: c.dataset.fileLine || "",
+      title: c.title, aria: c.getAttribute("aria-label") }); walk(c); }); })(node);
+  return out;
+}
+const c = elNode("div");
+c.appendChild(textNode("later.md"));
+setFileLinkBase(c, "/repo/wtC");
+const url = fileViewUrl({ path: "docs/report.md", resolvedPath: "/repo/wtB/docs/report.md", line: 9 });
+console.log(JSON.stringify({
+  count: count,
+  calls: calls,
+  a: { text: a.textContent, buttons: buttonsOf(a), base: a.getAttribute("data-link-base") },
+  b: { text: b.textContent, buttons: buttonsOf(b) },
+  c: { base: c.getAttribute("data-link-base"), buttons: buttonsOf(c) },
+  url: url,
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=_DOM_TEST_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["count"], 2)
+        self.assertEqual(report["calls"], [["panel-links.js", "/repo/wtA"],
+                                           ["missing.md", "/repo/wtA"],
+                                           ["ambig.md", "/repo/wtA"],
+                                           ["docs/report.md", "/repo/wtB"],
+                                           ["later.md", "/repo/wtC"]])
+        self.assertEqual(report["a"]["base"], "/repo/wtA")
+        self.assertEqual(report["a"]["text"],
+                         "read panel-links.js:4 and missing.md and ambig.md")
+        self.assertEqual(report["a"]["buttons"], [{
+            "text": "panel-links.js:4", "path": "/repo/wtA/panel-links.js", "line": "4",
+            "title": "Open panel-links.js:4 in the viewer",
+            "aria": "Open panel-links.js:4 in the viewer"}])
+        self.assertEqual(report["b"]["buttons"], [{
+            "text": "docs/report.md", "path": "/repo/wtB/docs/report.md", "line": "",
+            "title": "Open docs/report.md in the viewer",
+            "aria": "Open docs/report.md in the viewer"}])
+        self.assertEqual(report["c"]["base"], "/repo/wtC")
+        self.assertEqual(report["c"]["buttons"][0]["path"], "/repo/wtC/later.md")
+        self.assertEqual(report["url"],
+                         "/api/view?path=%2Frepo%2FwtB%2Fdocs%2Freport.md&line=9&download=1")
+
+    @unittest.skipUnless(NODE, "node is required to exercise batched async resolution")
+    def test_async_resolution_batches_caches_and_skips_ambiguous_or_missing(self) -> None:
+        prelude = _MINI_DOM + r'''
+const fetchCalls = [];
+function fetch(url, opts) {
+  fetchCalls.push({ url: String(url), opts: opts || {} });
+  const q = String(url).split("?")[1] || "";
+  const params = new URLSearchParams(q);
+  const base = params.get("base") || "";
+  const paths = params.getAll("path");
+  if (globalThis.__failBase === base) {
+    return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+  }
+  const map = globalThis.__resolveMap || {};
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+    base: base,
+    results: paths.map((p) => map[base + "|" + p] || { status: "missing", query: p }),
+  }) });
+}
+'''
+        body = r'''
+(async () => {
+  __resolveMap = {
+    "/repo/wtA|panel-links.js": { status: "resolved", path: "/home/proj/panel/panel-links.js", kind: "text" },
+    "/repo/wtA|docs/local.md": { status: "resolved", path: "/home/proj/docs/local.md", kind: "markdown", line: 2, line_end: 5 },
+    "/repo/wtA|guide.md": { status: "ambiguous", candidates: [{ path: "/a/guide.md" }, { path: "/b/guide.md" }] },
+    "/repo/wtA|gone.md": { status: "missing" },
+    "/repo/wtB|panel-links.js": { status: "resolved", path: "/home/other/panel-links.js", kind: "text" },
+    "/repo/wtC|repeat.md": { status: "resolved", path: "/home/proj/repeat.md", kind: "markdown" },
+    "/repo/wtFail|x.md": { status: "resolved", path: "/should/not/link.md", kind: "markdown" },
+  };
+  const root = elNode("div");
+  const a = elNode("section"); a.setAttribute("data-link-base", "/repo/wtA");
+  a.appendChild(textNode("See panel-links.js:7, docs/local.md#L2-L5, guide.md, gone.md and art-20261229-abcdef."));
+  const b = elNode("section"); b.setAttribute("data-link-base", "/repo/wtB");
+  b.appendChild(textNode("open panel-links.js"));
+  const c = elNode("section"); c.setAttribute("data-link-base", "/repo/wtC");
+  c.appendChild(textNode("repeat.md"));
+  root.append(a, b, c);
+  const immediate = linkifyTree(root);
+  const before = fetchCalls.length;
+  await new Promise((r) => setTimeout(r, 25));
+  const initialCount = fetchCalls.length;
+  const initialCalls = fetchCalls.map((call) => {
+    const params = new URLSearchParams(call.url.split("?")[1] || "");
+    return { url: call.url, base: params.get("base") || "",
+      paths: params.getAll("path") };
+  });
+  function buttonsOf(node) {
+    const out = [];
+    (function walk(n) { n.childNodes.forEach((c2) => {
+      if (c2.nodeType === 1 && c2.className === "file-ref") out.push({
+        text: c2.textContent, path: c2.dataset.filePath || "", line: c2.dataset.fileLine || "",
+        kind: c2.dataset.fileKind || "" }); walk(c2); }); })(node);
+    return out;
+  }
+  const afterButtons = { a: buttonsOf(a), b: buttonsOf(b), c: buttonsOf(c) };
+  // Same base again: every reference is cached, so no new request is made.
+  const d = elNode("section"); d.setAttribute("data-link-base", "/repo/wtA");
+  d.appendChild(textNode("panel-links.js again"));
+  const againCount = linkifyTree(d);
+  // Missing/ambiguous are cached misses too: plain text stays untouched.
+  const e = elNode("section"); e.setAttribute("data-link-base", "/repo/wtA");
+  e.appendChild(textNode("guide.md and gone.md"));
+  const plainCount = linkifyTree(e);
+  const afterDCachedCount = fetchCalls.length;
+  const failNode = elNode("section"); failNode.setAttribute("data-link-base", "/repo/wtFail");
+  failNode.appendChild(textNode("x.md"));
+  __failBase = "/repo/wtFail";
+  const failCount = linkifyTree(failNode);
+  await new Promise((r) => setTimeout(r, 25));
+  console.log(JSON.stringify({
+    immediate: immediate,
+    before: before,
+    initialCount: initialCount,
+    initialCalls: initialCalls,
+    afterDCachedCount: afterDCachedCount,
+    finalCount: fetchCalls.length,
+    after: afterButtons,
+    aText: a.textContent,
+    d: { count: againCount, buttons: buttonsOf(d) },
+    e: { count: plainCount, text: e.textContent, buttons: buttonsOf(e) },
+    fail: { count: failCount, buttons: buttonsOf(failNode) },
+  }));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+'''
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["immediate"], 0)
+        self.assertEqual(report["before"], 0)
+        # One batched request per distinct base, never one per reference.
+        self.assertEqual(report["initialCount"], 3)
+        self.assertEqual([c["base"] for c in report["initialCalls"]],
+                         ["/repo/wtA", "/repo/wtB", "/repo/wtC"])
+        self.assertEqual(sorted(report["initialCalls"][0]["paths"]),
+                         ["docs/local.md", "gone.md", "guide.md", "panel-links.js"])
+        self.assertEqual(report["initialCalls"][1]["paths"], ["panel-links.js"])
+        self.assertEqual(report["initialCalls"][2]["paths"], ["repeat.md"])
+        self.assertTrue(all("base=" in c["url"] and "path=" in c["url"]
+                            for c in report["initialCalls"]))
+        self.assertEqual(report["after"]["a"], [
+            {"text": "panel-links.js:7", "path": "/home/proj/panel/panel-links.js",
+             "line": "7", "kind": "text"},
+            {"text": "docs/local.md#L2-L5", "path": "/home/proj/docs/local.md",
+             "line": "2", "kind": "markdown"},
+            {"text": "art-20261229-abcdef", "path": "", "line": "", "kind": "artifact"},
+        ])
+        self.assertEqual(report["aText"],
+                         "See panel-links.js:7, docs/local.md#L2-L5, guide.md, gone.md "
+                         "and art-20261229-abcdef.")
+        self.assertEqual(report["after"]["b"], [
+            {"text": "panel-links.js", "path": "/home/other/panel-links.js",
+             "line": "", "kind": "text"}])
+        self.assertEqual(report["after"]["c"][0]["path"], "/home/proj/repeat.md")
+        self.assertEqual(report["d"]["count"], 1)
+        self.assertEqual(report["d"]["buttons"][0]["path"], "/home/proj/panel/panel-links.js")
+        # No extra fetch for cached resolved or cached-miss references.
+        self.assertEqual(report["afterDCachedCount"], 3)
+        self.assertEqual(report["e"]["count"], 0)
+        self.assertEqual(report["e"]["text"], "guide.md and gone.md")
+        self.assertEqual(report["e"]["buttons"], [])
+        # Only the failing base issues one more request; failure leaves text plain.
+        self.assertEqual(report["finalCount"], 4)
+        self.assertEqual(report["fail"]["count"], 0)
+        self.assertEqual(report["fail"]["buttons"], [])
+
+    @unittest.skipUnless(NODE, "node is required to exercise bounded resolve batches")
+    def test_resolve_batches_bound_inflight_chunks_and_release_stalled_slots(self) -> None:
+        # Regression: firing every /api/resolve batch at once saturated the
+        # browser's six connections, so a later outbox/message click waited
+        # forever behind them. Resolve now runs at most two requests at a time,
+        # chunks large batches, and aborts a stalled request at its deadline.
+        prelude = _MINI_DOM + r"""
+const fetchCalls = [];
+const pendingFetches = [];
+function fetch(url, opts) {
+  fetchCalls.push({ url: String(url), opts: opts || {} });
+  return new Promise((resolve, reject) => {
+    const sig = opts && opts.signal;
+    if (sig && typeof sig.addEventListener === "function") {
+      sig.addEventListener("abort", () => {
+        const err = new Error("aborted"); err.name = "AbortError"; reject(err);
+      });
+    }
+    pendingFetches.push({ url: String(url), resolve: resolve });
+  });
+}
+const timers = [];
+const realSetTimeout = setTimeout;
+globalThis.setTimeout = (fn, ms) => {
+  if (ms >= 1000) { timers.push(fn); return timers.length; }
+  return realSetTimeout(fn, ms);
+};
+globalThis.clearTimeout = () => {};
+"""
+        body = r"""
+(async () => {
+  const settle = () => new Promise((r) => realSetTimeout(r, 20));
+  const params = (u) => new URLSearchParams(String(u).split("?")[1] || "");
+  const mk = (base, text) => {
+    const s = elNode("section"); s.setAttribute("data-link-base", base);
+    s.appendChild(textNode(text)); return s;
+  };
+  const ok = (c) => {
+    const paths = params(c.url).getAll("path");
+    return { ok: true, status: 200, json: () => Promise.resolve({
+      results: paths.map((p) => ({ status: "resolved", path: "/r/" + p, kind: "markdown" })),
+    }) };
+  };
+  // Seven distinct bases exceed the two-slot cap.
+  const bases = ["/b1", "/b2", "/b3", "/b4", "/b5", "/b6", "/b7"];
+  const root = elNode("div");
+  bases.forEach((b, i) => root.appendChild(mk(b, "file" + i + ".md")));
+  linkifyTree(root);
+  await settle();
+  const initialCount = fetchCalls.length;
+  const initialBases = fetchCalls.map((c) => params(c.url).get("base"));
+  let maxPending = pendingFetches.length;
+  // Resolve one at a time: each completion starts exactly one queued chunk.
+  for (let i = 0; i < bases.length; i += 1) {
+    const next = pendingFetches.shift();
+    next.resolve(ok(fetchCalls[i]));
+    await settle();
+    maxPending = Math.max(maxPending, pendingFetches.length);
+  }
+  const finalCount = fetchCalls.length;
+  const finalBases = fetchCalls.map((c) => params(c.url).get("base"));
+  // A 20-reference base is split into 16 + 4, never one oversized request.
+  const big = mk("/big", Array.from({ length: 20 }, (_, i) => "f" + i + ".md").join(", "));
+  linkifyTree(big);
+  await settle();
+  const bigChunks = fetchCalls.slice(-2).map((c) => params(c.url).getAll("path").length);
+  const bigFetchIdx = fetchCalls.length - 2;
+  // Deadline: stalled chunks abort and free their slots for the next batch.
+  timers.splice(0).forEach((fn) => fn());
+  await settle();
+  const abortedBig = fetchCalls.slice(bigFetchIdx).map((c) => !!(c.opts && c.opts.signal && c.opts.signal.aborted));
+  const callsAfterTimeout = fetchCalls.length;
+  const after = mk("/after", "x.md");
+  linkifyTree(after);
+  await settle();
+  const callsAfterNew = fetchCalls.length;
+  const afterBase = params(fetchCalls[fetchCalls.length - 1].url).get("base");
+  console.log(JSON.stringify({
+    initialCount: initialCount, initialBases: initialBases, maxPending: maxPending,
+    finalCount: finalCount, finalBases: finalBases, bigChunks: bigChunks,
+    hasSignal: !!(fetchCalls[0].opts && fetchCalls[0].opts.signal),
+    abortedBig: abortedBig, callsAfterTimeout: callsAfterTimeout,
+    callsAfterNew: callsAfterNew, afterBase: afterBase,
+  }));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+"""
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["initialCount"], 2)
+        self.assertEqual(report["initialBases"], ["/b1", "/b2"])
+        self.assertLessEqual(report["maxPending"], 2)
+        self.assertEqual(report["finalCount"], 7)
+        self.assertEqual(report["finalBases"], ["/b1", "/b2", "/b3", "/b4", "/b5", "/b6", "/b7"])
+        self.assertTrue(report["hasSignal"])
+        self.assertEqual(report["bigChunks"], [16, 4])
+        self.assertEqual(report["abortedBig"], [True, True])
+        self.assertEqual(report["callsAfterTimeout"], 9)
+        self.assertEqual(report["callsAfterNew"], 10)
+        self.assertEqual(report["afterBase"], "/after")
+
+    @unittest.skipUnless(NODE, "node is required to exercise deferred linking")
+    def test_collapsed_details_defer_linkification_until_revealed(self) -> None:
+        body = r'''
+const calls = [];
+globalThis.fileLinkResolveSync = (path, base) => {
+  calls.push([path, base]);
+  return { status: "resolved", path: base + "/" + path, kind: fileViewKind(path) };
+};
+function buttonsOf(node) {
+  const out = [];
+  (function walk(n) { n.childNodes.forEach((c) => {
+    if (c.nodeType === 1 && c.className === "file-ref") out.push(c.textContent);
+    walk(c); }); })(node);
+  return out;
+}
+const row = elNode("div"); row.className = "ev tool";
+const details = elNode("div"); details.className = "ev-details"; details.hidden = true;
+const detailsText = textNode("see panel/core.js:4 in changes");
+details.appendChild(detailsText);
+const think = elNode("div"); think.className = "ev-thinking-text"; think.hidden = true;
+think.appendChild(textNode("thinking docs/report.md"));
+row.append(details, think);
+const deferred = linkifyTree(row);
+const callsWhileHidden = calls.map((c) => c[0]);
+// Streaming churn inside the hidden thinking body creates no references yet.
+think.textContent = "thinking runtime/tmp/out.log";
+const hiddenCount = linkifyTree(think);
+details.hidden = false;
+const opened = linkifyTree(row);
+const thinkStillPlain = buttonsOf(think);
+think.hidden = false;
+const revealedThinking = linkifyTree(row);
+console.log(JSON.stringify({
+  deferred: deferred, hiddenCount: hiddenCount, callsWhileHidden: callsWhileHidden,
+  opened: opened, detailsButtons: buttonsOf(details), detailsText: details.textContent,
+  thinkStillPlain: thinkStillPlain,
+  revealedThinking: revealedThinking, thinkButtons: buttonsOf(think),
+  thinkText: think.textContent,
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=_DOM_TEST_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["deferred"], 0)
+        self.assertEqual(report["hiddenCount"], 0)
+        self.assertEqual(report["callsWhileHidden"], [])
+        self.assertEqual(report["opened"], 1)
+        self.assertEqual(report["detailsButtons"], ["panel/core.js:4"])
+        self.assertEqual(report["detailsText"], "see panel/core.js:4 in changes")
+        self.assertEqual(report["thinkStillPlain"], [])
+        self.assertEqual(report["revealedThinking"], 1)
+        self.assertEqual(report["thinkButtons"], ["runtime/tmp/out.log"])
+        self.assertEqual(report["thinkText"], "thinking runtime/tmp/out.log")
+
+    @unittest.skipUnless(NODE, "node is required to exercise per-frame linkification")
+    def test_mutations_coalesce_per_frame_and_streaming_churn_stays_off_regex(self) -> None:
+        prelude = _DOM_TEST_PRELUDE + r'''
+const observers = [];
+class MutationObserver {
+  constructor(cb) { this.cb = cb; observers.push(this); }
+  observe(target, opts) { this.target = target; this.opts = opts; }
+}
+const rafCallbacks = [];
+globalThis.requestAnimationFrame = (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; };
+function flushFrame() { rafCallbacks.splice(0).forEach((cb) => cb()); }
+'''
+        body = r'''
+function buttonsOf(node) {
+  const out = [];
+  (function walk(n) { n.childNodes.forEach((c) => {
+    if (c.nodeType === 1 && c.className === "file-ref") out.push(c.textContent);
+    walk(c); }); })(node);
+  return out;
+}
+let scans = 0;
+const origFind = findFileRefs;
+findFileRefs = (t) => { scans += 1; return origFind(t); };
+const transcript = elNode("div"); transcript.setAttribute("data-link-base", "/repo/wtA");
+document.body.appendChild(transcript);
+const row = elNode("div"); row.className = "ev agent";
+row.appendChild(textNode("Read panel/core.js:4 now"));
+const thinking = elNode("div"); thinking.className = "ev thinking";
+const head = elNode("button"); head.className = "ev-thinking-head";
+head.appendChild(textNode("thinking"));
+const bodyEl = elNode("div"); bodyEl.className = "ev-thinking-text"; bodyEl.hidden = true;
+bodyEl.appendChild(textNode("hidden reasoning"));
+thinking.append(head, bodyEl);
+const statusWrap = elNode("span"); const status = textNode("turn 1");
+statusWrap.appendChild(status); transcript.append(statusWrap, row, thinking);
+observers[0].cb([{ type: "childList", addedNodes: [row, thinking] }]);
+const beforeFrame = { buttons: buttonsOf(row).length, scans: scans };
+flushFrame();
+const afterFrame = { buttons: buttonsOf(row), scans: scans };
+// A frame of streaming churn: 5 status updates (same text node) + 5 hidden
+// thinking-body updates. Only the visible status node is scanned, once.
+scans = 0;
+for (let i = 0; i < 5; i += 1) {
+  status.nodeValue = "turn " + i;
+  observers[0].cb([{ type: "characterData", target: status }]);
+  bodyEl.textContent = "hidden delta " + i + " see docs/report.md";
+  observers[0].cb([{ type: "childList", addedNodes: [bodyEl.firstChild] }]);
+}
+flushFrame();
+const churn = {
+  scans: scans, statusText: status.nodeValue,
+  bodyButtons: buttonsOf(bodyEl).length, rowButtons: buttonsOf(row).length,
+};
+// Expanding reveals links only after linkification runs on the now-visible body.
+bodyEl.hidden = false;
+scans = 0;
+const revealed = linkifyTree(bodyEl);
+flushFrame();
+churn.reveal = { scans: scans, count: revealed, buttons: buttonsOf(bodyEl),
+  text: bodyEl.textContent };
+// Base changes queue the subtree instead of walking it synchronously.
+const baseBox = elNode("div");
+baseBox.appendChild(textNode("again panel/core.js:5"));
+setFileLinkBase(baseBox, "/repo/wtB");
+const baseQueued = buttonsOf(baseBox).length;
+flushFrame();
+console.log(JSON.stringify({
+  beforeFrame: beforeFrame, afterFrame: afterFrame, churn: churn,
+  base: { queued: baseQueued, after: buttonsOf(baseBox) },
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        # Queued until the frame callback, then linked in one pass.
+        self.assertEqual(report["beforeFrame"], {"buttons": 0, "scans": 0})
+        self.assertEqual(report["afterFrame"], {"buttons": ["panel/core.js:4"], "scans": 1})
+        # Five deltas coalesce to one scan of the visible node; hidden body scans 0.
+        self.assertEqual(report["churn"]["scans"], 1)
+        self.assertEqual(report["churn"]["statusText"], "turn 4")
+        self.assertEqual(report["churn"]["bodyButtons"], 0)
+        self.assertEqual(report["churn"]["rowButtons"], 1)
+        self.assertEqual(report["churn"]["reveal"]["scans"], 1)
+        self.assertEqual(report["churn"]["reveal"]["count"], 1)
+        self.assertEqual(report["churn"]["reveal"]["buttons"], ["docs/report.md"])
+        self.assertEqual(report["churn"]["reveal"]["text"],
+                         "hidden delta 4 see docs/report.md")
+        self.assertEqual(report["base"], {"queued": 0, "after": ["panel/core.js:5"]})
+
+    @unittest.skipUnless(NODE, "node is required to exercise artifact link lookup")
+    def test_artifact_link_meta_and_gone_artifact_open_dialog_fallbacks(self) -> None:
+        prelude = _DOM_TEST_PRELUDE + r'''
+const fetchCalls = [];
+function fetch(url, opts) { fetchCalls.push({ url: String(url), opts: opts || {} });
+  return Promise.resolve(globalThis.__nextFetch); }
+'''
+        body = r'''
+(async () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const artRef = { artifact: "art-20261229-abcdef", path: "", line: 0, kind: "artifact", raw: "art-20261229-abcdef" };
+  __nextFetch = { ok: true, status: 200, json: () => Promise.resolve({
+    kind: "markdown", mime: "text/markdown", filename: "notes.md", path: "/home/x/notes.md" }) };
+  openFileRef(artRef, "button");
+  await flush(); await flush();
+  const okCall = dlCalls[0];
+  __nextFetch = { ok: false, status: 410, json: () => Promise.resolve({
+    error: "artifact expired", gone: "artifact_expired" }) };
+  openFileRef(artRef, "button2");
+  await flush(); await flush();
+  const goneCall = dlCalls[1];
+  console.log(JSON.stringify({
+    fetchUrl: fetchCalls[0].url,
+    okItem: okCall.item, okTrigger: okCall.trigger,
+    goneItem: goneCall.item, goneTrigger: goneCall.trigger,
+  }));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+'''
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["fetchUrl"],
+                         "/api/view?artifact=art-20261229-abcdef&meta=1")
+        self.assertEqual(report["okItem"]["file_path"], "/home/x/notes.md")
+        self.assertEqual(report["okItem"]["title"], "notes.md")
+        self.assertEqual(report["okItem"]["kind"], "markdown")
+        self.assertEqual(report["okItem"]["view_url"],
+                         "/api/view?artifact=art-20261229-abcdef&download=1")
+        self.assertEqual(report["okTrigger"], "button")
+        gone = report["goneItem"]
+        self.assertTrue(gone["gone"])
+        self.assertEqual(gone["fallback_message"], "This artifact has expired.")
+        self.assertEqual(gone["view_url"], "/api/view?artifact=art-20261229-abcdef&download=1")
+        self.assertEqual(report["goneTrigger"], "button2")
+
+    @unittest.skipUnless(NODE, "node is required to exercise the file viewer dialog")
+    def test_viewer_renders_text_markdown_pdf_image_and_gone_messages(self) -> None:
+        prelude = _MINI_DOM + r'''
+const TOKEN = "tok";
+const els = {};
+const $ = (sel) => (els[sel] = els[sel] || new El(sel));
+function El(tag) { return new MiniNode(1, "div"); }
+const headers = (extra) => Object.assign(TOKEN ? { "X-Agents-Token": TOKEN } : {}, extra || {});
+const fetchCalls = [];
+function fetch(url, opts) {
+  const record = { url: String(url), opts: opts || {} };
+  fetchCalls.push(record);
+  return new Promise((resolve, reject) => { record.resolve = resolve; record.reject = reject; });
+}
+function AbortController() { this.signal = { aborted: false }; this.abort = () => { this.signal.aborted = true; }; }
+const created = [], revoked = [];
+const URL = { createObjectURL: (b) => { const u = "blob:mock-" + (created.length + 1); created.push(u); return u; },
+              revokeObjectURL: (u) => revoked.push(u) };
+const localStorage = { getItem: () => null, setItem() {} };
+const replaced = [];
+const history = { replaceState: (a, b, url) => replaced.push(String(url)) };
+const location = { pathname: "/", search: "", hash: "" };
+'''
+        body = r'''
+(async () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const modal = $("#art-modal"), bodyBox = $("#art-modal-body");
+  const title = $("#art-modal-title"), dl = $("#art-modal-download"), zoom = $("#art-zoom");
+  const modalClose = $("#art-modal-close"), modalDl = $("#art-modal-download");
+  const results = {};
+  // 1. Text file with path:line highlights the line and escapes markup.
+  const textItem = { file_path: "docs/notes.md", title: "docs/notes.md:2", line: 2, kind: "text",
+    view_url: "/api/view?path=docs%2Fnotes.md&line=2&download=1" };
+  artifactDialogOpen(textItem, "trigger-text");
+  fetchCalls[0].resolve({ ok: true, status: 200, text: () => Promise.resolve("one\n<b>two</b>\nthree") });
+  await flush(); await flush();
+  const pre = bodyBox.children[0].children[0];
+  results.text = { title: title.textContent, downloadHref: dl.href, downloadHidden: dl.hidden,
+    preTag: pre.tagName, preClass: pre.className, text: pre.textContent,
+    hitLine: pre.children.filter((c) => c.className === "file-line hit").map((c) => c.attrs["data-line"]),
+    zoomHidden: zoom.hidden, innerHTML: pre.innerHTML,
+    fetchUrl: fetchCalls[0].url, token: fetchCalls[0].opts.headers["X-Agents-Token"] };
+  artifactDialogClose();
+  // 2. Markdown renders through the existing escaped renderer.
+  const mdItem = { file_path: "docs/readme.md", title: "docs/readme.md", line: 0, kind: "markdown",
+    view_url: "/api/view?path=docs%2Freadme.md&download=1" };
+  artifactDialogOpen(mdItem, "trigger-md");
+  fetchCalls[1].resolve({ ok: true, status: 200, text: () => Promise.resolve("# Hi\n<script>x</script>") });
+  await flush(); await flush();
+  const mdViewer = bodyBox.children[0];
+  results.markdown = { html: mdViewer.innerHTML, viewer: mdViewer.attrs["data-art-viewer"] };
+  artifactDialogClose();
+  // 3. PDF uses the embed with a blob URL.
+  const pdfItem = { file_path: "docs/report.pdf", title: "docs/report.pdf", line: 0, kind: "pdf",
+    view_url: "/api/view?path=docs%2Freport.pdf&download=1" };
+  artifactDialogOpen(pdfItem, "trigger-pdf");
+  fetchCalls[2].resolve({ ok: true, status: 200, blob: () => Promise.resolve({ pdf: 1 }) });
+  await flush(); await flush();
+  results.pdf = { frame: bodyBox.children[0].children[0].tagName, src: bodyBox.children[0].children[0].src };
+  artifactDialogClose();
+  // 4. Image opens the zoomable stage with the viewer URL.
+  const imgItem = { file_path: "/tmp/pic.png", title: "/tmp/pic.png", line: 0, kind: "image",
+    view_url: "/api/view?path=%2Ftmp%2Fpic.png&download=1" };
+  artifactDialogOpen(imgItem, "trigger-img");
+  const imgStage = bodyBox.children[0];
+  results.image = { stage: imgStage.className, src: imgStage.children[0].src, zoomHidden: zoom.hidden,
+    downloadHref: dl.href };
+  artifactDialogClose();
+  // 5. Temp-gone fallback: clear message, no download link, gone flag set.
+  const goneItem = { file_path: "runtime/tmp/x.txt", title: "runtime/tmp/x.txt", line: 0, kind: "text",
+    view_url: "/api/view?path=runtime%2Ftmp%2Fx.txt&download=1" };
+  artifactDialogOpen(goneItem, "trigger-gone");
+  fetchCalls[3].resolve({ ok: false, status: 410,
+    json: () => Promise.resolve({ error: "temporary file is no longer available", gone: "temp" }) });
+  await flush(); await flush();
+  results.tempGone = { note: bodyBox.children[0].children[0].textContent,
+    dlLinks: bodyBox.children[0].children.filter((c) => c.className === "art-viewer-dl").length,
+    dlLinkInViewer: bodyBox.children[0].children[1] ? bodyBox.children[0].children[1].className : "",
+    gone: goneItem.gone, modalDlHidden: modalDl.hidden };
+  artifactDialogClose();
+  // 6. Missing repo file.
+  const missingItem = { file_path: "docs/gone.md", title: "docs/gone.md", line: 0, kind: "markdown",
+    view_url: "/api/view?path=docs%2Fgone.md&download=1" };
+  artifactDialogOpen(missingItem, "trigger-missing");
+  fetchCalls[4].resolve({ ok: false, status: 404, json: () => Promise.resolve({ gone: "missing" }) });
+  await flush(); await flush();
+  results.missing = { note: bodyBox.children[0].children[0].textContent, gone: missingItem.gone };
+  artifactDialogClose();
+  // 7. Expired artifact message is distinct from temp-gone.
+  const expiredItem = { file_path: "/shared/artifacts/art-20261229-abcdef/doc.pdf", title: "doc.pdf",
+    line: 0, kind: "pdf", view_url: "/api/view?artifact=art-20261229-abcdef&download=1" };
+  artifactDialogOpen(expiredItem, "trigger-expired");
+  fetchCalls[5].resolve({ ok: false, status: 410, json: () => Promise.resolve({ gone: "artifact_expired" }) });
+  await flush(); await flush();
+  results.expired = { note: bodyBox.children[0].children[0].textContent, gone: expiredItem.gone };
+  artifactDialogClose();
+  // 8. Too large keeps Download available.
+  const bigItem = { file_path: "docs/big.txt", title: "docs/big.txt", line: 0, kind: "text",
+    view_url: "/api/view?path=docs%2Fbig.txt&download=1" };
+  artifactDialogOpen(bigItem, "trigger-big");
+  fetchCalls[6].resolve({ ok: false, status: 413, json: () => Promise.resolve({ gone: "too_large" }) });
+  await flush(); await flush();
+  results.big = { note: bodyBox.children[0].children[0].textContent,
+    dlLinks: bodyBox.children[0].children.filter((c) => c.className === "art-viewer-dl").length,
+    gone: Boolean(bigItem.gone) };
+  artifactDialogClose();
+  // 9. Denied file.
+  const deniedItem = { file_path: ".env", title: ".env", line: 0, kind: "text",
+    view_url: "/api/view?path=.env&download=1" };
+  artifactDialogOpen(deniedItem, "trigger-denied");
+  fetchCalls[7].resolve({ ok: false, status: 403, json: () => Promise.resolve({ gone: "denied" }) });
+  await flush(); await flush();
+  results.denied = { note: bodyBox.children[0].children[0].textContent, gone: deniedItem.gone };
+  artifactDialogClose();
+  console.log(JSON.stringify(results));
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
+'''
+        js = (self._pure() + "\n"
+              + self._block("// --8<-- artifacts:pure", "// History panel:") + "\n"
+              + self._link_helpers() + "\n" + body)
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + js,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        text = report["text"]
+        self.assertEqual(text["title"], "docs/notes.md:2")
+        self.assertEqual(text["downloadHref"],
+                         "/api/view?path=docs%2Fnotes.md&line=2&download=1&token=tok")
+        self.assertFalse(text["downloadHidden"])
+        self.assertEqual((text["preTag"], text["preClass"]), ("PRE", "file-text-view file-hl"))
+        self.assertEqual(text["text"], "one\n<b>two</b>\nthree")
+        self.assertEqual(text["hitLine"], ["2"])
+        self.assertTrue(text["zoomHidden"])
+        self.assertEqual(text["innerHTML"], "")
+        self.assertEqual(text["token"], "tok")
+        self.assertIn("<h1>Hi</h1>", report["markdown"]["html"])
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", report["markdown"]["html"])
+        self.assertEqual(report["markdown"]["viewer"], "markdown")
+        self.assertEqual(report["pdf"], {"frame": "IFRAME", "src": "blob:mock-1"})
+        self.assertEqual(report["image"]["stage"], "art-zoom-stage")
+        self.assertEqual(report["image"]["src"],
+                         "/api/view?path=%2Ftmp%2Fpic.png&download=1&token=tok")
+        self.assertFalse(report["image"]["zoomHidden"])
+        self.assertEqual(report["image"]["downloadHref"],
+                         "/api/view?path=%2Ftmp%2Fpic.png&download=1&token=tok")
+        gone = report["tempGone"]
+        self.assertEqual(gone["note"], "This temporary file is no longer available.")
+        self.assertEqual(gone["dlLinks"], 0)
+        self.assertTrue(gone["gone"])
+        self.assertTrue(gone["modalDlHidden"])
+        self.assertEqual(report["missing"], {
+            "note": "This file could not be found.", "gone": True})
+        self.assertEqual(report["expired"], {
+            "note": "This artifact has expired.", "gone": True})
+        self.assertEqual(report["big"]["dlLinks"], 1)
+        self.assertFalse(report["big"]["gone"])
+        self.assertIn("too large", report["big"]["note"])
+        self.assertEqual(report["denied"]["note"],
+                         "This file is not available to the viewer.")
+
+    def test_line_number_gutter_rules_are_copy_safe_and_themed(self) -> None:
+        tail = self.css[self.css.index("/* Clickable file references (panel-links.js)"):]
+        # Numbers are CSS generated content on each logical line, non-selectable
+        # and muted via theme tokens (desktop + mobile dark/light).
+        for needle in (
+            "counter-reset: file-line",
+            "counter-increment: file-line",
+            ".file-line::before",
+            "content: counter(file-line)",
+            "user-select: none",
+            "-webkit-user-select: none",
+            "data-ln-digits=\"4\"",
+            "--file-ln-w: 3ch",
+            "margin-left: calc(0px - var(--file-ln-w) - 2.2ch)",
+            "var(--dim)",
+            "var(--ms-dim)",
+            "body.mobile-drive .file-line::before",
+            ".file-text-view {",
+            "white-space: pre-wrap",
+            "overflow-wrap: anywhere",
+        ):
+            self.assertIn(needle, tail, needle)
+        self.assertNotRegex(tail, r"#[0-9a-fA-F]{3,8}\b")
+        # The legacy shell mirrors the same rules and renderer.
+        self.assertEqual(self.html[self.html.index("<style>\n") + len("<style>\n"):
+                                    self.html.index("</style>")], self.css)
+        for source in (self.html, self.links):
+            self.assertIn("const FILE_VIEW_NUMBER_LIMIT = 200000;", source)
+            self.assertIn("pre.setAttribute(\"data-ln-digits\"", source)
+            self.assertIn("pre.classList.add(\"file-text-plain\")", source)
+
+    @unittest.skipUnless(NODE, "node is required to exercise the line-numbered text viewer")
+    def test_line_numbers_render_hit_line_scrolls_and_text_excludes_numbers(self) -> None:
+        prelude = _MINI_DOM + r'''
+const artifactNode = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  el.className = cls || "";
+  if (text != null) el.textContent = text;
+  return el;
+};
+MiniNode.prototype.querySelector = function (sel) {
+  const classes = sel.split(".").filter((part) => part !== "");
+  const walk = (n) => {
+    for (const c of n.childNodes) {
+      if (c.nodeType !== 1) continue;
+      const own = c.className.split(/\s+/);
+      if (classes.length && classes.every((cls) => own.indexOf(cls) !== -1)) return c;
+      const found = walk(c);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(this);
+};
+MiniNode.prototype.scrollIntoView = function (opts) {
+  (globalThis.__scrolls = globalThis.__scrolls || []).push({
+    line: this.attrs["data-line"], cls: this.className, opts: opts });
+};
+'''
+        body = r'''
+function dump(pre) {
+  return {
+    tag: pre.tagName, cls: pre.className,
+    digits: pre.getAttribute("data-ln-digits"),
+    elemKids: pre.children.filter((c) => c.nodeType === 1).length,
+    lines: pre.children.filter((c) => c.nodeType === 1).map((c) => ({
+      cls: c.className, n: c.attrs["data-line"], text: c.textContent })),
+    text: pre.textContent,
+  };
+}
+const source = "alpha\n  indented beta\n\nlast";
+const numberedBox = elNode("div");
+fileViewerText(numberedBox, { line: 0 }, source);
+const numbered = dump(numberedBox.children[0]);
+const hitBox = elNode("div");
+fileViewerText(hitBox, { line: 3 }, source);
+const hit = dump(hitBox.children[0]);
+const scrolls = globalThis.__scrolls || [];
+const many = Array.from({ length: 1000 }, (_, i) => "line " + (i + 1)).join("\n");
+const manyBox = elNode("div");
+fileViewerText(manyBox, { line: 0 }, many);
+const manyPre = manyBox.children[0];
+const exact = "y".repeat(FILE_VIEW_NUMBER_LIMIT);
+const exactBox = elNode("div");
+fileViewerText(exactBox, { line: 0 }, exact);
+const big = "x".repeat(FILE_VIEW_NUMBER_LIMIT + 1);
+const bigBox = elNode("div");
+fileViewerText(bigBox, { line: 5 }, big);
+console.log(JSON.stringify({
+  numbered: numbered,
+  hit: hit,
+  scrolls: scrolls,
+  many: { digits: manyPre.getAttribute("data-ln-digits"),
+    count: manyPre.children.filter((c) => c.nodeType === 1).length,
+    first: manyPre.children[0].attrs["data-line"],
+    last: manyPre.children[manyPre.children.length - 1].attrs["data-line"],
+    firstCls: manyPre.children[0].className },
+  exact: dump(exactBox.children[0]),
+  big: { cls: bigBox.children[0].className,
+    digits: bigBox.children[0].getAttribute("data-ln-digits"),
+    elemKids: bigBox.children[0].children.filter((c) => c.nodeType === 1).length,
+    textLen: bigBox.children[0].textContent.length },
+}));
+'''
+        proc = subprocess.run([NODE, "-"], input=prelude + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        source = "alpha\n  indented beta\n\nlast"
+        numbered = report["numbered"]
+        self.assertEqual((numbered["tag"], numbered["cls"]), ("PRE", "file-text-view"))
+        self.assertEqual(numbered["digits"], "3")
+        self.assertEqual([line["n"] for line in numbered["lines"]], ["1", "2", "3", "4"])
+        self.assertTrue(all(line["cls"] == "file-line" for line in numbered["lines"]))
+        # DOM text stays the raw source: generated line numbers never enter it.
+        self.assertEqual(numbered["text"], source)
+        self.assertEqual([line["text"] for line in numbered["lines"]],
+                         ["alpha\n", "  indented beta\n", "\n", "last"])
+        hit = report["hit"]
+        self.assertEqual([line["cls"] for line in hit["lines"]],
+                         ["file-line", "file-line", "file-line hit", "file-line"])
+        self.assertEqual(report["scrolls"], [
+            {"line": "3", "cls": "file-line hit", "opts": {"block": "center"}}])
+        self.assertEqual(hit["text"], source)
+        self.assertEqual(report["many"], {
+            "digits": "4", "count": 1000, "first": "1", "last": "1000",
+            "firstCls": "file-line"})
+        self.assertEqual(report["exact"]["cls"], "file-text-view")
+        self.assertEqual(report["exact"]["digits"], "3")
+        self.assertEqual(report["exact"]["text"], "y" * 200000)
+        self.assertEqual(report["big"], {
+            "cls": "file-text-view file-text-plain", "digits": None,
+            "elemKids": 0, "textLen": 200001})
+
+    @unittest.skipUnless(NODE, "node is required to exercise syntax highlighting")
+    def test_highlight_language_detection_from_name_title_and_mime(self) -> None:
+        body = r'''
+const cases = [
+  [{ file_path: "/x/app.py" }, "python"],
+  [{ title: "system/agentsctl/web.py:47" }, "python"],
+  [{ name: "index.html" }, "html"],
+  [{ title: "config.xml" }, "html"],
+  [{ file_path: "a.ts" }, "js"],
+  [{ name: "x.mjs" }, "js"],
+  [{ file_path: "data.json" }, "json"],
+  [{ title: "theme.css" }, "css"],
+  [{ file_path: "run.sh" }, "shell"],
+  [{ name: "x.bash" }, "shell"],
+  [{ name: "README.md" }, "markdown"],
+  [{ file_path: "Makefile" }, "shell"],
+  [{ name: "artifact", mime: "text/x-python; charset=utf-8" }, "python"],
+  [{ name: "artifact", mime: "application/json" }, "json"],
+  [{ title: "artifact", mime: "text/html" }, "html"],
+  [{ file_path: "notes.bin" }, ""],
+  [{ title: "art-20261229-abcdef" }, ""],
+  [null, ""],
+];
+console.log(JSON.stringify(cases.map(([item, expected]) => ({
+  got: fileHlLang(item), expected: expected,
+  item: item && (item.file_path || item.title || item.name || item.mime),
+}))));
+'''
+        proc = subprocess.run([NODE, "-"], input=_MINI_DOM + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for row in json.loads(proc.stdout):
+            self.assertEqual(row["got"], row["expected"], row["item"])
+
+    @unittest.skipUnless(NODE, "node is required to exercise syntax highlighting")
+    def test_highlight_tokens_nest_in_lines_and_escape_source(self) -> None:
+        py_source = ('def greet(name):\n'
+                     '    # say hi\n'
+                     '    return "hi <script>&\\"q" + name\n'
+                     'x = 42\n')
+        html_source = ('<!DOCTYPE html>\n'
+                       '<html lang="en"><body class="x">\n'
+                       '<!-- hi -->\n'
+                       '<script>alert("x & y")</script>\n'
+                       '</body></html>\n')
+        body = (
+            "const pySource = " + json.dumps(py_source) + ";\n"
+            "const htmlSource = " + json.dumps(html_source) + ";\n"
+            + r'''
+const pyBox = elNode("div");
+fileViewerText(pyBox, { file_path: "app.py", line: 3 }, pySource);
+const py = viewDump(pyBox.children[0]);
+const htmlBox = elNode("div");
+fileViewerText(htmlBox, { title: "page.html" }, htmlSource);
+const html = viewDump(htmlBox.children[0]);
+console.log(JSON.stringify({ py: py, html: html,
+  scrolls: globalThis.__scrolls || [] }));
+'''
+        )
+        proc = subprocess.run([NODE, "-"],
+                              input=_VIEWER_DOM_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+
+        py = report["py"]
+        self.assertIn("file-hl", py["cls"].split())
+        self.assertEqual(py["lang"], "python")
+        self.assertEqual(py["digits"], "3")
+        self.assertEqual(py["text"], py_source)
+        self.assertEqual(len(py["lines"]), 5)
+        self.assertEqual(py["lines"][2]["cls"], "file-line hit")
+        self.assertEqual([row["cls"] for row in py["lines"]],
+                         ["file-line", "file-line", "file-line hit", "file-line",
+                          "file-line"])
+        self.assertEqual(py["text"], "".join(row["text"] for row in py["lines"]))
+        self.assertEqual(report["scrolls"], [
+            {"line": "3", "cls": "file-line hit", "opts": {"block": "center"}}])
+        py_classes = {tok["cls"] for tok in py["tokens"]}
+        self.assertTrue({"tok-kw", "tok-com", "tok-str", "tok-num"} <= py_classes,
+                        py_classes)
+        self.assertTrue(all(tok["tag"] == "SPAN" for tok in py["tokens"]))
+        self.assertTrue(all(tok["cls"] for tok in py["tokens"]))
+        self.assertEqual(py["innerHtmlUsed"], [])
+        # Source text with markup/quotes survives verbatim in text nodes/spans.
+        self.assertIn('<script>&\\"q', py["text"])
+
+        html = report["html"]
+        self.assertEqual(html["lang"], "html")
+        self.assertEqual(html["text"], html_source)
+        self.assertEqual(html["innerHtmlUsed"], [])
+        html_classes = {tok["cls"] for tok in html["tokens"]}
+        self.assertTrue({"tok-tag", "tok-attr", "tok-str", "tok-com"} <= html_classes,
+                        html_classes)
+        self.assertTrue(all(tok["tag"] == "SPAN" for tok in html["tokens"]))
+        # `<script>` stays text inside a span, never an injected script node.
+        self.assertIn("<script", [tok["text"] for tok in html["tokens"]])
+        self.assertEqual(html["tags"], [])
+        self.assertEqual(html["text"], "".join(row["text"] for row in html["lines"]))
+
+    @unittest.skipUnless(NODE, "node is required to exercise syntax highlighting")
+    def test_highlight_other_common_languages_and_plain_fallback(self) -> None:
+        sources = {
+            "js": ('const x = 1; // note\n'
+                   '/* block\n'
+                   '   still */\n'
+                   'const s = `a\n'
+                   'b`;\n'),
+            "json": '{\n  "key": "value",\n  "n": 12,\n  "ok": true\n}',
+            "css": '/* c */\nbody > .card { color: #fff; width: 12px; content: "x"; }\n',
+            "shell": ('#!/bin/sh\n'
+                   'if [ -f "$FILE" ]; then\n'
+                   '  echo "hi" # note\n'
+                   '  n=$COUNT\n'
+                   '  count=42\n'
+                   'fi\n'),
+            "markdown": ('# Title\n'
+                   '\n'
+                   '- item `code` [site](https://example.com)\n'
+                   '```py\n'
+                   'x = 1\n'
+                   '```\n'),
+        }
+        items = {
+            "js": {"file_path": "app.ts"}, "json": {"file_path": "data.json"},
+            "css": {"file_path": "theme.css"}, "shell": {"file_path": "run.sh"},
+            "markdown": {"file_path": "README.md"},
+        }
+        body = (
+            "const sources = " + json.dumps(sources) + ";\n"
+            "const items = " + json.dumps(items) + ";\n"
+            + r'''
+const out = {};
+for (const lang of Object.keys(sources)) {
+  const box = elNode("div");
+  fileViewerText(box, items[lang], sources[lang]);
+  out[lang] = viewDump(box.children[0]);
+}
+const plainSource = "alpha\nbeta";
+const plainBox = elNode("div");
+fileViewerText(plainBox, { file_path: "notes.xyz", line: 2 }, plainSource);
+out.plain = viewDump(plainBox.children[0]);
+console.log(JSON.stringify({ out: out, scrolls: globalThis.__scrolls || [] }));
+'''
+        )
+        proc = subprocess.run([NODE, "-"],
+                              input=_VIEWER_DOM_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        out = report["out"]
+        expected = {
+            "js": {"tok-kw", "tok-com", "tok-str", "tok-num"},
+            "json": {"tok-key", "tok-str", "tok-num", "tok-kw"},
+            "css": {"tok-com", "tok-tag", "tok-attr", "tok-num", "tok-str"},
+            "shell": {"tok-com", "tok-kw", "tok-str", "tok-attr", "tok-num"},
+            "markdown": {"tok-kw", "tok-tag", "tok-str", "tok-attr"},
+        }
+        for lang, filename in (("js", "app.ts"), ("json", "data.json"),
+                               ("css", "theme.css"), ("shell", "run.sh"),
+                               ("markdown", "README.md")):
+            with self.subTest(lang=lang):
+                dump = out[lang]
+                self.assertEqual(dump["lang"], lang, filename)
+                self.assertEqual(dump["text"], sources[lang])
+                self.assertEqual(dump["innerHtmlUsed"], [])
+                classes = {tok["cls"] for tok in dump["tokens"]}
+                self.assertTrue(expected[lang] <= classes, classes)
+                self.assertTrue(all(tok["tag"] == "SPAN" for tok in dump["tokens"]))
+        self.assertIn("tok-com", {t["cls"] for t in out["js"]["lines"][2]["tokens"]})
+        self.assertIn("tok-str", {t["cls"] for t in out["js"]["lines"][4]["tokens"]})
+
+        plain = out["plain"]
+        self.assertEqual(plain["cls"], "file-text-view")
+        self.assertIsNone(plain["lang"])
+        self.assertEqual(plain["tokens"], [])
+        self.assertEqual(plain["text"], "alpha\nbeta")
+        self.assertEqual([row["cls"] for row in plain["lines"]],
+                         ["file-line", "file-line hit"])
+        self.assertEqual(report["scrolls"], [
+            {"line": "2", "cls": "file-line hit", "opts": {"block": "center"}}])
+
+    @unittest.skipUnless(NODE, "node is required to exercise syntax highlighting")
+    def test_large_files_skip_highlighting_and_stay_plain(self) -> None:
+        body = r'''
+const bigLine = "x = 1  # " + "y".repeat(200);
+const bigSource = Array.from({ length: 1000 }, () => bigLine).join("\n");
+const bigBox = elNode("div");
+fileViewerText(bigBox, { file_path: "big.py", line: 500 }, bigSource);
+const capped = Array.from({ length: 5001 }, (_, i) => "x = " + i).join("\n");
+const cappedBox = elNode("div");
+fileViewerText(cappedBox, { file_path: "capped.py" }, capped);
+const boundary = Array.from({ length: 5000 }, (_, i) => "x = " + i).join("\n");
+const boundaryBox = elNode("div");
+fileViewerText(boundaryBox, { file_path: "boundary.py" }, boundary);
+const bigDump = viewDump(bigBox.children[0]);
+const cappedDump = viewDump(cappedBox.children[0]);
+const boundaryDump = viewDump(boundaryBox.children[0]);
+const huge = "x".repeat(FILE_VIEW_NUMBER_LIMIT + 1);
+const hugeBox = elNode("div");
+fileViewerText(hugeBox, { file_path: "huge.py", line: 3 }, huge);
+const hugeDump = viewDump(hugeBox.children[0]);
+console.log(JSON.stringify({
+  big: { cls: bigDump.cls, lang: bigDump.lang, digits: bigDump.digits,
+    tokens: bigDump.tokens.length, lines: bigDump.lines.length, text: bigDump.text },
+  bigSource: bigSource,
+  huge: { cls: hugeDump.cls, lang: hugeDump.lang, digits: hugeDump.digits,
+    tokens: hugeDump.tokens.length, lines: hugeDump.lines.length, textLen: hugeDump.text.length },
+  capped: { cls: cappedDump.cls, lang: cappedDump.lang, tokens: cappedDump.tokens.length,
+    lines: cappedDump.lines.length, text: cappedDump.text },
+  cappedSource: capped,
+  boundary: { cls: boundaryDump.cls, lang: boundaryDump.lang,
+    tokens: boundaryDump.tokens.length, lines: boundaryDump.lines.length },
+  scrolls: globalThis.__scrolls || [],
+}));
+'''
+        proc = subprocess.run([NODE, "-"],
+                              input=_VIEWER_DOM_PRELUDE + "\n" + self.links + "\n" + body,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertGreater(len(report["bigSource"]), 200000)
+        self.assertEqual(report["big"]["cls"], "file-text-view file-text-plain")
+        self.assertIsNone(report["big"]["lang"])
+        self.assertIsNone(report["big"]["digits"])
+        self.assertEqual(report["big"]["tokens"], 0)
+        self.assertEqual(report["big"]["lines"], 0)
+        self.assertEqual(report["big"]["text"], report["bigSource"])
+        self.assertEqual(report["huge"], {
+            "cls": "file-text-view file-text-plain", "lang": None, "digits": None,
+            "tokens": 0, "lines": 0, "textLen": 200001})
+        self.assertEqual(report["capped"]["cls"], "file-text-view")
+        self.assertIsNone(report["capped"]["lang"])
+        self.assertEqual(report["capped"]["tokens"], 0)
+        self.assertEqual(report["capped"]["lines"], 5001)
+        self.assertEqual(report["capped"]["text"], report["cappedSource"])
+        self.assertIn("file-hl", report["boundary"]["cls"].split())
+        self.assertEqual(report["boundary"]["lang"], "python")
+        self.assertGreater(report["boundary"]["tokens"], 0)
+        self.assertEqual(report["boundary"]["lines"], 5000)
+        self.assertEqual(report["scrolls"], [])
+
+    def test_syntax_token_classes_are_themed_and_mirrored(self) -> None:
+        tail = self.css[self.css.index("/* Clickable file references (panel-links.js)"):]
+        for needle in (
+            ".tok-kw", ".tok-str", ".tok-com", ".tok-num", ".tok-tag",
+            ".tok-attr", ".tok-key",
+            "var(--review)", "var(--ok)", "var(--dim)", "var(--warn)",
+            "var(--accent)", "var(--bad)",
+            "body.mobile-drive .file-text-view .tok-kw",
+            "var(--ms-review)", "var(--ms-ok)", "var(--ms-dim)", "var(--ms-warn)",
+            "var(--ms-accent)", "var(--ms-bad)",
+        ):
+            self.assertIn(needle, tail, needle)
+        self.assertNotRegex(tail, r"#[0-9a-fA-F]{3,8}\b")
+        self.assertEqual(self.html[self.html.index("<style>\n") + len("<style>\n"):
+                                    self.html.index("</style>")], self.css)
+        for source in (self.html, self.links):
+            self.assertIn("const FILE_VIEW_HIGHLIGHT_MAX_LINES = 5000;", source)
+            start = source.index("const FILE_VIEW_NUMBER_LIMIT = 200000;")
+            end = source.index("function fileViewerHandleError(", start)
+            block = source[start:end]
+            for name in ("Python", "Html", "Js", "Json", "Css", "Shell", "Markdown"):
+                self.assertIn("function fileHl" + name + "(", block, name)
+            self.assertIn("function fileHlLine(lang, line, st)", block)
+            self.assertIn("pre.setAttribute(\"data-lang\", lang)", block)
+            self.assertIn("document.createTextNode(", block)
+            self.assertIn("el.textContent = token.text;", block)
+            self.assertNotIn("innerHTML", block.replace("(never innerHTML)", ""))
+            self.assertIn("const lang = lines.length <= FILE_VIEW_HIGHLIGHT_MAX_LINES ? fileHlLang(item) : \"\";",
+                          block)
+            self.assertIn("const FILE_VIEW_NUMBER_LIMIT = 200000;", block)
+
 
 if __name__ == "__main__":
     unittest.main()

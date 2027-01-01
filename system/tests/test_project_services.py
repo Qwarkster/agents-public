@@ -194,19 +194,165 @@ class ProjectServicesTests(unittest.TestCase):
                 "two": {"services": [{"id": "web", "label": "Web", "unit": "same.service"}]},
             }))
 
+    def test_registry_accepts_optional_port_and_rejects_invalid_ports(self) -> None:
+        org = self.load_org(base_org({
+            "alpha": {
+                "repo": "o/alpha",
+                "site": "home",
+                "services": [
+                    {"id": "web", "label": "Web", "unit": "alpha-web.service", "port": 8788},
+                    {"id": "worker", "label": "Worker", "unit": "alpha-worker.service"},
+                ],
+            },
+        }))
+        self.assertEqual(
+            org.projects["alpha"].services,
+            [
+                {"id": "web", "label": "Web", "unit": "alpha-web.service", "port": 8788},
+                {"id": "worker", "label": "Worker", "unit": "alpha-worker.service"},
+            ],
+        )
+        for bad_port in (0, 65536, -1, True, False, "8788", 8788.0, [8788], {"port": 8788}):
+            with self.subTest(port=bad_port):
+                with self.assertRaises(ConfigError):
+                    self.load_org(base_org({
+                        "alpha": {
+                            "repo": "o/alpha",
+                            "services": [
+                                {"id": "web", "label": "Web", "unit": "alpha-web.service",
+                                 "port": bad_port},
+                            ],
+                        },
+                    }))
+
     def test_shipped_registry_seeds_only_home_project_units(self) -> None:
         shipped = Org.load(Path(__file__).resolve().parents[1] / "config" / "org.json")
         mapped = {slug: project for slug, project in shipped.projects.items() if project.services}
         self.assertIn("minecraft", mapped)
         self.assertIn("showcase", mapped)
         self.assertIn("labyrinth", mapped)
+        self.assertIn("delve", mapped)
+        self.assertIn("chess-trainer", mapped)
+        self.assertIn("towerrpg", mapped)
         for slug, project in mapped.items():
             self.assertEqual(project.site, "home", slug)
             for service in project.services:
                 self.assertTrue(service["unit"].endswith(".service"), service)
                 self.assertFalse(service["unit"].startswith("agentsctl"), service)
+        delve_services = {item["id"]: item for item in mapped["delve"].services}
+        self.assertEqual(set(delve_services), {"delve", "delve-backup"})
+        self.assertEqual(delve_services["delve"]["unit"], "delve.service")
+        self.assertEqual(delve_services["delve"]["port"], 8090)
+        self.assertEqual(delve_services["delve-backup"]["unit"], "delve-backup.service")
+        self.assertNotIn("port", delve_services["delve-backup"])
+        chess_services = {item["id"]: item for item in mapped["chess-trainer"].services}
+        self.assertEqual(set(chess_services), {"chess-trainer", "chess-trainer-backup"})
+        self.assertEqual(chess_services["chess-trainer"]["unit"], "chess-trainer.service")
+        self.assertEqual(chess_services["chess-trainer"]["port"], 8791)
+        self.assertEqual(chess_services["chess-trainer-backup"]["unit"], "chess-trainer-backup.service")
+        self.assertNotIn("port", chess_services["chess-trainer-backup"])
+        tower_services = {item["id"]: item for item in mapped["towerrpg"].services}
+        self.assertEqual(set(tower_services), {"towerrpg", "towerrpg-health", "towerrpg-backup"})
+        self.assertEqual(tower_services["towerrpg"]["unit"], "towerrpg.service")
+        self.assertEqual(tower_services["towerrpg"]["port"], 8792)
+        self.assertEqual(tower_services["towerrpg-health"]["unit"], "towerrpg-health.service")
+        self.assertNotIn("port", tower_services["towerrpg-health"])
+        self.assertEqual(tower_services["towerrpg-backup"]["unit"], "towerrpg-backup.service")
+        self.assertNotIn("port", tower_services["towerrpg-backup"])
+        keel_services = {item["id"]: item for item in mapped["keel"].services}
+        self.assertEqual(set(keel_services), {"keel-web"})
+        self.assertEqual(keel_services["keel-web"]["unit"], "keel-web.service")
+        self.assertEqual(keel_services["keel-web"]["port"], 8794)
         for slug in ("upstream-app", "showcase-local", "agents"):
             self.assertEqual(shipped.projects[slug].services, [], slug)
+
+    def test_shipped_delve_registry_reports_port_and_active_status(self) -> None:
+        shipped_doc = json.loads(
+            (Path(__file__).resolve().parents[1] / "config" / "org.json").read_text(encoding="utf-8")
+        )
+        self.org = self.load_org(shipped_doc)
+        runner = FakeSystemctl({
+            "delve.service": {
+                "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "running", "UnitFileState": "enabled",
+            },
+            "delve-backup.service": {
+                "LoadState": "loaded", "ActiveState": "inactive",
+                "SubState": "dead", "UnitFileState": "static",
+            },
+        })
+        base = self.serve(runner=runner)
+        code, raw, _ = self.request("GET", base + "/api/projects/services?project=delve")
+        self.assertEqual(code, 200)
+        project = json.loads(raw)["projects"]["delve"]
+        self.assertTrue(project["controllable"])
+        services = {item["id"]: item for item in project["services"]}
+        self.assertEqual(services["delve"]["port"], 8090)
+        self.assertEqual(services["delve"]["status"], "active")
+        self.assertEqual(services["delve"]["substate"], "running")
+        self.assertEqual(services["delve-backup"]["status"], "inactive")
+        self.assertNotIn("port", services["delve-backup"])
+
+    def test_shipped_chess_registry_reports_port_and_active_status(self) -> None:
+        shipped_doc = json.loads(
+            (Path(__file__).resolve().parents[1] / "config" / "org.json").read_text(encoding="utf-8")
+        )
+        self.org = self.load_org(shipped_doc)
+        runner = FakeSystemctl({
+            "chess-trainer.service": {
+                "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "running", "UnitFileState": "enabled",
+            },
+            "chess-trainer-backup.service": {
+                "LoadState": "loaded", "ActiveState": "inactive",
+                "SubState": "dead", "UnitFileState": "static",
+            },
+        })
+        base = self.serve(runner=runner)
+        code, raw, _ = self.request("GET", base + "/api/projects/services?project=chess-trainer")
+        self.assertEqual(code, 200)
+        project = json.loads(raw)["projects"]["chess-trainer"]
+        self.assertTrue(project["controllable"])
+        services = {item["id"]: item for item in project["services"]}
+        self.assertEqual(services["chess-trainer"]["port"], 8791)
+        self.assertEqual(services["chess-trainer"]["status"], "active")
+        self.assertEqual(services["chess-trainer"]["substate"], "running")
+        self.assertEqual(services["chess-trainer-backup"]["status"], "inactive")
+        self.assertNotIn("port", services["chess-trainer-backup"])
+
+    def test_shipped_towerrpg_registry_reports_port_and_active_status(self) -> None:
+        shipped_doc = json.loads(
+            (Path(__file__).resolve().parents[1] / "config" / "org.json").read_text(encoding="utf-8")
+        )
+        self.org = self.load_org(shipped_doc)
+        runner = FakeSystemctl({
+            "towerrpg.service": {
+                "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "running", "UnitFileState": "enabled",
+            },
+            "towerrpg-health.service": {
+                "LoadState": "loaded", "ActiveState": "inactive",
+                "SubState": "dead", "UnitFileState": "static",
+            },
+            "towerrpg-backup.service": {
+                "LoadState": "loaded", "ActiveState": "inactive",
+                "SubState": "dead", "UnitFileState": "static",
+            },
+        })
+        base = self.serve(runner=runner)
+        code, raw, _ = self.request("GET", base + "/api/projects/services?project=towerrpg")
+        self.assertEqual(code, 200)
+        project = json.loads(raw)["projects"]["towerrpg"]
+        self.assertTrue(project["controllable"])
+        services = {item["id"]: item for item in project["services"]}
+        self.assertEqual(set(services), {"towerrpg", "towerrpg-health", "towerrpg-backup"})
+        self.assertEqual(services["towerrpg"]["port"], 8792)
+        self.assertEqual(services["towerrpg"]["status"], "active")
+        self.assertEqual(services["towerrpg"]["substate"], "running")
+        self.assertEqual(services["towerrpg-health"]["status"], "inactive")
+        self.assertNotIn("port", services["towerrpg-health"])
+        self.assertEqual(services["towerrpg-backup"]["status"], "inactive")
+        self.assertNotIn("port", services["towerrpg-backup"])
 
     # -- status listing --------------------------------------------------
     def test_status_lists_projects_services_and_never_queries_remote(self) -> None:
@@ -250,6 +396,50 @@ class ProjectServicesTests(unittest.TestCase):
         self.assertFalse(any("office-web.service" in call for call in runner.calls))
         self.assertNotIn(SECRET, raw.decode("utf-8"))
         self.assertNotIn("Environment=", raw.decode("utf-8"))
+
+    def test_status_reports_optional_port_and_action_payload_is_unchanged(self) -> None:
+        self.org = self.load_org(base_org({
+            "alpha": {
+                "repo": "o/alpha",
+                "site": "home",
+                "services": [
+                    {"id": "alpha-web", "label": "Alpha web", "unit": "alpha-web.service",
+                     "port": 8788},
+                    {"id": "alpha-worker", "label": "Alpha worker",
+                     "unit": "alpha-worker.service"},
+                ],
+            },
+        }))
+        runner = FakeSystemctl({
+            "alpha-web.service": {
+                "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "running", "UnitFileState": "enabled",
+            },
+            "alpha-worker.service": {
+                "LoadState": "loaded", "ActiveState": "inactive",
+                "SubState": "dead", "UnitFileState": "disabled",
+            },
+        })
+        base = self.serve(runner=runner)
+        code, raw, _ = self.request("GET", base + "/api/projects/services?project=alpha")
+        self.assertEqual(code, 200)
+        services = {item["id"]: item for item in json.loads(raw)["projects"]["alpha"]["services"]}
+        self.assertEqual(services["alpha-web"]["port"], 8788)
+        self.assertEqual(services["alpha-web"]["status"], "active")
+        self.assertNotIn("port", services["alpha-worker"])
+        self.assertEqual(
+            set(services["alpha-worker"]),
+            {"id", "label", "unit", "status", "substate", "unit_file",
+             "load_state", "controllable", "detail"},
+        )
+        code, raw, _ = self.request("POST", base + "/api/projects/services/action", {
+            "project": "alpha", "service": "alpha-web",
+            "action": "restart", "confirm": True,
+        })
+        self.assertEqual(code, 200, raw)
+        payload = json.loads(raw)
+        self.assertEqual(set(payload["service"]), {"id", "label", "unit"})
+        self.assertNotIn("port", payload["status"])
 
     def test_status_filter_rejects_unknown_project(self) -> None:
         runner = FakeSystemctl()

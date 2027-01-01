@@ -165,9 +165,9 @@ class SendProjectPureTests(unittest.TestCase):
     def test_default_is_the_remembered_project_when_still_configured(self) -> None:
         report = self._run(
             "console.log(JSON.stringify({"
-            " remembered: sendProjectModel(" + self.PROJECTS + ", 'snake', '', ''),"
-            " stale: sendProjectModel(" + self.PROJECTS + ", 'gone', '', ''),"
-            " corrupt: sendProjectModel(" + self.PROJECTS + ", {x:1}, '', '') }));"
+            " remembered: sendProjectModel(" + self.PROJECTS + ", 'snake', null, ''),"
+            " stale: sendProjectModel(" + self.PROJECTS + ", 'gone', null, ''),"
+            " corrupt: sendProjectModel(" + self.PROJECTS + ", {x:1}, null, '') }));"
         )
         self.assertEqual(report["remembered"]["choice"], "snake")
         self.assertEqual(report["remembered"]["project"], "snake")
@@ -175,6 +175,22 @@ class SendProjectPureTests(unittest.TestCase):
         self.assertEqual(report["stale"]["project"], "")
         self.assertEqual(report["corrupt"]["choice"], "")
         self.assertFalse(report["remembered"]["creating"])
+
+    def test_deliberate_unassigned_beats_the_remembered_project(self) -> None:
+        report = self._run(
+            "console.log(JSON.stringify({"
+            " unassigned: sendProjectModel(" + self.PROJECTS + ", 'snake', '', ''),"
+            " stale: sendProjectModel(" + self.PROJECTS + ", 'snake', 'gone', '') }));"
+        )
+        # Picking Unassigned is an explicit choice, not a missing one, so it
+        # must stay Unassigned even when the last posted project is remembered.
+        self.assertEqual(report["unassigned"]["choice"], "")
+        self.assertEqual(report["unassigned"]["project"], "")
+        self.assertFalse(report["unassigned"]["creating"])
+        # A slug that is no longer configured still falls back to the remembered
+        # project instead of reading as a deliberate Unassigned.
+        self.assertEqual(report["stale"]["choice"], "snake")
+        self.assertEqual(report["stale"]["project"], "snake")
 
     REPO_DUPES = (
         "[{slug:'upstream-app', repo:'Qwarkster/OT-Python', site:'office',"
@@ -217,10 +233,10 @@ class SendProjectPureTests(unittest.TestCase):
         report = self._run(
             "const projects = " + self.REPO_DUPES + ";"
             " console.log(JSON.stringify({"
-            "  upstream: sendProjectModel(projects, 'upstream-app', '', ''),"
-            "  showcase: sendProjectModel(projects, 'showcase-local', '', ''),"
-            "  kept: sendProjectModel(projects, 'upstream-app-home', '', ''),"
-            "  stale: sendProjectModel(projects, 'gone', '', '') }));"
+            "  upstream: sendProjectModel(projects, 'upstream-app', null, ''),"
+            "  showcase: sendProjectModel(projects, 'showcase-local', null, ''),"
+            "  kept: sendProjectModel(projects, 'upstream-app-home', null, ''),"
+            "  stale: sendProjectModel(projects, 'gone', null, '') }));"
         )
         self.assertEqual(report["upstream"]["choice"], "upstream-app-home")
         self.assertEqual(report["upstream"]["project"], "upstream-app-home")
@@ -287,6 +303,8 @@ class SendProjectWiringTests(unittest.TestCase):
         cls.pure = _block(html, PURE_START, PURE_END)
         cls.priority_pure = _block(html, "// --8<-- send-priority:pure",
                                    "// --8<-- end send-priority:pure")
+        cls.refs_pure = _block(html, "// --8<-- send-refs:pure",
+                               "// --8<-- end send-refs:pure")
         start = html.index("// ---- Send work project picker: DOM wiring")
         end = html.index("// --8<-- tools-inventory:pure", start)
         cls.wiring = html[start:end]
@@ -329,7 +347,7 @@ function makeEl(tag) {
 const nodes = {};
 const $ = (sel) => (nodes[sel] = nodes[sel] || makeEl(sel));
 const document = { createElement: (tag) => makeEl(tag) };
-const state = { sendProjects: [] };
+const state = { sendProjects: [], sendRefs: [] };
 const calls = { posts: [] };
 let projectsResponse = [
   { slug: "agents", exists: true }, { slug: "snake", exists: false }
@@ -361,8 +379,8 @@ FormData.prototype.entries = function () {
         if storage:
             seed = ("Object.assign(store, " + json.dumps(storage) + ");\n")
         code = (prelude + seed + self.pure + "\n" + self.priority_pure + "\n" +
-                self.wiring + "\n" + self.handler + "\n(async () => {\n" +
-                body + "\n})();\n")
+                self.refs_pure + "\n" + self.wiring + "\n" + self.handler +
+                "\n(async () => {\n" + body + "\n})();\n")
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False,
                                          encoding="utf-8") as fh:
             fh.write(code)
@@ -444,6 +462,46 @@ FormData.prototype.entries = function () {
         self.assertEqual(report["value"], "upstream-app-home")
         self.assertEqual(report["posted"], "upstream-app-home")
 
+    def test_deliberate_unassigned_stays_and_posts_an_empty_project(self) -> None:
+        report = self._run(
+            "initSendProject();\n"
+            "await new Promise((r) => setTimeout(r, 0));\n"
+            "const sel = $('#send-project');\n"
+            "const restored = sel.value;\n"
+            "sel.value = ''; sel.dispatch('change');\n"
+            "const picked = sel.value;\n"
+            "const form = { reset() {}, querySelector: (sel) => $(sel) };\n"
+            "const handler = (nodes['#send'] && nodes['#send'].listeners.submit) || [];\n"
+            "await handler[0]({ preventDefault() {}, target: form });\n"
+            "console.log(JSON.stringify({ restored, picked,\n"
+            "  posted: calls.posts[calls.posts.length - 1].body.project,\n"
+            "  value: sel.value, stored: store['agents.send.project.v1'] || '' }));\n",
+            storage={"agents.send.project.v1": "snake"},
+        )
+        # The remembered project loads as the default, but choosing Unassigned
+        # must not snap back to it, and the send carries no project tag.
+        self.assertEqual(report["restored"], "snake")
+        self.assertEqual(report["picked"], "")
+        self.assertEqual(report["posted"], "")
+        self.assertEqual(report["value"], "")
+        self.assertEqual(report["stored"], "")
+
+    def test_new_project_picked_before_projects_arrive_survives_the_load(self) -> None:
+        report = self._run(
+            "initSendProject();\n"
+            "const sel = $('#send-project');\n"
+            "sel.value = '__new__'; sel.dispatch('change');\n"
+            "const typed = $('#send-project-new');\n"
+            "typed.value = 'berry'; typed.dispatch('input');\n"
+            "await new Promise((r) => setTimeout(r, 0));\n"
+            "console.log(JSON.stringify({ value: sel.value,\n"
+            "  hidden: typed.hidden, typed: typed.value }));\n",
+            storage={"agents.send.project.v1": "snake"},
+        )
+        self.assertEqual(report["value"], "__new__")
+        self.assertFalse(report["hidden"])
+        self.assertEqual(report["typed"], "berry")
+
     def test_new_project_reveals_the_slug_input_and_focuses_it(self) -> None:
         report = self._run(
             "initSendProject();\n"
@@ -509,7 +567,9 @@ class SendProjectPersistenceTests(unittest.TestCase):
         self.assertIn('const SEND_PROJECT_KEY = "agents.send.project.v1";', html)
         self.assertIn("writeSendProject(body.project);", html)
         self.assertIn("resetSendProject(body.project);", html)
-        self.assertIn("const stored = readSendProject();", html)
+        self.assertIn("function paintSendProject(choice)", html)
+        self.assertIn("paintSendProject(sendProjectTouched && sel ? sel.value : null);",
+                      html)
         self.assertIn("typed.hidden = !model.creating;", html)
 
     def test_write_and_read_round_trip_with_storage_blocked_fallback(self) -> None:

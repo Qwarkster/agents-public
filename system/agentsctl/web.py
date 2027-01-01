@@ -9,6 +9,7 @@ meaningful boundary, and requiring one locked the human out of their own panel.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,13 +29,13 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, unquote, urlsplit, urlparse
 
 from . import (artifacts, attribution, backlog, db, deploy as deploy_mod,
-               docs as project_docs, email_intake, help_center, inbox, ingress,
-               location, logs, logstream, low_power, metrics, metrics_router, notes, outbox, panel_router,
-               preflight, pr_events, project_services, providers, restart as restart_mod, routing, runner,
+               docs as project_docs, email_intake, fileview, help_center, inbox, ingress,
+               location, logs, logstream, low_power, metrics, metrics_router, metrics_shared, notes, outbox, panel_router,
+               pause, plans, preflight, pr_events, project_services, providers, restart as restart_mod, routing, routines, runner,
                run_telemetry, tailscale, tools_inventory, untrusted)
 from .config import Org, Settings
 from .inbox import Mailbox
-from .models import PRIORITIES, Envelope, ValidationError
+from .models import PRIORITIES, Envelope, ValidationError, normalize_answer
 from .subject import reply_subject
 from .supervisor import Supervisor
 
@@ -41,8 +43,241 @@ STATIC_DIR = Path(__file__).with_name("static")
 INDEX_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 _PROCESS_BUILDS: dict[str, str] = {}
 _PROCESS_BUILDS_LOCK = threading.Lock()
+
+# The panel polls /api/state and /api/metrics every few seconds from every open
+# tab. Both rebuild the same payload from durable rows, so serve a short-lived
+# copy instead of recomputing per request (metrics especially scans the events
+# table). Keyed by (home, days, org-identity) and cleared whenever the cache
+# grows; a config change or restart invalidates it naturally.
+_RESPONSE_CACHE: dict[tuple, tuple[float, object]] = {}
+_RESPONSE_CACHE_LOCK = threading.Lock()
+_METRICS_CACHE_TTL_S = 20.0
+# How long a computed metrics payload may still be served (while a background
+# refresh runs) before it counts as cold.
+_METRICS_STALE_TTL_S = 600.0
+# A cold first request does not block on the scan: it starts the coalesced
+# background refresh and waits at most this long (so small/test DBs still get a
+# complete snapshot) before answering with a bounded partial payload.
+_METRICS_COLD_WAIT_S = 0.5
+# Last-good payloads persist here across restarts, keyed by home/days/org path.
+_METRICS_DISK_DIR = "metrics-cache"
+_METRICS_DISK_VERSION = 1
+# Every window the panel's selector offers (METRICS_WINDOWS in panel-core.js /
+# index.html), default 7d first; warmed sequentially at service start so a
+# window switch does not wait on a cold events scan.
+_METRICS_WARM_DAYS = (7, 1, 3, 30, 90)
+# One in-flight background refresh per cache key, used to coalesce requests.
+_METRICS_REFRESHING: dict[tuple, threading.Event] = {}
+# Refresh failures log once per window per interval (with the suppressed count
+# on the next report) instead of once per request; a success clears the streak.
+_METRICS_REFRESH_LOG_INTERVAL_S = 60.0
+_METRICS_REFRESH_ERRORS: dict[tuple, tuple[float, int]] = {}
+_METRICS_REFRESH_ERRORS_LOCK = threading.Lock()
+
+
+_CACHE_MISS = object()
+
+
+def _cache_get(key: tuple, ttl: float) -> object | None:
+    with _RESPONSE_CACHE_LOCK:
+        hit = _RESPONSE_CACHE.get(key)
+    if hit is None or time.monotonic() - hit[0] >= ttl:
+        return _CACHE_MISS
+    return hit[1]
+
+
+def _cache_seed(key: tuple, value: object, age: float) -> None:
+    """Insert a persisted value as if it were cached ``age`` seconds ago."""
+    with _RESPONSE_CACHE_LOCK:
+        _RESPONSE_CACHE[key] = (time.monotonic() - max(0.0, age), value)
+
+
+def _metrics_key(settings: Settings, days: int, org) -> tuple:
+    return ("metrics", str(settings.home), days, getattr(org, "config_path", None))
+
+
+def _metrics_disk_path(settings: Settings, days: int, org) -> Path:
+    config_path = str(getattr(org, "config_path", "") or "")
+    digest = hashlib.sha256(
+        f"{settings.home}\0{days}\0{config_path}".encode("utf-8")
+    ).hexdigest()[:24]
+    return settings.runtime_dir / _METRICS_DISK_DIR / f"metrics-{days}-{digest}.json"
+
+
+def _org_config_stamp(org) -> list[int] | None:
+    config_path = getattr(org, "config_path", None)
+    if not config_path:
+        return None
+    try:
+        stat = Path(config_path).stat()
+    except OSError:
+        return None
+    return [int(stat.st_mtime_ns), int(stat.st_size)]
+
+
+def _save_metrics_disk(settings: Settings, days: int, org, payload: dict) -> None:
+    path = _metrics_disk_path(settings, days, org)
+    record = {
+        "version": _METRICS_DISK_VERSION,
+        "saved_at": time.time(),
+        "org_stamp": _org_config_stamp(org),
+        "payload": payload,
+    }
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(record, default=str), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _load_metrics_disk(settings: Settings, days: int, org) -> tuple[float, dict] | None:
+    path = _metrics_disk_path(settings, days, org)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("version") != _METRICS_DISK_VERSION:
+        return None
+    if record.get("org_stamp") != _org_config_stamp(org):
+        return None
+    payload = record.get("payload")
+    saved_at = record.get("saved_at")
+    if not isinstance(payload, dict) or not isinstance(saved_at, (int, float)):
+        return None
+    age = max(0.0, time.time() - float(saved_at))
+    if age >= _METRICS_STALE_TTL_S:
+        return None
+    return age, payload
+
+
+def warm_metrics_async(handler_cls) -> threading.Thread:
+    """Precompute the default metrics windows through the coalesced refresh path.
+
+    Windows are warmed one at a time so startup never runs two large events
+    scans concurrently (GIL/DB contention). Daemon + best-effort: warming must
+    never delay or break service startup.
+    """
+    def warm() -> None:
+        handler = object.__new__(handler_cls)
+        for days in _METRICS_WARM_DAYS:
+            try:
+                handler._metrics(days)
+                org = handler._org()
+                key = _metrics_key(handler.settings, days, org)
+                with _RESPONSE_CACHE_LOCK:
+                    event = _METRICS_REFRESHING.get(key)
+                if event is not None:
+                    event.wait()
+            except Exception:  # noqa: BLE001 - best-effort warmup
+                pass
+
+    thread = threading.Thread(target=warm, daemon=True, name="web-metrics-warm")
+    thread.start()
+    return thread
+
+
+def _cold_metrics_payload(days: int) -> dict:
+    """Bounded placeholder while the first snapshot scans a large DB."""
+    now = db.utcnow()
+    zero_tokens = {
+        key: 0
+        for key in ("input", "output", "cache_read", "cache_write", "reasoning",
+                    "input_cache_miss", "total")
+    }
+    zero_duration = {"runs": 0, "p50_seconds": None, "p90_seconds": None}
+    return {
+        "generated_at": db.iso(now),
+        "window_days": days,
+        "since": db.iso(now - timedelta(days=days)),
+        "warming": True,
+        "messages": {},
+        "queued": 0,
+        "running": 0,
+        "oldest_queued_seconds": None,
+        "runs": {"total": 0, "by_status": {}},
+        "failures": {
+            "total": 0,
+            "entries": [],
+            "by_class": {},
+            "tool_total": 0,
+            "by_tool": {},
+            "tool_by_class": {},
+        },
+        "tokens": zero_tokens,
+        "models": [],
+        "models_coverage": {},
+        "cost": {},
+        "context": {"bytes": 0, "omitted_bytes": 0, "truncated_bytes": 0},
+        "tool_output": {"bytes": 0, "omitted_bytes": 0, "truncated_bytes": 0},
+        "concise": {},
+        "nano_aiu": 0,
+        "cancellations": {"total": 0, "by_reason": {}, "by_code": {}},
+        "agents": [],
+        "daily": [],
+        "series": [],
+        "projects": [],
+        "tasks": [],
+        "tasks_total": 0,
+        "durations": {"overall": zero_duration, "by_agent": {}},
+        "deliverables": {},
+        "deferred_by_window": {"runs": 0, "by_schedule": {}},
+        "skills": {},
+    }
+
+
+def _cache_put(key: tuple, value: object, ttl: float) -> None:
+    now = time.monotonic()
+    with _RESPONSE_CACHE_LOCK:
+        if len(_RESPONSE_CACHE) > 32:
+            for old in [k for k, (t, _) in _RESPONSE_CACHE.items() if now - t >= ttl]:
+                _RESPONSE_CACHE.pop(old, None)
+            if len(_RESPONSE_CACHE) > 32:
+                _RESPONSE_CACHE.clear()
+        _RESPONSE_CACHE[key] = (now, value)
+
+
+def clear_response_cache() -> None:
+    with _RESPONSE_CACHE_LOCK:
+        _RESPONSE_CACHE.clear()
+    with _METRICS_REFRESH_ERRORS_LOCK:
+        _METRICS_REFRESH_ERRORS.clear()
+
+
+def _metrics_refresh_ok(key: tuple) -> None:
+    with _METRICS_REFRESH_ERRORS_LOCK:
+        _METRICS_REFRESH_ERRORS.pop(key, None)
+
+
+def _metrics_refresh_failed(key: tuple, days: int, exc: BaseException, tb: str) -> None:
+    """Report a failed metrics refresh, suppressed to one line per interval."""
+    now = time.monotonic()
+    with _METRICS_REFRESH_ERRORS_LOCK:
+        last, suppressed = _METRICS_REFRESH_ERRORS.get(key, (None, 0))
+        if last is not None and now - last < _METRICS_REFRESH_LOG_INTERVAL_S:
+            _METRICS_REFRESH_ERRORS[key] = (last, suppressed + 1)
+            return
+        _METRICS_REFRESH_ERRORS[key] = (now, 0)
+    note = f" ({suppressed} more suppressed)" if suppressed else ""
+    print(
+        f"web panel: metrics refresh failed for days={days}: "
+        f"{type(exc).__name__}: {exc}{note}\n{tb}",
+        file=sys.stderr,
+        flush=True,
+    )
 ID_PATTERN = r"[A-Za-z0-9_\-]+"
 ARTIFACT_ID_PATTERN = r"art-\d{8}-[0-9a-f]{6}"
+# Panel-attached History references travel in refs.referenced_messages and are
+# stored on the message's refs_json so the receiving agent's prompt renders the
+# ids (and can read each with ./agentsctl show <id>). Bounded like email
+# attachments: validated msg_ ids, deduped in click order, capped.
+REFERENCED_MESSAGES_KEY = "referenced_messages"
+REFERENCED_MESSAGES_MAX = 20
+MESSAGE_REF_PATTERN = re.compile(r"^msg_[A-Za-z0-9_-]{1,120}$")
 # LAN browsers get the token via ?token=… once; the cookie lets subresource
 # requests (the split panel's <script>/<link> assets) authenticate too.
 PANEL_COOKIE = "agents_panel_token"
@@ -61,6 +296,56 @@ _MESSAGE_SEARCH_HAYSTACK = (
 # predate completed_at fall back to the update/creation stamp.
 _MESSAGE_WHEN = "COALESCE(completed_at, updated_at, created_at)"
 _MESSAGE_MAX_Q = 200
+# Editing a queued panel/human message before dispatch: same subject cap as the
+# ingress envelope, generous body cap, and no edit to untrusted provenance.
+EDIT_SUBJECT_MAX = 200
+EDIT_BODY_MAX = 100_000
+# The inbox is an active-work list: /api/overview's compact messages slice
+# carries these actionable states only, so cold loads and 3s polls never pull
+# completed history (that lives in History via /api/messages?state=done).
+OVERVIEW_MESSAGE_STATES = (
+    "queued", "claimed", "running", "paused",
+    "needs_input", "user_review", "user_answer",
+)
+
+
+def message_editable(row, agents=None) -> bool:
+    """True for a queued panel/human-origin message that has not started.
+
+    Provenance follows the existing inbox rule (operator marker or human/web
+    sender/category); untrusted peer/external rows stay read-only so a panel
+    edit can never launder untrusted data into trusted-looking content.
+    """
+    if str(row["state"] or "") != "queued":
+        return False
+    refs = db.loads(row["refs_json"], {})
+    if untrusted.is_untrusted(refs):
+        return False
+    return inbox.human_origin_row(row, agents)
+
+
+def normalize_referenced_messages(raw) -> list[str]:
+    """Validate, dedupe and cap panel-attached History references."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError("'refs.referenced_messages' must be a list of message ids")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValidationError(
+                "'refs.referenced_messages' entries must be message id strings"
+            )
+        ident = item.strip()
+        if not ident or not MESSAGE_REF_PATTERN.match(ident):
+            raise ValidationError(
+                f"'refs.referenced_messages' entry {item!r} is not a msg_ id"
+            )
+        if ident in out:
+            continue
+        if len(out) < REFERENCED_MESSAGES_MAX:
+            out.append(ident)
+    return out
 
 
 def _like_all(text: str) -> str:
@@ -230,6 +515,44 @@ def run_timings(conn, message_ids: list[str]) -> dict[str, dict]:
     return out
 
 
+def latest_answers(conn, message_ids: list[str]) -> dict[str, dict]:
+    """Map message id -> dedicated ``answer`` from its latest run result."""
+    if not message_ids:
+        return {}
+    marks = ",".join("?" for _ in message_ids)
+    latest: dict[str, tuple[str, str, dict | None]] = {}
+    for row in conn.execute(
+        f"SELECT message_id, id, started_at, result_json FROM runs"
+        f" WHERE message_id IN ({marks}) AND result_json IS NOT NULL",
+        list(message_ids),
+    ):
+        key = (str(row["started_at"] or ""), str(row["id"] or ""))
+        prior = latest.get(row["message_id"])
+        if prior is not None and prior[:2] > key:
+            continue
+        data = db.loads(row["result_json"], {})
+        if not isinstance(data, dict):
+            continue
+        answer, _warnings = normalize_answer(data.get("answer"))
+        latest[row["message_id"]] = (key[0], key[1], answer)
+    return {
+        message_id: answer
+        for message_id, (_started, _rid, answer) in latest.items()
+        if answer
+    }
+
+
+def message_is_answer(conn, row) -> bool:
+    """True when this message carries a dedicated answer (pending or read)."""
+    if row["state"] == "user_answer":
+        return True
+    if str(row["type"] or "").strip().lower() == "question":
+        return True
+    if row["state"] == "done" and row["id"] in latest_answers(conn, [row["id"]]):
+        return True
+    return False
+
+
 def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
     """Per-agent queue view in one grouped query per table, never per-agent scans."""
     counts: dict[str, dict[str, int]] = {}
@@ -243,12 +566,12 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
         """
         SELECT * FROM (
             SELECT id, recipient, subject, state, type, priority, project, created_at,
-                   not_before, refs_json,
+                   not_before, refs_json, sender, category,
                    ROW_NUMBER() OVER (
                        PARTITION BY recipient ORDER BY created_at ASC, id ASC
                    ) AS rn
             FROM messages
-            WHERE state IN ('queued', 'needs_input', 'user_review', 'running', 'waiting', 'dead')
+            WHERE state IN ('queued', 'paused', 'needs_input', 'user_review', 'user_answer', 'running', 'waiting', 'dead')
         )
         WHERE rn <= ?
         ORDER BY recipient ASC, created_at ASC, id ASC
@@ -256,32 +579,37 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
         (limit,),
     ).fetchall()
     timings = run_timings(conn, [row["id"] for row in rows])
+    answers = latest_answers(conn, [row["id"] for row in rows])
     now = db.iso()
+    agent_names = [name for name, _ in agents]
     for row in rows:
         not_before = row["not_before"]
         deferred_until = not_before if not_before and str(not_before) > now else None
         refs = db.loads(row["refs_json"], {})
         defer_reason = inbox.defer_reason(refs) if deferred_until else None
         timing = timings.get(row["id"]) or {}
-        items.setdefault(row["recipient"], []).append(
-            {
-                "id": row["id"],
-                "subject": row["subject"],
-                "state": row["state"],
-                "type": row["type"],
-                "priority": row["priority"],
-                "project": row["project"],
-                "created_at": row["created_at"],
-                "deferrable": row["state"] == "queued",
-                "deferred": deferred_until is not None,
-                "deferred_until": deferred_until,
-                "defer_reason": defer_reason,
-                "run_id": timing.get("run_id"),
-                "run_started_at": timing.get("run_started_at"),
-                "run_ended_at": timing.get("run_ended_at"),
-                "duration_seconds": timing.get("duration_seconds"),
-            }
-        )
+        item = {
+            "id": row["id"],
+            "subject": row["subject"],
+            "state": row["state"],
+            "type": row["type"],
+            "priority": row["priority"],
+            "project": row["project"],
+            "created_at": row["created_at"],
+            "deferrable": row["state"] == "queued",
+            "deferred": deferred_until is not None,
+            "deferred_until": deferred_until,
+            "defer_reason": defer_reason,
+            "editable": message_editable(row, agent_names),
+            "paused": row["state"] == "paused",
+            "run_id": timing.get("run_id"),
+            "run_started_at": timing.get("run_started_at"),
+            "run_ended_at": timing.get("run_ended_at"),
+            "duration_seconds": timing.get("duration_seconds"),
+        }
+        if answers.get(row["id"]):
+            item["answer"] = answers[row["id"]]
+        items.setdefault(row["recipient"], []).append(item)
     out = []
     for name, role in agents:
         states = counts.get(name, {})
@@ -292,9 +620,11 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
                 "state": current.get(name, "unknown"),
                 "limit": 1,
                 "running": int(states.get("running", 0)),
+                "paused": int(states.get("paused", 0)),
                 "queued": int(states.get("queued", 0)),
                 "needs_input": int(states.get("needs_input", 0)),
                 "user_review": int(states.get("user_review", 0)),
+                "user_answer": int(states.get("user_answer", 0)),
                 "dead": int(states.get("dead", 0)),
                 "items": items.get(name, []),
             }
@@ -303,7 +633,7 @@ def queue_snapshot(conn, agents, capacity: int, limit: int = 20) -> dict:
         "ts": db.iso(),
         "capacity": capacity,
         "defer": True,
-        "capabilities": {"defer": True},
+        "capabilities": {"defer": True, "pause_resume": True, "cancel_queued": True},
         "agents": out,
     }
 
@@ -542,10 +872,26 @@ class Handler(BaseHTTPRequestHandler):
     # Tests inject an argv-only systemctl runner so route tests never touch
     # host units.  None means the real ``subprocess.run`` argv runner.
     project_service_runner = None
+    # Tests may pin GET /api/routines to a fixed clock; None uses db.utcnow().
+    routines_now = None
 
     # -- plumbing --------------------------------------------------------
     def log_message(self, fmt, *args):  # keep the console clean
         pass
+
+    def handle_one_request(self) -> None:  # noqa: N802
+        # A tab that was closed or suspended mid-response is normal traffic,
+        # not a server error: drop the connection without printing a traceback
+        # (the panel used to log hundreds of BrokenPipeError stacks).
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (32, 104, 110):
+                self.close_connection = True
+            else:
+                raise
 
     def _conn(self):
         return db.connect(self.settings.db_path)
@@ -740,14 +1086,18 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path in ("/api/tools", "/api/capabilities"):
                 area = (query.get("area") or [""])[0]
                 return self._json(tools_inventory.inventory_payload(self.settings.home, area))
+            if parsed.path == routines.ENDPOINT:
+                return self._json(self._routines())
             if parsed.path == "/api/email":
                 return self._json(self._email())
+            if parsed.path == "/api/low-power":
+                return self._json(self._low_power_status())
             if parsed.path == "/api/metrics":
                 days = int((query.get("days") or ["7"])[0])
                 return self._json(self._metrics(days))
             if parsed.path == "/metrics":
                 days = int((query.get("days") or ["7"])[0])
-                return self._text(metrics.render_prometheus(self._metrics(days)))
+                return self._text(metrics_shared.render_prometheus(self._metrics(days)))
             if parsed.path == "/api/state":
                 return self._json(self._state())
             if parsed.path == "/api/queue":
@@ -767,6 +1117,10 @@ class Handler(BaseHTTPRequestHandler):
             )
             if match:
                 return self._artifact_file(match.group(1), match.group(2))
+            if parsed.path == fileview.ENDPOINT:
+                return self._view_file(query)
+            if parsed.path == fileview.RESOLVE_ENDPOINT:
+                return self._resolve_files(query)
             if parsed.path == "/api/logs/sources":
                 if not self._logs_ok():
                     return self._error(401, "unauthorized")
@@ -783,10 +1137,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self._overview())
             if parsed.path == "/api/outbox":
                 return self._json(self._outbox(query))
+            match = re.fullmatch(r"/api/outbox/([^/]+)", parsed.path)
+            if match:
+                item = self._outbox_item(match.group(1))
+                if item is None:
+                    return self._error(404, "not found")
+                return self._json({"item": item})
             if parsed.path == "/api/projects":
                 return self._json(self._projects())
             if parsed.path == "/api/projects/services":
                 return self._json(self._project_services(query))
+            if parsed.path in ("/api/projects/plans", "/api/plans"):
+                return self._json(self._plans(query))
             if parsed.path == "/api/prs":
                 return self._json(self._prs(query))
             if parsed.path == "/api/project-doc":
@@ -818,6 +1180,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(exc.status, str(exc))
         except project_services.ServiceError as exc:
             return self._json(exc.payload, exc.status)
+        except plans.PlanError as exc:
+            return self._json(exc.payload, exc.status)
         except notes.NotesError as exc:
             return self._json(exc.payload, exc.status)
         except logs.LogError as exc:
@@ -826,6 +1190,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(404, str(exc))
         except (ValueError, ValidationError) as exc:
             return self._error(400, str(exc))
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive
             return self._error(500, f"{type(exc).__name__}: {exc}")
 
@@ -871,7 +1237,13 @@ class Handler(BaseHTTPRequestHandler):
             caller = self._caller(query)
             if caller is None:
                 return
-        if parsed.path == "/api/projects/services/action" and not self._same_origin():
+        edit_route = re.fullmatch(rf"/api/messages/({ID_PATTERN})/edit", parsed.path)
+        writes_same_origin_only = (
+            parsed.path == "/api/projects/services/action"
+            or parsed.path == "/api/projects/plans/state"
+            or edit_route
+        )
+        if writes_same_origin_only and not self._same_origin():
             return self._error(403, "cross-origin write refused")
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -901,6 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(403, "cross-origin write refused")
             if parsed.path == "/api/projects/services/action":
                 return self._json(self._project_service_action(payload))
+            if parsed.path in ("/api/projects/plans/state", "/api/plans/state"):
+                return self._json(self._plan_state(payload))
             if parsed.path == "/api/providers/services":
                 return self._json(self._provider_save(payload))
             match = re.fullmatch(rf"/api/providers/services/({ID_PATTERN})/delete", parsed.path)
@@ -921,6 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(created, tuple):
                     return self._json(created[0], created[1])
                 return self._json(created, 201)
+            match = re.fullmatch(rf"/api/messages/({ID_PATTERN})/answer/read", parsed.path)
+            if match:
+                return self._json(self._read_answer(match.group(1), payload))
             match = re.fullmatch(rf"/api/messages/({ID_PATTERN})/answer", parsed.path)
             if match:
                 return self._json(self._answer(match.group(1), payload), 201)
@@ -933,9 +1310,21 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(rf"/api/messages/({ID_PATTERN})/review", parsed.path)
             if match:
                 return self._json(self._acknowledge(match.group(1), payload))
+            match = re.fullmatch(rf"/api/messages/({ID_PATTERN})/edit", parsed.path)
+            if match:
+                return self._json(self._edit_message(match.group(1), payload))
+            match = re.fullmatch(rf"/api/messages/({ID_PATTERN})/cancel", parsed.path)
+            if match:
+                return self._json(self._cancel_message(match.group(1), payload))
             match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/cancel", parsed.path)
             if match:
                 return self._json(self._cancel(match.group(1), payload, caller=caller))
+            match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/pause", parsed.path)
+            if match:
+                return self._json(self._pause_run(match.group(1), payload))
+            match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/resume", parsed.path)
+            if match:
+                return self._json(self._resume_run(match.group(1), payload))
             match = re.fullmatch(rf"/api/runs/({ID_PATTERN})/steer", parsed.path)
             if match:
                 return self._json(self._steer(match.group(1), payload), 202)
@@ -946,7 +1335,10 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 return self._json(self._artifact_archive(match.group(1), payload))
             if parsed.path == "/api/low-power":
-                return self._json(self._low_power(payload))
+                result = self._low_power(payload)
+                # The cap is embedded in the cached /api/metrics payload.
+                clear_response_cache()
+                return self._json(result)
             match = re.fullmatch(rf"/api/queue/({ID_PATTERN})/defer", parsed.path)
             if match:
                 return self._json(self._queue_defer(match.group(1), payload))
@@ -959,8 +1351,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(exc.to_dict(), exc.status)
         except project_services.ServiceError as exc:
             return self._json(exc.payload, exc.status)
+        except plans.PlanError as exc:
+            return self._json(exc.payload, exc.status)
         except logs.LogError as exc:
             return self._error(exc.status, str(exc))
+        except PermissionError as exc:
+            return self._error(403, str(exc))
         except (ValidationError, ValueError) as exc:
             return self._error(400, str(exc))
         except LookupError as exc:
@@ -972,7 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- PUT -------------------------------------------------------------
     def do_PUT(self) -> None:  # noqa: N802
-        """Replace the host's notes document. Same panel gate as every POST."""
+        """Replace the host's notes document or edit a queued message."""
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         if not self._panel_ok(query):
@@ -990,9 +1386,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == notes.ENDPOINT:
                 return self._json(notes.save(self.settings, payload))
+            match = re.fullmatch(rf"/api/messages/({ID_PATTERN})", parsed.path)
+            if match:
+                return self._json(self._edit_message(match.group(1), payload))
             return self._error(404, f"no route for {parsed.path}")
         except notes.NotesError as exc:
             return self._json(exc.payload, exc.status)
+        except PermissionError as exc:
+            return self._error(403, str(exc))
+        except (ValidationError, ValueError) as exc:
+            return self._error(400, str(exc))
+        except LookupError as exc:
+            return self._error(404, str(exc))
+        except RuntimeError as exc:
+            return self._error(409, str(exc))
         except Exception as exc:  # pragma: no cover - defensive
             return self._error(500, f"{type(exc).__name__}: {exc}")
 
@@ -1004,17 +1411,16 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _metrics(self, days: int) -> dict:
+    def _metrics_snapshot(self, days: int, org) -> dict:
         conn = self._conn()
         try:
             # spend.peak_window is authoritative: configure it per request so
             # the panel never falls back to the built-in hours while the
             # config is valid.
-            metrics.configure_peak_window(getattr(self._org(), "peak_window", None))
+            metrics_shared.configure_peak_window(getattr(org, "peak_window", None))
             payload = metrics_router.snapshot(
                 conn, days=days, home=self.settings.home
             )
-            org = self._org()
             if low_power.enabled(org):
                 payload.setdefault("cost", {})["low_power"] = low_power.status(
                     self.settings,
@@ -1029,40 +1435,153 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _with_low_power(self, payload, org) -> dict:
+        """Overlay the live cap block so cached/persisted payloads stay current."""
+        if not isinstance(payload, dict):
+            return payload
+        enabled = low_power.enabled(org)
+        cost = payload.get("cost")
+        has_block = isinstance(cost, dict) and "low_power" in cost
+        if not enabled and not has_block:
+            return payload
+        result = dict(payload)
+        new_cost = dict(cost) if isinstance(cost, dict) else {}
+        if enabled:
+            new_cost["low_power"] = low_power.status(
+                self.settings,
+                getattr(org, "peak_window", None),
+                enabled=True,
+                default_percentage=low_power.default_percentage(org),
+                default_agents=low_power.default_agents(
+                    org, self.settings.max_parallel
+                ),
+            )
+        else:
+            new_cost.pop("low_power", None)
+        result["cost"] = new_cost
+        return result
+
+    def _metrics(self, days: int) -> dict:
+        org = self._org()
+        key = _metrics_key(self.settings, days, org)
+        cached = _cache_get(key, _METRICS_CACHE_TTL_S)
+        if cached is not _CACHE_MISS:
+            return self._with_low_power(cached, org)
+        # Cross-restart last-good: seed from the payload the previous process
+        # persisted so a restart never blocks the first panel poll on the scan.
+        if _cache_get(key, _METRICS_STALE_TTL_S) is _CACHE_MISS:
+            disk = _load_metrics_disk(self.settings, days, org)
+            if disk is not None:
+                age, persisted = disk
+                _cache_seed(key, persisted, age)
+        cached = _cache_get(key, _METRICS_CACHE_TTL_S)
+        if cached is not _CACHE_MISS:
+            return self._with_low_power(cached, org)
+        # Stale-while-revalidate: a metrics snapshot scans a large slice of the
+        # events table (seconds of CPU when cold), so a browser request must
+        # never block on it. Keep the last good payload and refresh it in one
+        # coalesced background thread per key.
+        last = _cache_get(key, _METRICS_STALE_TTL_S)
+        if last is not _CACHE_MISS:
+            self._refresh_metrics_async(key, days, org)
+            return self._with_low_power(last, org)
+        # Cold: start the coalesced refresh and wait a bounded moment so small
+        # DBs still answer complete, then fall back to a bounded partial payload
+        # while the refresh fills the cache for the next poll.
+        event = self._refresh_metrics_async(key, days, org)
+        if event is not None:
+            event.wait(_METRICS_COLD_WAIT_S)
+        fresh = _cache_get(key, _METRICS_CACHE_TTL_S)
+        if fresh is not _CACHE_MISS:
+            return self._with_low_power(fresh, org)
+        return self._with_low_power(_cold_metrics_payload(days), org)
+
+    def _refresh_metrics_async(self, key: tuple, days: int, org) -> threading.Event:
+        with _RESPONSE_CACHE_LOCK:
+            event = _METRICS_REFRESHING.get(key)
+            if event is not None:
+                return event
+            event = threading.Event()
+            _METRICS_REFRESHING[key] = event
+
+        def run() -> None:
+            try:
+                payload = self._metrics_snapshot(days, org)
+                _cache_put(key, payload, _METRICS_CACHE_TTL_S)
+                _save_metrics_disk(self.settings, days, org, payload)
+                _metrics_refresh_ok(key)
+            except Exception as exc:  # noqa: BLE001 - keep serving the last good value
+                _metrics_refresh_failed(key, days, exc, traceback.format_exc())
+            finally:
+                with _RESPONSE_CACHE_LOCK:
+                    if _METRICS_REFRESHING.get(key) is event:
+                        _METRICS_REFRESHING.pop(key, None)
+                event.set()
+
+        threading.Thread(target=run, daemon=True, name="web-metrics-refresh").start()
+        return event
+
     def _overview(self) -> dict:
         conn = self._conn()
         try:
+            org = self._org()
+            # One grouped read per axis instead of a query per agent: the
+            # cold path stays a handful of cheap statements on a large DB.
+            agent_states = {
+                row["name"]: row["state"]
+                for row in conn.execute("SELECT name, state FROM agents")
+            }
+            recipient_states: dict[str, dict[str, int]] = {}
+            for row in conn.execute(
+                "SELECT recipient, state, COUNT(*) AS n FROM messages GROUP BY recipient, state"
+            ):
+                recipient_states.setdefault(row["recipient"], {})[row["state"]] = int(row["n"])
             agents = []
-            for agent in self._org().agents.values():
-                states = {
-                    row["state"]: int(row["n"])
-                    for row in conn.execute(
-                        "SELECT state, COUNT(*) AS n FROM messages WHERE recipient = ? GROUP BY state",
-                        (agent.name,),
-                    )
-                }
-                current = conn.execute("SELECT state FROM agents WHERE name = ?", (agent.name,)).fetchone()
+            for agent in org.agents.values():
+                states = recipient_states.get(agent.name, {})
                 agents.append(
                     {
                         "name": agent.name,
                         "role": agent.role,
-                        "state": current["state"] if current else "unknown",
+                        "state": agent_states.get(agent.name, "unknown"),
                         "queued": states.get("queued", 0),
                         "needs_input": states.get("needs_input", 0),
                         "dead": states.get("dead", 0),
                     }
                 )
+            # Resolve the allowlisted roots once and memoise link_base per
+            # (workdir, project): resolving every row separately dominated the
+            # overview request on a populated checkout set.
+            roots = fileview.cached_allowlisted_roots(self.settings, org)
+            link_bases: dict[tuple[str, str], str] = {}
+
+            def link_base(workdir, project) -> str:
+                key = (str(workdir or ""), str(project or ""))
+                if key not in link_bases:
+                    if not key[0] and not key[1]:
+                        link_bases[key] = ""
+                    else:
+                        link_bases[key] = fileview.surface_base(
+                            self.settings, org,
+                            workdir=workdir, project=project, roots=roots,
+                        )
+                return link_bases[key]
+
             active = []
             for row in conn.execute(
                 """
                 SELECT r.id AS run_id, r.agent, r.message_id, r.started_at, r.session_id,
-                       r.heartbeat_at, m.subject, r.status, r.mode, r.tokens_json
+                       r.heartbeat_at, r.paused_at, m.subject, r.status, r.mode,
+                       r.tokens_json, m.state AS message_state, r.workdir,
+                       m.project, m.worktree
                 FROM runs r JOIN messages m ON m.id = r.message_id
                 WHERE r.status = 'running'
+                   OR (r.status = 'paused' AND m.state = 'paused')
                 ORDER BY r.started_at DESC
                 """
             ).fetchall():
                 entry = dict(row)
+                message_state = entry.pop("message_state", None)
                 run = {
                     "id": entry["run_id"],
                     "status": entry.pop("status", "running"),
@@ -1070,17 +1589,36 @@ class Handler(BaseHTTPRequestHandler):
                     "tokens_json": entry.pop("tokens_json", None),
                 }
                 entry.update(run_telemetry.for_run(conn, self.settings, run))
-                active.append(entry)
-            messages = [
-                dict(row)
-                for row in conn.execute(
-                    """
-                    SELECT id, state, category, recipient, type, subject, priority, created_at,
-                           attempts, max_attempts, project
-                    FROM messages ORDER BY created_at DESC LIMIT 150
-                    """
+                entry["status"] = run["status"]
+                entry["paused"] = run["status"] == "paused"
+                entry["pausing"] = bool(
+                    run["status"] == "running"
+                    and pause.requested_intent(conn, entry["message_id"]) is not None
                 )
-            ]
+                entry["paused_at"] = entry.get("paused_at")
+                entry["message_state"] = message_state
+                entry["resumable"] = bool(
+                    run["status"] == "paused" and message_state == "paused"
+                )
+                entry["link_base"] = link_base(
+                    entry.get("workdir") or entry.get("worktree"),
+                    entry.get("project"),
+                )
+                active.append(entry)
+            messages = []
+            placeholders = ",".join("?" for _ in OVERVIEW_MESSAGE_STATES)
+            for row in conn.execute(
+                f"""
+                SELECT id, state, category, recipient, type, subject, priority, created_at,
+                       attempts, max_attempts, project, worktree
+                FROM messages WHERE state IN ({placeholders})
+                ORDER BY created_at DESC LIMIT 150
+                """,
+                OVERVIEW_MESSAGE_STATES,
+            ):
+                item = dict(row)
+                item["link_base"] = link_base(item.get("worktree"), item.get("project"))
+                messages.append(item)
             categories = [
                 dict(row)
                 for row in conn.execute(
@@ -1090,6 +1628,11 @@ class Handler(BaseHTTPRequestHandler):
                     """
                 )
             ]
+            # The category GROUP BY already covers every message row, so the
+            # per-state counts fall out of it without a second full scan.
+            counts: dict[str, int] = {}
+            for row in categories:
+                counts[row["state"]] = counts.get(row["state"], 0) + int(row["n"])
             schedules = [
                 dict(row)
                 for row in conn.execute(
@@ -1100,6 +1643,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ts": db.iso(),
                 "agents": agents,
                 "active": active,
+                "paused": [entry for entry in active if entry.get("paused")],
                 # Same cutoff as runner.reap_stale_runs: a "running" row whose
                 # heartbeat is older than this has lost its worker and is only
                 # waiting to be reaped. The panel marks it stale instead of
@@ -1109,12 +1653,40 @@ class Handler(BaseHTTPRequestHandler):
                 ),
                 "messages": messages,
                 "categories": categories,
-                "counts": inbox.counts(conn),
+                "counts": counts,
                 "schedules": schedules,
                 "supervisor": {"pid": _supervisor_pid(self.settings)},
             }
         finally:
             conn.close()
+
+    # -- file viewer (read-only; allowlisted roots only) ------------------
+    def _resolve_files(self, query) -> None:
+        try:
+            result = fileview.resolve_batch(self.settings, query, org=self._org())
+        except fileview.ViewError as exc:
+            return self._json(exc.payload(), exc.status)
+        return self._json(result)
+
+    def _view_file(self, query) -> None:
+        try:
+            result = fileview.read(self.settings, query, org=self._org())
+        except fileview.ViewError as exc:
+            return self._json(exc.payload(), exc.status)
+        body_bytes = result["body"]
+        filename = (
+            str(result.get("filename") or "file")
+            .replace('"', "").replace("\\", "").replace("\r", "").replace("\n", "")
+        )
+        disposition = "attachment" if result.get("download") else "inline"
+        self.send_response(200)
+        self.send_header("Content-Type", result["content_type"])
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Disposition", f'{disposition}; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(body_bytes)
 
     # -- artifacts (read-only; no directory listing beyond the store) -----
     def _artifacts(self, query) -> dict:
@@ -1337,13 +1909,28 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn = self._conn()
             for row in conn.execute(
-                "SELECT id, agent, status, mode, tokens_json, started_at FROM runs "
-                "WHERE status = 'running' ORDER BY started_at DESC"
+                "SELECT r.id, r.agent, r.status, r.mode, r.tokens_json, r.started_at,"
+                " r.paused_at, r.message_id, m.state AS message_state"
+                " FROM runs r JOIN messages m ON m.id = r.message_id"
+                " WHERE r.status = 'running'"
+                "    OR (r.status = 'paused' AND m.state = 'paused')"
+                " ORDER BY r.started_at DESC"
             ).fetchall():
                 entry = {
                     "run_id": row["id"],
                     "agent": row["agent"],
                     "status": row["status"],
+                    "message_id": row["message_id"],
+                    "message_state": row["message_state"],
+                    "paused": row["status"] == "paused",
+                    "pausing": bool(
+                        row["status"] == "running"
+                        and pause.requested_intent(conn, row["message_id"]) is not None
+                    ),
+                    "paused_at": row["paused_at"],
+                    "resumable": bool(
+                        row["status"] == "paused" and row["message_state"] == "paused"
+                    ),
                 }
                 entry.update(run_telemetry.for_run(conn, self.settings, {
                     "id": row["id"],
@@ -1437,6 +2024,28 @@ class Handler(BaseHTTPRequestHandler):
              "status": result.get("status")},
         )
         return result
+
+    def _low_power_status(self) -> dict:
+        """Read-only low-power block for the Send work slider.
+
+        Same ``low_power`` object the metrics payload embeds under
+        ``cost.low_power``, without pulling the full metrics snapshot on a
+        cold page load.
+        """
+        org = self._org()
+        if not low_power.enabled(org):
+            return {}
+        return {
+            "low_power": low_power.status(
+                self.settings,
+                getattr(org, "peak_window", None),
+                enabled=True,
+                default_percentage=low_power.default_percentage(org),
+                default_agents=low_power.default_agents(
+                    org, self.settings.max_parallel
+                ),
+            )
+        }
 
     def _low_power(self, payload: dict) -> dict:
         """Set the manual cap: ``{"agents": N}`` with N in ``0..max_agents``.
@@ -1533,6 +2142,9 @@ class Handler(BaseHTTPRequestHandler):
     def _projects(self) -> dict:
         return project_docs.projects_payload(self.settings.home, self._org())
 
+    def _routines(self) -> dict:
+        return routines.payload(self._org(), self.settings, now=type(self).routines_now)
+
     def _project_services(self, query) -> dict:
         project = (query.get("project") or [""])[0].strip() or None
         return project_services.status_payload(
@@ -1565,6 +2177,36 @@ class Handler(BaseHTTPRequestHandler):
                     "action": result.get("action"),
                     "status": status.get("status"),
                     "site": result.get("site"),
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return result
+
+    def _plans(self, query) -> dict:
+        project = (query.get("project") or [""])[0].strip() or None
+        return plans.list_payload(self._org(), self.settings, project=project)
+
+    def _plan_state(self, payload: dict) -> dict:
+        result = plans.set_state_payload(
+            self._org(), self.settings, payload, updated_by="web"
+        )
+        plan = result.get("plan") or {}
+        conn = self._conn()
+        try:
+            db.audit(
+                conn,
+                "web",
+                "plan.state.set",
+                plan.get("id"),
+                {
+                    "plan": plan.get("id"),
+                    "project": plan.get("project"),
+                    "path": plan.get("path"),
+                    "state": plan.get("state"),
+                    "previous_state": result.get("previous_state"),
+                    "updated_by": "web",
                 },
             )
             conn.commit()
@@ -1608,6 +2250,39 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 for item in items
             ]
+        }
+
+    def _outbox_item(self, item_id: str) -> dict | None:
+        """Full read-only detail for one outbox row, including its body."""
+        conn = self._conn()
+        try:
+            item = outbox.get_item(conn, item_id)
+        finally:
+            conn.close()
+        if item is None:
+            return None
+        return {
+            "id": item.id,
+            "kind": item.kind,
+            "agent": item.agent,
+            "sender": item.sender,
+            "recipients": list(item.recipients),
+            "subject": item.subject,
+            "body": item.body,
+            "status": item.status,
+            "created_at": item.created_at,
+            "sent_at": item.sent_at,
+            "agent_message_id": item.agent_message_id,
+            "message_id": item.message_id,
+            "root_id": item.root_id,
+            "error": item.error,
+            "attempts": item.attempts,
+            "attachments": list(item.attachments),
+            **(
+                {"transport": item.transport}
+                if item.transport != "email"
+                else {}
+            ),
         }
 
     def _messages(self, query, caller: ingress.Caller | None = None) -> dict:
@@ -1692,9 +2367,14 @@ class Handler(BaseHTTPRequestHandler):
             ).fetchall()
             total = conn.execute(f"SELECT COUNT(*) FROM messages {where}", params).fetchone()[0]
             timings = run_timings(conn, [row["id"] for row in rows])
+            answers = latest_answers(conn, [row["id"] for row in rows])
+            org = self._org()
             payload = {
                 "messages": [
-                    self._message_row(row, timings.get(row["id"])) for row in rows
+                    self._message_row(
+                        row, timings.get(row["id"]), answers.get(row["id"]), org=org
+                    )
+                    for row in rows
                 ],
                 "total": total,
                 "limit": limit,
@@ -1749,13 +2429,102 @@ class Handler(BaseHTTPRequestHandler):
                 run["result"] = db.loads(run.pop("result_json", None), None)
                 run["tokens"] = db.loads(run.pop("tokens_json", None), {})
                 run.update(run_telemetry.for_run(conn, self.settings, run))
+                run = self._annotate_run_pause(conn, run, row["state"])
                 runs.append(run)
             timing = _run_timing_from_rows(runs)
-            return {"message": self._message_row(row, timing), "runs": runs}
+            org = self._org()
+            message = self._message_row(
+                row, timing, latest_answers(conn, [message_id]).get(message_id), org=org
+            )
+            message["editable"] = message_editable(row, org.agents)
+            return {"message": message, "runs": runs}
         finally:
             conn.close()
 
-    def _message_row(self, row, timing: dict | None = None) -> dict:
+    def _edit_message(self, message_id: str, payload: dict) -> dict:
+        """Edit subject/body of a queued panel/human message before dispatch.
+
+        The transaction serialises against ``inbox.claim`` (both BEGIN
+        IMMEDIATE): if the supervisor claims the row first, the state/runs
+        guard fails cleanly with 409 instead of overwriting a started run.
+        ``refs_json``/project/attribution are never rewritten, so provenance
+        and dispatch attribution survive the edit.
+        """
+        updates: dict[str, str] = {}
+        if "subject" in payload:
+            subject = payload.get("subject")
+            if not isinstance(subject, str):
+                raise ValidationError("subject must be a string")
+            subject = subject.strip()
+            if not subject:
+                raise ValidationError("subject is required")
+            if len(subject) > EDIT_SUBJECT_MAX:
+                raise ValidationError(
+                    f"subject must be <= {EDIT_SUBJECT_MAX} characters"
+                )
+            if "\n" in subject or "\r" in subject:
+                raise ValidationError("subject must be a single line")
+            updates["subject"] = subject
+        if "body" in payload:
+            body = payload.get("body")
+            if not isinstance(body, str):
+                raise ValidationError("body must be a string")
+            if len(body) > EDIT_BODY_MAX:
+                raise ValidationError(f"body must be <= {EDIT_BODY_MAX} characters")
+            updates["body"] = body
+        if not updates:
+            raise ValidationError("subject or body is required")
+        org = self._org()
+        conn = self._conn()
+        try:
+            with db.transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE id = ?", (message_id,)
+                ).fetchone()
+                if row is None:
+                    raise LookupError(f"message not found: {message_id}")
+                state = str(row["state"] or "")
+                if state != "queued":
+                    raise RuntimeError(
+                        f"{message_id} is {state}; only queued messages can be edited"
+                    )
+                if not message_editable(row, org.agents):
+                    raise PermissionError(
+                        f"{message_id} is not an editable panel/human queued message"
+                    )
+                new_subject = updates.get("subject", row["subject"])
+                new_body = updates.get("body", row["body"])
+                changed = [
+                    field for field, value in (
+                        ("subject", new_subject), ("body", new_body),
+                    ) if value != row[field]
+                ]
+                cursor = conn.execute(
+                    "UPDATE messages SET subject = ?, body = ?, updated_at = ?"
+                    " WHERE id = ? AND state = 'queued'"
+                    " AND NOT EXISTS (SELECT 1 FROM runs WHERE message_id = messages.id)",
+                    (new_subject, new_body, db.iso(), message_id),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f"{message_id} was claimed before the edit could be saved"
+                    )
+                db.audit(
+                    conn, "web", "message.edited", message_id,
+                    {"fields": changed, "state": "queued"},
+                )
+            updated = conn.execute(
+                "SELECT * FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            message = self._message_row(updated, org=org)
+            message["editable"] = message_editable(updated, org.agents)
+            return {"id": message_id, "message": message}
+        finally:
+            conn.close()
+
+    def _message_row(
+        self, row, timing: dict | None = None, answer: dict | None = None, org=None
+    ) -> dict:
         payload = db.row_to_dict(row)
         payload["cc"] = db.loads(payload.pop("cc_json", "[]"), [])
         payload["refs"] = db.loads(payload.pop("refs_json", "{}"), {})
@@ -1763,6 +2532,13 @@ class Handler(BaseHTTPRequestHandler):
         payload["run_started_at"] = timing.get("run_started_at") if timing else None
         payload["run_ended_at"] = timing.get("run_ended_at") if timing else None
         payload["duration_seconds"] = timing.get("duration_seconds") if timing else None
+        payload["paused"] = payload.get("state") == "paused"
+        payload["link_base"] = fileview.surface_base(
+            self.settings, org if org is not None else self._org(),
+            workdir=payload.get("worktree"), project=payload.get("project"),
+        )
+        if answer:
+            payload["answer"] = answer
         return payload
 
     def _events(self, run_id: str, after: int) -> dict:
@@ -1779,6 +2555,11 @@ class Handler(BaseHTTPRequestHandler):
             run["result"] = db.loads(run.pop("result_json", None), None)
             run["tokens"] = db.loads(run.pop("tokens_json", None), {})
             run.update(run_telemetry.for_run(conn, self.settings, run))
+            run = self._annotate_run_pause(conn, run)
+            run["link_base"] = fileview.surface_base(
+                self.settings, self._org(),
+                workdir=run.get("workdir"), project=run.get("project"),
+            )
             events = [self._event_row(row) for row in rows]
             events = run_telemetry.enrich_events(conn, self.settings, run, events)
             return {"run": run, "events": events, "timing": run.get("timing")}
@@ -1796,6 +2577,11 @@ class Handler(BaseHTTPRequestHandler):
             run["result"] = db.loads(run.pop("result_json", None), None)
             run["tokens"] = db.loads(run.pop("tokens_json", None), {})
             run.update(run_telemetry.for_run(conn, self.settings, run))
+            run = self._annotate_run_pause(conn, run)
+            run["link_base"] = fileview.surface_base(
+                self.settings, self._org(),
+                workdir=run.get("workdir"), project=run.get("project"),
+            )
             return {"run": run}
         finally:
             conn.close()
@@ -1849,6 +2635,14 @@ class Handler(BaseHTTPRequestHandler):
         event["ts"] = row["ts"]
         if row["agent_id"]:
             event["subagent"] = row["agent_id"]
+        if event.get("type") == "result" and not isinstance(event.get("data"), dict):
+            # The CLI (and the runner's synthetic terminal row) carry exitCode
+            # and usage at the top level; the panel reads ev.data.
+            event["data"] = {
+                key: event[key]
+                for key in ("exitCode", "exit_code", "usage", "sessionId", "timestamp")
+                if key in event
+            }
         return event
 
     # -- log follower ----------------------------------------------------
@@ -1987,11 +2781,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         conn = self._conn()
-        deadline = time.monotonic() + float(self.settings.get("AGENTS_WEB_STREAM_SECONDS") or 1800)
+        stream_seconds = max(
+            0.1, float(self.settings.get("AGENTS_WEB_STREAM_SECONDS") or 1800)
+        )
+        deadline = time.monotonic() + stream_seconds
         idle = 0.0
         last_usage = None
         try:
-            while time.monotonic() < deadline:
+            while True:
                 rows = conn.execute(
                     "SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT 500",
                     (run_id, after),
@@ -2027,6 +2824,8 @@ class Handler(BaseHTTPRequestHandler):
                     "run_id": run_id,
                     "status": run["status"],
                     "turns": telemetry["turns"],
+                    "turn_limit": telemetry.get("turn_limit", 0),
+                    "turn_seed": telemetry.get("turn_seed", 0),
                     "subagent_turns": telemetry.get("subagent_turns", 0),
                     "turn_id": telemetry["turn_id"],
                     "usage": telemetry["usage"],
@@ -2038,8 +2837,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 if run["status"] != "running" and not batch:
                     break
+                # A live run can outlast the stream deadline. Roll the window
+                # and emit a named keepalive instead of ending the stream, so
+                # a still-running follow does not drop and resync mid-run.
+                now = time.monotonic()
+                if run["status"] == "running" and now >= deadline:
+                    keepalive = json.dumps(
+                        {"run_id": run_id, "status": run["status"]}, sort_keys=True
+                    )
+                    self.wfile.write(
+                        f"event: keepalive\ndata: {keepalive}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    deadline = now + stream_seconds
                 time.sleep(0.75)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
             conn.close()
@@ -2079,14 +2891,28 @@ class Handler(BaseHTTPRequestHandler):
         # The panel form may leave the project empty; the subject/body paths
         # name it deterministically, and ambiguous evidence names nothing.
         project = str(payload.get("project") or "").strip() or None
+        raw_refs = payload.get("refs")
+        if raw_refs is not None and not isinstance(raw_refs, dict):
+            raise ValidationError("'refs' must be an object")
+        referenced = normalize_referenced_messages(
+            raw_refs.get(REFERENCED_MESSAGES_KEY) if isinstance(raw_refs, dict) else None
+        )
+        # Attached message ids are not project evidence; keep the attribution
+        # resolver on the caller's other refs keys as before.
+        attr_refs = (
+            {key: value for key, value in raw_refs.items() if key != REFERENCED_MESSAGES_KEY}
+            if isinstance(raw_refs, dict) else None
+        )
         refs: dict = {}
         if not project:
             found = attribution.Resolver(org, self.settings.home).resolve(
-                subject=subject, body=body, refs=payload.get("refs")
+                subject=subject, body=body, refs=attr_refs
             )
             if found.project:
                 project = found.project
                 refs[attribution.SOURCE_KEY] = attribution.SOURCE_INFERRED
+        if referenced:
+            refs[REFERENCED_MESSAGES_KEY] = referenced
         envelope = Envelope.from_dict(
             {
                 "to": to,
@@ -2221,11 +3047,13 @@ class Handler(BaseHTTPRequestHandler):
         return {"id": message_id, "state": "queued"}
 
     def _acknowledge(self, message_id: str, payload: dict) -> dict:
-        """Acknowledge a ``user_review`` report/question: review -> done.
+        """Acknowledge a ``user_review`` report: review -> done.
 
         Idempotent: acknowledging an already-done message is a no-op success,
         so a double panel click or a retried request is harmless. No reply text
-        is accepted or stored; this is not the needs_input answer path.
+        is accepted or stored; this is not the needs_input answer path. A
+        dedicated answer (state ``user_answer``) is cleared by
+        ``POST /api/messages/<id>/answer/read`` instead.
         """
         conn = self._conn()
         try:
@@ -2248,6 +3076,42 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         return {"id": message_id, "state": "done", "acknowledged": True}
+
+    def _read_answer(self, message_id: str, payload: dict) -> dict:
+        """Mark a dedicated answer read: user_answer -> done (idempotent).
+
+        No reply text is accepted or stored. Only an answer row can be marked
+        read; a report review or queued work is refused with 409. Repeating the
+        call on an already-read (done) answer is a no-op with no second audit.
+        """
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"message not found: {message_id}")
+            state = row["state"]
+            if state == "user_answer":
+                inbox.set_state(
+                    conn, message_id, "done", mailbox=Mailbox(self.settings.mail_dir),
+                    actor="web", reason="answer read",
+                )
+                db.audit(
+                    conn, "web", "message.answer_read", message_id,
+                    {"from": "user_answer"},
+                )
+                conn.commit()
+                return {
+                    "id": message_id, "state": "done", "read": True, "acknowledged": True,
+                }
+            if state == "done" and message_is_answer(conn, row):
+                return {
+                    "id": message_id, "state": "done", "read": True, "acknowledged": True,
+                }
+            raise RuntimeError(
+                f"{message_id} is not a dedicated answer (state {state})"
+            )
+        finally:
+            conn.close()
 
     def _dismiss(self, message_id: str, payload: dict) -> dict:
         conn = self._conn()
@@ -2305,6 +3169,136 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         return {"requested": True, "path": str(path), "supervisor": restart_mod.describe(self.settings)}
+
+    def _pause_run(self, run_id: str, payload: dict | None = None) -> dict:
+        conn = self._conn()
+        try:
+            return pause.request(
+                conn,
+                run_id=run_id,
+                reason=str((payload or {}).get("reason") or pause.PAUSE_REASON),
+                actor="web",
+            )
+        finally:
+            conn.close()
+
+    def _resume_run(self, run_id: str, payload: dict | None = None) -> dict:
+        conn = self._conn()
+        try:
+            return pause.resume(
+                conn,
+                self.settings,
+                run_id=run_id,
+                actor="web",
+                reason=str((payload or {}).get("reason") or ""),
+            )
+        finally:
+            conn.close()
+
+    def _cancel_message(self, message_id: str, payload: dict | None = None) -> dict:
+        """Cancel a queued (unstarted) message; reject claimed/running/terminal rows.
+
+        Deferred messages stay ``state='queued'`` with a future ``not_before``,
+        so they are cancellable here too; the pending defer is cleared. The read
+        and transition share one BEGIN IMMEDIATE transaction, so a concurrent
+        supervisor ``inbox.claim`` either wins (seen as ``claimed`` -> 409) or
+        never sees the row (cancelled -> not claimable). Repeating the cancel on
+        an already-cancelled message is idempotent.
+        """
+        reason = (
+            " ".join(str((payload or {}).get("reason") or "cancelled from panel").split())[:500]
+            or "cancelled from panel"
+        )
+        try:
+            code = inbox.validate_cancel_code((payload or {}).get("reason_code") or "operator")
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        conn = self._conn()
+        try:
+            with db.transaction(conn):
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE id = ?", (message_id,)
+                ).fetchone()
+                if row is None:
+                    raise LookupError(f"message not found: {message_id}")
+                detail = db.loads(row["cancel_detail"], {}) or {}
+                if row["state"] == "cancelled":
+                    latest = conn.execute(
+                        "SELECT id FROM runs WHERE message_id = ?"
+                        " ORDER BY COALESCE(started_at, '') DESC, id DESC LIMIT 1",
+                        (message_id,),
+                    ).fetchone()
+                    return {
+                        "id": message_id,
+                        "state": "cancelled",
+                        "already": True,
+                        "cancel_reason": row["cancel_reason"],
+                        "reason_code": detail.get("code"),
+                        "recipient": row["recipient"],
+                        "subject": row["subject"],
+                        "run_id": latest["id"] if latest is not None else None,
+                    }
+                if row["state"] != "queued":
+                    raise RuntimeError(
+                        f"message {message_id} is {row['state']}, not queued"
+                    )
+                inbox.set_state(
+                    conn,
+                    message_id,
+                    "cancelled",
+                    mailbox=Mailbox(self.settings.mail_dir),
+                    actor="web",
+                    reason=reason,
+                    code=code,
+                    detail={"source": "panel", "route": "POST /api/messages/<id>/cancel"},
+                )
+                conn.execute(
+                    "UPDATE messages SET not_before = NULL WHERE id = ?", (message_id,)
+                )
+                db.audit(
+                    conn,
+                    "web",
+                    "message.queued_cancelled",
+                    message_id,
+                    {"reason": reason, "code": code, "state_before": "queued"},
+                )
+                return {
+                    "id": message_id,
+                    "state": "cancelled",
+                    "already": False,
+                    "cancel_reason": reason,
+                    "reason_code": code,
+                    "recipient": row["recipient"],
+                    "subject": row["subject"],
+                    "run_id": None,
+                }
+        finally:
+            conn.close()
+
+    def _annotate_run_pause(self, conn, run: dict, message_state: str | None = None) -> dict:
+        """Additive paused/pausing fields for run payloads."""
+        status = str(run.get("status") or "")
+        message_id = run.get("message_id")
+        if message_state is None and message_id:
+            row = conn.execute(
+                "SELECT state FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            message_state = row["state"] if row is not None else None
+        pausing = False
+        if status == "running" and message_id:
+            intent = pause.requested_intent(conn, message_id)
+            pausing = bool(
+                intent is not None
+                and (intent.get("run_id") in (None, run.get("id")))
+            )
+        paused = status == "paused"
+        run["paused"] = paused
+        run["pausing"] = pausing
+        run["paused_at"] = run.get("paused_at")
+        if message_state is not None:
+            run["message_state"] = message_state
+        run["resumable"] = bool(paused and message_state == "paused")
+        return run
 
     def _cancel(self, run_id: str, payload: dict | None = None, *, caller=None) -> dict:
         conn = self._conn()
@@ -2412,6 +3406,10 @@ def serve(settings: Settings, org: Org, host: str = "127.0.0.1", port: int = 878
         except Exception as exc:  # a peer bind failure must not take down the panel
             print(f"peer transport: not started: {exc}", file=sys.stderr)
     settings.ensure_dirs()
+    # Warm the default metrics windows before the first browser poll so a cold
+    # panel does not wait on the events scan; the same coalesced refresh path
+    # persists the payload for the next restart.
+    warm_metrics_async(bound)
     lock_path = settings.runtime_dir / restart_mod.WEB_LOCK
     state_path = settings.runtime_dir / restart_mod.WEB_STATE
     lock_handle = lock_path.open("a+", encoding="utf-8")

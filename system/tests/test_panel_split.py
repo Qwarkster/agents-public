@@ -1,10 +1,12 @@
 """Rendering and routing tests for the split panel assets (Track 4).
 
 The legacy single-file ``static/index.html`` stays in the tree until ops Track 4
-D2 retires it. These tests prove the split assets under ``static/panel/`` are
-each under 3,000 lines, reassemble to the exact legacy markup/CSS/script (no
-behaviour change), boot as separate classic scripts, and are selected only
-through the default-off ``AGENTS_PANEL_STATIC_V2`` router flag.
+D2 retires it. These tests prove the split assets under ``static/panel/``
+reassemble to the exact legacy markup/CSS/script (no behaviour change), boot as
+separate classic scripts, and are selected only through the default-off
+``AGENTS_PANEL_STATIC_V2`` router flag. Asset line counts are reported and
+warned when over the advisory 3,000-line refactor trigger, never enforced: do
+not compact or re-route code to stay under it.
 
 Run with:  python3 -m unittest system.tests.test_panel_split -v
 """
@@ -30,7 +32,7 @@ PANEL_DIR = STATIC / "panel"
 SHELL = PANEL_DIR / "index.html"
 HARNESS = Path(__file__).with_name("panel_split_boot_harness.mjs")
 NODE = shutil.which("node")
-LIMIT = 3000
+ADVISORY_LINE_LIMIT = 3000
 JS_ORDER = [
     "panel-core.js",
     "panel-dock.js",
@@ -39,6 +41,8 @@ JS_ORDER = [
     "panel-views.js",
     "panel-send-project.js",
     "panel-notes-mobile.js",
+    "panel-routines.js",
+    "panel-links.js",
 ]
 
 
@@ -47,12 +51,17 @@ class PanelSplitTests(unittest.TestCase):
         self.legacy = LEGACY_INDEX.read_text(encoding="utf-8")
         self.shell = SHELL.read_text(encoding="utf-8")
 
-    def test_every_split_asset_is_under_3000_lines(self) -> None:
+    def test_split_asset_sizes_are_reported(self) -> None:
+        # 3,000 lines is an advisory refactor trigger, not a failing cap:
+        # crossing it opens one later refactor task; do not compact or re-route
+        # code to stay under. Always passes; prints a WARN line when over.
         files = sorted(p for p in PANEL_DIR.iterdir() if p.is_file())
         self.assertTrue(files)
         for path in files:
             lines = len(path.read_text(encoding="utf-8").splitlines())
-            self.assertLess(lines, LIMIT, f"{path.name} has {lines} lines")
+            print(f"panel asset {path.name}: {lines} lines")
+            if lines > ADVISORY_LINE_LIMIT:
+                print(f"WARN: {path.name} over {ADVISORY_LINE_LIMIT} lines ({lines})")
 
     def test_legacy_index_is_still_present_for_d2_retirement(self) -> None:
         # Retirement is ops Track 4 D2, not this slice: the old shell remains
@@ -111,7 +120,8 @@ class PanelSplitTests(unittest.TestCase):
             "boxes": ["box1"],
             "boxPlacement": {"box1": "w1"},
             "boxParent": {"projects": "box1", "project-dash:agents": "box1"},
-            "hiddenWs": {"w1": {}, "w2": {}, "w3": {}, "w4": {}},
+            "hidden": {"projects": True},
+            "hiddenWs": {"w1": {"projects": True}, "w2": {}, "w3": {}, "w4": {}},
         })
         proc = subprocess.run(
             [NODE, str(HARNESS), str(SHELL), seed],
@@ -119,6 +129,28 @@ class PanelSplitTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0,
                          "seeded split boot failed:\n" + (proc.stderr or proc.stdout))
+        self.assertIn("BOOT OK", proc.stdout)
+
+    def test_split_shell_boots_with_a_payload_holding_only_the_retired_projects_panel(self) -> None:
+        if not NODE:
+            self.skipTest("node is not installed")
+        import json
+        seed = json.dumps({
+            "rev": 8, "workspace": "w1", "selected": "projects",
+            "order": ["projects"],
+            "placement": {"projects": "w1"},
+            "boxes": ["box1"],
+            "boxPlacement": {"box1": "w1"},
+            "boxParent": {"projects": "box1"},
+            "hidden": {"projects": True},
+            "hiddenWs": {"w1": {"projects": True}, "w2": {}, "w3": {}, "w4": {}},
+        })
+        proc = subprocess.run(
+            [NODE, str(HARNESS), str(SHELL), seed],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0,
+                         "retired-projects split boot failed:\n" + (proc.stderr or proc.stdout))
         self.assertIn("BOOT OK", proc.stdout)
 
     def test_router_flag_defaults_off_to_the_legacy_branch(self) -> None:

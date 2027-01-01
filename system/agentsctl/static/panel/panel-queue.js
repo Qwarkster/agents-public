@@ -160,6 +160,7 @@ function outboxAckRows() {
     const kind = typeof r.kind === "string" ? r.kind : "";
     out.push({
       id: rowId,
+      outboxId: r.id == null ? "" : String(r.id),
       delivery: true,
       messageId: messageId || null,
       state: status,
@@ -296,6 +297,306 @@ function openOutboxMessage(id, trigger) {
   openMessage(id, { trigger }).catch(() => {});
   renderOutbox();
 }
+let outboxDetailSeq = 0;
+let outboxDetailFocus = null;
+let outboxDetailRowId = "";
+let outboxDetailAbort = null;
+const outboxDetailCache = new Map();
+const OUTBOX_DETAIL_CACHE_MAX = 40;
+// A slow or killed panel connection used to leave the drawer on "Loading
+// message…" forever. Bound the wait, abort the previous request when another
+// row opens or the drawer closes, and let a repeat open paint from cache.
+const OUTBOX_DETAIL_TIMEOUT_MS = 12000;
+const OUTBOX_DETAIL_TIMEOUT_NOTE = "The panel did not get an answer in time; another panel request may be holding the browser's connections. Try again.";
+
+function outboxDetailCancel() {
+  const controller = outboxDetailAbort;
+  outboxDetailAbort = null;
+  if (controller && typeof controller.abort === "function") {
+    try { controller.abort(); } catch (e) { /* already settled */ }
+  }
+}
+function outboxDetailRemember(outboxId, item) {
+  if (!outboxId || !item || typeof item !== "object") return;
+  if (outboxDetailCache.size >= OUTBOX_DETAIL_CACHE_MAX) {
+    const oldest = outboxDetailCache.keys().next();
+    if (!oldest.done) outboxDetailCache.delete(oldest.value);
+  }
+  outboxDetailCache.set(String(outboxId), item);
+}
+
+function outboxNode(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+}
+function outboxStamp(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return "";
+  if (typeof fmtMBT === "function") {
+    const formatted = fmtMBT(raw, "long");
+    if (formatted) return formatted;
+  }
+  return raw;
+}
+function outboxRelatedMessageId(row) {
+  if (!row) return "";
+  if (row.delivery) return typeof row.messageId === "string" ? row.messageId : "";
+  return typeof row.id === "string" ? row.id : "";
+}
+// Resolve the outbox row a panel row points at. Delivery rows carry their own
+// outbox id; message rows (needs_input, ack) link to a delivery through
+// agent_message_id when one exists, preferring the notification over the ack.
+function outboxIdForRow(row) {
+  if (!row) return "";
+  if (row.delivery) {
+    if (row.outboxId) return String(row.outboxId);
+    const id = String(row.id || "");
+    return id && id.indexOf("outbox:") !== 0 ? id : "";
+  }
+  const rows = Array.isArray(state.outboxAcks) ? state.outboxAcks : [];
+  let fallback = "";
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    if (!r || typeof r !== "object" || r.id == null) continue;
+    if (r.agent_message_id !== row.id) continue;
+    if (r.kind !== "ack") return String(r.id);
+    if (!fallback) fallback = String(r.id);
+  }
+  return fallback;
+}
+function outboxDetailReset() {
+  outboxDetailSeq += 1;
+  outboxDetailRowId = "";
+  outboxDetailCancel();
+  const body = $("#ob-drawer-body");
+  if (body) body.replaceChildren();
+}
+function closeOutboxDetail() {
+  const drawer = $("#ob-drawer");
+  if (!drawer || !drawer.classList.contains("open")) return;
+  drawer.classList.remove("open");
+  const rowId = outboxDetailRowId;
+  const focus = outboxDetailFocus;
+  outboxDetailFocus = null;
+  outboxDetailReset();
+  if (focus && focus.isConnected) { focus.focus(); return; }
+  if (!rowId) return;
+  Array.prototype.forEach.call(document.querySelectorAll("#outbox .ob-item"), (row) => {
+    if (row.dataset && row.dataset.id === rowId && typeof row.focus === "function") {
+      row.focus();
+    }
+  });
+}
+function outboxDetailFacts(body, pairs) {
+  const facts = outboxNode("dl", "art-facts ob-facts");
+  pairs.forEach((entry) => {
+    const value = entry[1];
+    if (value == null || value === "") return;
+    facts.append(outboxNode("dt", "", entry[0]), outboxNode("dd", entry[2] || "", String(value)));
+  });
+  body.append(facts);
+}
+function outboxDetailBody(body, text) {
+  body.append(outboxNode("h3", "ob-detail-label", "Body"));
+  const raw = typeof text === "string" ? text : "";
+  if (raw.trim()) body.append(outboxNode("pre", "ob-body", raw));
+  else body.append(outboxNode("p", "ob-detail-note", "No body stored for this message."));
+}
+function outboxDetailAttachments(body, attachments) {
+  const names = (Array.isArray(attachments) ? attachments : [])
+    .filter((name) => typeof name === "string" && name.trim())
+    .map((name) => name.trim().split(/[\\/]/).pop());
+  if (!names.length) return;
+  body.append(outboxNode("h3", "ob-detail-label", "Attachments"));
+  const list = outboxNode("ul", "ob-attachments");
+  names.forEach((name) => list.append(outboxNode("li", "", name)));
+  body.append(list);
+}
+function outboxDetailRelated(body, related) {
+  if (!related) return;
+  const link = outboxNode("a", "art-download ob-related-link", "Open message");
+  link.href = "#message=" + encodeURIComponent(related);
+  link.onclick = (e) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    closeOutboxDetail();
+    openOutboxMessage(related, null);
+  };
+  body.append(link);
+}
+function renderOutboxItemDetail(item, row) {
+  const body = $("#ob-drawer-body");
+  if (!body) return;
+  body.replaceChildren();
+  if (typeof setFileLinkBase === "function") setFileLinkBase(body, (item && item.base) || "");
+  const subject = String(item.subject || (row && (row.subject || row.id)) || item.id || "Outbox message");
+  const title = outboxNode("h2", "ob-drawer-title", subject);
+  title.id = "ob-drawer-title";
+  body.append(title);
+  const kind = String(item.kind || (row && row.kind) || "").trim();
+  const recipients = Array.isArray(item.recipients)
+    ? item.recipients.filter((v) => typeof v === "string" && v.trim()).join(", ") : "";
+  outboxDetailFacts(body, [
+    ["Kind", kind || (row && row.delivery ? "outbox" : "")],
+    ["Status", String(item.status || (row && row.state) || "").trim()],
+    ["Agent", item.agent || (row && row.recipient) || ""],
+    ["Sender", item.sender || ""],
+    ["Recipients", recipients],
+    ["Created", outboxStamp(item.created_at || (row && row.created_at) || "")],
+    ["Sent", outboxStamp(item.sent_at || "")],
+    ["Attempts", item.attempts != null && Number(item.attempts) > 0 ? String(item.attempts) : ""],
+    ["Transport", item.transport && item.transport !== "email" ? String(item.transport) : ""],
+    ["Outbox id", item.id || (row && row.id) || "", "art-hash"],
+  ]);
+  const related = String(item.agent_message_id || outboxRelatedMessageId(row) || "");
+  outboxDetailBody(body, item.body);
+  outboxDetailAttachments(body, item.attachments);
+  if (item.error) {
+    body.append(outboxNode("h3", "ob-detail-label", "Error"));
+    body.append(outboxNode("pre", "ob-error", String(item.error)));
+  }
+  outboxDetailRelated(body, related);
+}
+function renderOutboxMessageDetail(message, row, note) {
+  const body = $("#ob-drawer-body");
+  if (!body) return;
+  body.replaceChildren();
+  if (typeof setFileLinkBase === "function") {
+    setFileLinkBase(body, (message && message.link_base) || "");
+  }
+  const subject = String((message && message.subject) || (row && (row.subject || row.id)) || "Message");
+  const title = outboxNode("h2", "ob-drawer-title", subject);
+  title.id = "ob-drawer-title";
+  body.append(title);
+  if (note) body.append(outboxNode("p", "ob-detail-note ob-detail-fallback", note));
+  outboxDetailFacts(body, [
+    ["Kind", String((message && (message.kind || message.category || message.type)) ||
+                    (row && row.kind) || "message")],
+    ["Status", String((message && message.state) || (row && row.state) || "")],
+    ["Recipient", String((message && (message.recipient || message.agent)) ||
+                         (row && row.recipient) || "")],
+    ["Sender", String((message && message.sender) || "")],
+    ["Created", outboxStamp((message && message.created_at) || (row && row.created_at) || "")],
+    ["Message id", String((message && message.id) || (row && row.id) || ""), "art-hash"],
+  ]);
+  outboxDetailBody(body, message && message.body);
+  const related = outboxRelatedMessageId(row) || (message && message.id) || "";
+  outboxDetailRelated(body, related);
+}
+function renderOutboxDetailError(row, status, detail, retry) {
+  const body = $("#ob-drawer-body");
+  if (!body) return;
+  body.replaceChildren();
+  const subject = String((row && (row.subject || row.id)) || "Outbox message");
+  const title = outboxNode("h2", "ob-drawer-title", subject);
+  title.id = "ob-drawer-title";
+  body.append(title);
+  const box = outboxNode("div", "ob-detail-error");
+  box.setAttribute("role", "alert");
+  box.append(outboxNode("p", "", status === 404
+    ? "This outbox message could not be found (404). It may have been removed, or the outbox detail route is not available yet."
+    : "Could not load this outbox message" + (status ? " (HTTP " + status + ")." : ".")));
+  if (detail) box.append(outboxNode("p", "ob-detail-note", String(detail)));
+  body.append(box);
+  if (retry && row) {
+    const again = outboxNode("button", "art-download ob-retry", "Try again");
+    again.type = "button";
+    again.onclick = () => { openOutboxDetail(row, again); };
+    body.append(again);
+  }
+  outboxDetailRelated(body, outboxRelatedMessageId(row));
+}
+async function loadOutboxMessageFallback(seq, messageId, row, note, requestOpts) {
+  try {
+    const data = await api("/api/messages/" + encodeURIComponent(messageId), requestOpts);
+    if (seq !== outboxDetailSeq) return;
+    renderOutboxMessageDetail((data && data.message) || row || {}, row, note);
+  } catch (err) {
+    if (seq !== outboxDetailSeq) return;
+    if (err && err.name === "AbortError") {
+      renderOutboxDetailError(row, 0, OUTBOX_DETAIL_TIMEOUT_NOTE, true);
+      return;
+    }
+    renderOutboxDetailError(row, err && err.status, err && err.message);
+  }
+}
+async function openOutboxDetail(row, trigger) {
+  if (!row) return;
+  const drawer = $("#ob-drawer");
+  const body = $("#ob-drawer-body");
+  if (!drawer || !body) return;
+  markOutboxSeen([row.id]);
+  outboxDetailFocus = trigger || document.activeElement || null;
+  outboxDetailCancel();
+  const seq = ++outboxDetailSeq;
+  outboxDetailRowId = String(row.id || "");
+  const outboxId = outboxIdForRow(row);
+  const related = outboxRelatedMessageId(row);
+  const cached = outboxId ? outboxDetailCache.get(String(outboxId)) : null;
+  body.replaceChildren();
+  const loadingTitle = outboxNode("h2", "ob-drawer-title", row.subject || row.id || "Outbox message");
+  loadingTitle.id = "ob-drawer-title";
+  body.append(loadingTitle, outboxNode("div", "empty ob-detail-loading", "Loading message…"));
+  drawer.classList.add("open");
+  const close = $("#ob-close");
+  if (close && typeof close.focus === "function") close.focus();
+  renderOutbox();
+  if (cached) {
+    renderOutboxItemDetail(cached, row);
+    return;
+  }
+  if (!outboxId && !related) {
+    renderOutboxDetailError(row, 404, "This row has no outbox id or related message.");
+    return;
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  outboxDetailAbort = controller;
+  const requestOpts = controller ? { signal: controller.signal } : undefined;
+  let timer = null;
+  if (controller && typeof setTimeout === "function") {
+    timer = setTimeout(() => {
+      if (outboxDetailAbort === controller && typeof controller.abort === "function") {
+        try { controller.abort(); } catch (e) { /* already settled */ }
+      }
+    }, OUTBOX_DETAIL_TIMEOUT_MS);
+  }
+  try {
+    if (outboxId) {
+      try {
+        const data = await api("/api/outbox/" + encodeURIComponent(outboxId), requestOpts);
+        if (seq !== outboxDetailSeq) return;
+        const item = data && data.item;
+        if (!item || typeof item !== "object") {
+          renderOutboxDetailError(row, 0, "The outbox detail response was empty.");
+          return;
+        }
+        outboxDetailRemember(outboxId, item);
+        renderOutboxItemDetail(item, row);
+      } catch (err) {
+        if (seq !== outboxDetailSeq) return;
+        if (err && err.name === "AbortError") {
+          renderOutboxDetailError(row, 0, OUTBOX_DETAIL_TIMEOUT_NOTE, true);
+          return;
+        }
+        const status = err && err.status;
+        // A message row's outbox delivery can be gone while the message remains;
+        // delivery rows report the 404 themselves so the human sees it is gone.
+        if (status === 404 && related && !row.delivery) {
+          await loadOutboxMessageFallback(seq, related, row,
+            "The outbox delivery row was not found (404); showing the agent message instead.", requestOpts);
+          return;
+        }
+        renderOutboxDetailError(row, status, err && err.message);
+      }
+      return;
+    }
+    await loadOutboxMessageFallback(seq, related, row, "", requestOpts);
+  } finally {
+    if (timer != null && typeof clearTimeout === "function") clearTimeout(timer);
+    if (outboxDetailAbort === controller) outboxDetailAbort = null;
+  }
+}
 function toggleOutboxAnswer(id) {
   outboxExpanded = outboxExpanded === id ? null : id;
   if (outboxExpanded) markOutboxSeen([id]);
@@ -335,7 +636,8 @@ async function loadOutboxAnswer(m) {
 }
 function renderOutboxRow(m, seen) {
   const row = document.createElement("div");
-  const target = m.delivery ? m.messageId : m.id;
+  const target = m.delivery ? (m.outboxId || m.id) : m.id;
+  const related = m.delivery ? m.messageId : m.id;
   row.className = "ob-item" + (m.state === "needs_input" ? " needs" : "") +
                   (m.delivery ? " delivery" : (seen.has(m.id) ? "" : " unread"));
   row.dataset.id = m.id;
@@ -343,6 +645,7 @@ function renderOutboxRow(m, seen) {
   const subj = document.createElement("div");
   subj.className = "ob-subj";
   subj.textContent = m.subject || m.id;
+  subj.title = m.subject || m.id || "";
   const meta = document.createElement("div");
   meta.className = "ob-meta";
   meta.appendChild(badge(m.state));
@@ -357,11 +660,19 @@ function renderOutboxRow(m, seen) {
   meta.appendChild(stamp);
   if (target) {
     const link = document.createElement("a");
-    link.className = "ob-link";
-    link.href = "#message=" + encodeURIComponent(target);
-    link.textContent = "Open";
-    link.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openOutboxMessage(target, row); };
+    link.className = "ob-link ob-view";
+    link.href = "#outbox=" + encodeURIComponent(target);
+    link.textContent = "View";
+    link.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openOutboxDetail(m, row); };
     meta.appendChild(link);
+  }
+  if (related) {
+    const open = document.createElement("a");
+    open.className = "ob-link ob-open-message";
+    open.href = "#message=" + encodeURIComponent(related);
+    open.textContent = "Open message";
+    open.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openOutboxMessage(related, row); };
+    meta.appendChild(open);
   }
   row.append(subj, meta);
   if (m.state === "needs_input") {
@@ -379,11 +690,11 @@ function renderOutboxRow(m, seen) {
       row.appendChild(holder);
     }
   }
-  row.onclick = target ? () => openOutboxMessage(target, row) : null;
+  row.onclick = target ? () => openOutboxDetail(m, row) : null;
   row.onkeydown = (e) => {
     if (!target || (e.key !== "Enter" && e.key !== " ")) return;
     e.preventDefault();
-    openOutboxMessage(target, row);
+    openOutboxDetail(m, row);
   };
   return row;
 }
@@ -464,6 +775,17 @@ function initOutbox() {
       if (e.target.closest("button, select, a")) return;
       if (outboxUnseenNeeds().length) focusOutbox();
     });
+  }
+  const drawer = $("#ob-drawer");
+  if (drawer) {
+    const close = $("#ob-close");
+    if (close) close.onclick = closeOutboxDetail;
+    drawer.querySelectorAll("[data-ob-close]").forEach((el) => { el.onclick = closeOutboxDetail; });
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && drawer.classList.contains("open")) closeOutboxDetail();
+      });
+    }
   }
   renderOutbox();
 }
@@ -693,7 +1015,7 @@ function renderAgentRow(a, active) {
 // worker is gone. Neither kind is live work, so both are dropped from Active;
 // the header still counts them so the total is never silently wrong.
 const FINISHED_MESSAGE_STATES = {
-  done: 1, user_review: 1, needs_input: 1, failed: 1, dead: 1, cancelled: 1,
+  done: 1, user_review: 1, needs_input: 1, failed: 1, dead: 1, cancelled: 1, restarted: 1,
 };
 function messageStates(messages) {
   const out = {};
@@ -706,11 +1028,13 @@ function isStaleRun(run, staleAfter) {
   if (!staleAfter) return false;
   return !run.heartbeat_at || run.heartbeat_at < staleAfter;
 }
-// "live" renders; "finished" and "stale" are counted but hidden.
+// "live" renders (including a paused run waiting to resume); "finished" and
+// "stale" are counted but hidden.
 function activeRunState(run, staleAfter, states) {
   if (!run) return "finished";
+  if (run.paused === true || run.status === "paused") return "live";
   if (run.status && run.status !== "running") return "finished";
-  const message = states ? states[run.message_id] : undefined;
+  const message = run.message_state || (states ? states[run.message_id] : undefined);
   if (message && FINISHED_MESSAGE_STATES[message]) return "finished";
   if (isStaleRun(run, staleAfter)) return "stale";
   return "live";
@@ -799,12 +1123,44 @@ function renderOverview() {
   if (activeTotal) activeTotal.textContent = activeSummary(o.active, o.stale_after, o.messages);
   active.innerHTML = "";
   live.forEach((r) => {
+    const paused = r.paused === true || r.status === "paused";
+    const pausing = r.pausing === true;
     const el = document.createElement("div");
-    el.className = "active-run";
+    el.className = "active-run" + (paused ? " paused" : "");
+    el.title = r.subject || r.message_id || "";
     el.innerHTML = '<span class="t">' + escHtml(r.agent) + "</span> · " + escHtml(r.subject || r.message_id) + " ";
     const age = document.createElement("span");
     age.className = "dim";
     el.append(stampAgo(age, r.started_at));
+    // Iconified pause/resume at the top right; clicking it never opens the run.
+    const ctl = document.createElement("button");
+    ctl.type = "button";
+    ctl.className = "active-ctl " + (paused ? "play" : "pause");
+    const label = paused ? "Resume run" : (pausing ? "Pausing…" : "Pause run");
+    ctl.title = label;
+    ctl.setAttribute("aria-label", label);
+    ctl.disabled = !paused && pausing;
+    ctl.innerHTML = paused
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M7 5.2v13.6L19 12z"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6.5" y="5" width="3.6" height="14" rx="1"/><rect x="13.9" y="5" width="3.6" height="14" rx="1"/></svg>';
+    ctl.onclick = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      ctl.disabled = true;
+      post("/api/runs/" + encodeURIComponent(r.run_id) + (paused ? "/resume" : "/pause"), {})
+        .then(() => { loadOverview(); if (typeof loadQueue === "function") loadQueue(); })
+        .catch((err) => { ctl.disabled = false; alert(String((err && err.message) || err)); });
+    };
+    // Pause and the turn budget ride together at the top right; the tile sits
+    // to the right of the pause button at the same height and never opens the
+    // run or toggles pause on click.
+    const ctls = document.createElement("span");
+    ctls.className = "run-ctls";
+    ctls.append(ctl);
+    if (typeof liveTurnTile === "function") {
+      const turnTile = liveTurnTile(r);
+      if (turnTile) ctls.append(turnTile);
+    }
+    el.append(ctls);
     el.onclick = () => openRun(r.run_id, { trigger: el });
     active.appendChild(el);
   });
@@ -817,10 +1173,10 @@ function renderOverview() {
   // With every status off the list says so instead of falling back to
   // "everything"; category visibility composes with the status axis.
   const statusesOn = anyStatusOn(state.statuses);
-  const narrowed = inboxStatusesNarrowed(state.statuses);
-  // A narrowed filter reads its own /api/messages set; the all-on view keeps
-  // the newest-150 overview slice.
-  const base = inboxSource(o.messages, state.statuses, state.inbox.rows);
+  // A narrowed filter (or a hidden category) reads its own /api/messages set;
+  // the default active filter reuses the active-only overview slice.
+  const narrowed = inboxUsesFetched(state.statuses, state.categories);
+  const base = inboxSource(o.messages, state.statuses, state.inbox.rows, state.categories);
   const shown = statusesOn
     ? base.filter((m) => messagePassesFilters(m, state.statuses) &&
                          messagePassesCategory(m, state.categories))
@@ -829,10 +1185,13 @@ function renderOverview() {
     const el = document.createElement("div");
     el.className = "msg" + (m.id === state.messageId ? " sel" : "") +
       (m.state === "needs_input" ? " needs-input" : "") +
-      (m.state === "user_review" ? " user-review" : "");
+      (m.state === "user_review" ? " user-review" : "") +
+      (m.state === "user_answer" ? " user-answer" : "");
+    if (typeof setFileLinkBase === "function") setFileLinkBase(el, m.link_base || "");
     const subj = document.createElement("div");
     subj.className = "subj";
     subj.textContent = m.subject;
+    subj.title = m.subject || "";
     const meta = document.createElement("div");
     meta.className = "meta";
     meta.append(badge(m.state));
@@ -860,9 +1219,16 @@ function renderOverview() {
     meta.append(cat);
     const to = document.createElement("span");
     to.textContent = "→ " + m.recipient;
+    meta.append(to);
+    const project = historyProject(m);
+    if (project) {
+      const proj = document.createElement("span");
+      proj.textContent = project;
+      meta.append(proj);
+    }
     const when = document.createElement("span");
     stampAgo(when, m.created_at, " ago");
-    meta.append(to, when);
+    meta.append(when);
     el.append(subj, meta);
     el.onclick = () => openMessage(m.id, { trigger: el });
     list.appendChild(el);
@@ -932,14 +1298,14 @@ function renderFilters() {
     };
     box.appendChild(chip);
   });
-  // Only once something is hidden: one click restores the default chip set.
-  if (!allStatusOn(state.statuses)) {
+  // One click restores the default active-only chip set once any chip differs.
+  if (!statusesAtDefault(state.statuses)) {
     const reset = document.createElement("button");
     reset.type = "button";
     reset.className = "chip status reset";
     reset.dataset.statusReset = "all";
-    reset.textContent = "Show all";
-    reset.title = "Show every status again";
+    reset.textContent = "Reset";
+    reset.title = "Restore the default active-only filters";
     reset.onclick = () => {
       state.statuses = defaultStatuses();
       saveStatusFilters(state.statuses);
@@ -967,24 +1333,11 @@ function renderFilters() {
 }
 
 // --8<-- queue-defer:pure
-// Per-task "Defer to Non-Peak Time" (S3 contract, isolated here). The queue
-// payload advertises support once: `defer: true` (or capabilities.defer), or
-// any item carrying `deferrable: true` / `deferred_until`. A queued item that
-// is held carries `deferred_until` (ISO-8601 UTC) and/or `deferred: true`;
-// `defer_reason` is the server's short explanation. `deferrable: false` means
-// the server refuses the action for that row. No advertised support => older
-// server => no defer button anywhere.
-function queueDeferSupported(data) {
-  if (!data || typeof data !== "object") return false;
-  if (data.defer === true) return true;
-  const caps = data.capabilities && typeof data.capabilities === "object"
-    ? data.capabilities : {};
-  if (caps.defer === true || caps.deferred === true) return true;
-  return (Array.isArray(data.agents) ? data.agents : []).some((a) =>
-    a && (Array.isArray(a.items) ? a.items : []).some(
-      (m) => m && (m.deferrable === true || m.deferred === true ||
-        m.deferred_until != null)));
-}
+// Queue deferral display (S3 contract, isolated here). Defer is an agent-driven
+// action, not a human control: a held row carries `deferred_until` (ISO-8601
+// UTC) and/or `deferred: true`, and `defer_reason` is the server's short
+// explanation. The queue shows the Deferred badge and its hold countdown, with
+// no human defer/clear buttons.
 function queueDeferWake(value) {
   return value ? fmtMBT(value, "datetime") : "";
 }
@@ -1036,77 +1389,57 @@ function queueHoldLabel(notBefore, wake, now) {
   const when = queueCountdown(notBefore, now) || String(wake || "");
   return when ? "deferred · " + when : "deferred";
 }
-// The header names the oldest queued age as `oldest_queued_seconds` (the
-// gauge /api/metrics already reports). A payload without it still lists each
-// agent's items oldest-first, so the first queued row's `created_at` gives
-// the same figure. No queued row anywhere means no age to show.
+// A deferred row is intentionally held, so it is still counted as queued but
+// does not age the queue until its hold lapses (same held semantics as the
+// claim query: flagged deferred, or `deferred_until` still in the future).
+function queueAgeRowHeld(m, nowMs) {
+  if (!m || m.state !== "queued") return false;
+  if (m.deferred === true) return true;
+  const raw = m.deferred_until != null ? m.deferred_until : m.defer_until;
+  if (raw == null || raw === "") return false;
+  const at = Date.parse(String(raw));
+  return Number.isFinite(at) && at > nowMs;
+}
+// The header names the oldest eligible queued age as `oldest_queued_seconds`
+// (the gauge /api/metrics already reports). A payload with null/absent
+// metric still lists each agent's items oldest-first, so the oldest non-held
+// queued row's `created_at` gives the same figure. No eligible queued row
+// anywhere means no age to show (null, never 0).
 function oldestQueuedSeconds(queue, metricsRaw) {
   for (const source of [queue, metricsRaw]) {
     const sent = source && source.oldest_queued_seconds != null
       ? Number(source.oldest_queued_seconds) : NaN;
     if (Number.isFinite(sent)) return Math.max(0, Math.floor(sent));
   }
+  const now = Date.now();
   let oldest = null;
   const agents = Array.isArray(queue && queue.agents) ? queue.agents : [];
   agents.forEach((a) => {
     (Array.isArray(a && a.items) ? a.items : []).forEach((m) => {
       if (!m || m.state !== "queued") return;
+      if (queueAgeRowHeld(m, now)) return;
       const at = Date.parse(String(m.created_at || ""));
       if (Number.isFinite(at) && (oldest == null || at < oldest)) oldest = at;
     });
   });
-  return oldest == null ? null : Math.max(0, Math.floor((Date.now() - oldest) / 1000));
+  return oldest == null ? null : Math.max(0, Math.floor((now - oldest) / 1000));
 }
 // --8<-- end queue-age:pure
-const queueDeferEndpoint = (id) =>
-  "/api/queue/" + encodeURIComponent(String(id)) + "/defer";
-function queueDeferControl(m) {
+function queueDeferredBadge(m) {
   const model = queueDeferModel(m);
-  if (model.deferred) {
-    const wrap = document.createElement("span");
-    wrap.className = "q-defer-wrap";
-    const chip = document.createElement("span");
-    chip.className = "badge deferred";
-    chip.textContent = queueHoldLabel(model.notBefore, model.wake);
-    // A held row counts down against its `not_before`; the 1s ticker
-    // re-formats the chip from the DOM instead of a second queue read.
-    if (queueCountdown(model.notBefore)) {
-      chip.dataset.countdown = model.notBefore;
-      if (model.wake) chip.dataset.wake = model.wake;
-    }
-    chip.title = model.reason ||
-      ("Held until the next off-peak window" + (model.wake ? " (" + model.wake + ")" : ""));
-    const clear = document.createElement("button");
-    clear.type = "button";
-    clear.className = "q-defer";
-    clear.textContent = "Clear defer";
-    clear.title = "Release this task into the normal queue";
-    clear.onclick = (e) => { e.stopPropagation(); setQueueDefer(m.id, false, clear); };
-    wrap.append(chip, clear);
-    return wrap;
+  if (!model.deferred) return null;
+  const chip = document.createElement("span");
+  chip.className = "badge deferred";
+  chip.textContent = queueHoldLabel(model.notBefore, model.wake);
+  // A held row counts down against its `not_before`; the 1s ticker
+  // re-formats the chip from the DOM instead of a second queue read.
+  if (queueCountdown(model.notBefore)) {
+    chip.dataset.countdown = model.notBefore;
+    if (model.wake) chip.dataset.wake = model.wake;
   }
-  if (!model.actionable || m.state !== "queued") return null;
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "q-defer";
-  btn.textContent = "Defer to non-peak";
-  btn.title = "Hold this task until the next off-peak window";
-  btn.onclick = (e) => { e.stopPropagation(); setQueueDefer(m.id, true, btn); };
-  return btn;
-}
-async function setQueueDefer(id, defer, btn) {
-  if (!id) return;
-  if (btn) btn.disabled = true;
-  try {
-    await post(queueDeferEndpoint(id), { deferred: !!defer });
-  } catch (err) {
-    if (btn) {
-      btn.disabled = false;
-      btn.title = "Defer update failed: " + (err.message || err);
-    }
-    return;
-  }
-  await loadQueue();
+  chip.title = model.reason ||
+    ("Held until the next off-peak window" + (model.wake ? " (" + model.wake + ")" : ""));
+  return chip;
 }
 // Queue visibility panel. The supervisor exposes read-only GET /api/queue
 // (ops-owned, contract frozen):
@@ -1120,7 +1453,7 @@ async function setQueueDefer(id, defer, btn) {
 function queueFromOverview(o) {
   const items = {};
   (o.messages || []).forEach((m) => {
-    if (!["queued", "claimed", "needs_input", "user_review"].includes(m.state)) return;
+    if (!["queued", "claimed", "needs_input", "user_review", "user_answer"].includes(m.state)) return;
     (items[m.recipient] = items[m.recipient] || []).push(m);
   });
   return {
@@ -1133,6 +1466,7 @@ function queueFromOverview(o) {
       running: activeLiveRows(o.active, o.stale_after, o.messages)
         .filter((r) => r.agent === a.name).length,
       queued: a.queued || 0,
+      user_answer: a.user_answer || 0,
       needs_input: a.needs_input || 0,
       dead: a.dead || 0,
       items: (items[a.name] || []).slice().sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at)),
@@ -1150,7 +1484,7 @@ function queueFromOverview(o) {
 const QUEUE_PRIORITY_RANK = { urgent: 3, high: 2, normal: 1, low: 0 };
 const QUEUE_PRIORITY_NUM = { 0: "low", 1: "normal", 2: "high", 3: "urgent" };
 const QUEUE_PRIORITY_CHIP = { urgent: "Urgent", high: "High", low: "Low" };
-const QUEUE_NON_RUNNABLE = ["needs_input", "user_review", "dead", "claimed"];
+const QUEUE_NON_RUNNABLE = ["needs_input", "user_review", "user_answer", "dead", "claimed"];
 
 // API rows carry priority as an integer (0 low .. 3 urgent); name strings are
 // accepted too. Absent or unknown values fall back to normal.
@@ -1198,8 +1532,8 @@ function queueOrderItems(items, now) {
     const created = Date.parse(String(m.created_at || ""));
     const ts = Number.isFinite(created) ? created : Number.MAX_SAFE_INTEGER;
     const id = String(m.id || "");
-    if (state === "running") {
-      // Already executing: pinned above every queued row, oldest start first.
+    if (state === "running" || state === "paused") {
+      // Running or paused mid-run: pinned above every queued row, oldest first.
       return [0, ts, id, row.index];
     }
     let bucket = 3;
@@ -1232,6 +1566,7 @@ function queueRunOrder(agent, now) {
 function queueItemClass(m, now) {
   const state = String((m && m.state) || "queued");
   if (state === "running") return "q-item q-running state-running";
+  if (state === "paused") return "q-item q-running q-paused state-paused";
   if (QUEUE_NON_RUNNABLE.includes(state)) return "q-item q-non-runnable state-" + state;
   if (queueIsHeld(m, now == null ? Date.now() : Number(now))) return "q-item q-deferred";
   return "q-item q-runnable";
@@ -1263,15 +1598,19 @@ function normalizeQueue(raw) {
   };
 }
 
-// Shared numbers for the queue panel and the tab title. One normalisation
-// path, so the two can never disagree.
+// Shared numbers for the queue panel, the header strip and the tab title.
+// One normalisation path, so they can never disagree.
 function queueCounts(raw) {
   const data = normalizeQueue(raw);
+  const sum = (key) => data.agents.reduce((n, a) => n + (Number(a[key]) || 0), 0);
   return {
     data: data,
-    total: data.agents.reduce((n, a) => n + (Number(a.queued) || 0), 0),
-    running: data.agents.reduce((n, a) => n + (Number(a.running) || 0), 0),
-    attention: data.agents.reduce((n, a) => n + (Number(a.needs_input) || 0), 0),
+    total: sum("queued"),
+    running: sum("running"),
+    attention: sum("needs_input"),
+    review: sum("user_review"),
+    answer: sum("user_answer"),
+    dead: sum("dead"),
   };
 }
 
@@ -1281,7 +1620,7 @@ function queueCounts(raw) {
 // on the next poll as soon as one item lands.
 function queueAgentHasWork(agent) {
   if (!agent || typeof agent !== "object") return false;
-  const busy = ["queued", "running", "needs_input", "user_review", "dead"]
+  const busy = ["queued", "running", "needs_input", "user_review", "user_answer", "dead"]
     .some((key) => (Number(agent[key]) || 0) > 0);
   return busy || (Array.isArray(agent.items) && agent.items.length > 0);
 }
@@ -1459,16 +1798,35 @@ function reviewRows(raw) {
       });
     });
   });
+  // Newest review first. Undated/unparseable rows sort after every dated row;
+  // equal timestamps fall back to id descending so the order is deterministic.
+  // The comparator is stable, so an all-undated payload keeps payload order.
+  rows.sort((a, b) => {
+    const ta = Date.parse(a.created_at);
+    const tb = Date.parse(b.created_at);
+    const va = !Number.isNaN(ta);
+    const vb = !Number.isNaN(tb);
+    if (!va && !vb) return 0;
+    if (!va) return 1;
+    if (!vb) return -1;
+    if (ta !== tb) return tb - ta;
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? 1 : -1;
+  });
   return rows;
 }
 // --8<-- end user-review
 
+// One inline check icon shared by the per-row Done control and the bulk All
+// control. aria-hidden: both buttons carry their own accessible name.
+const REVIEW_ACK_SVG = '<svg class="q-ack-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5 9.5 17.5 19.5 6.5"/></svg>';
+
 function reviewDoneButton(id) {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "q-done";
-  btn.textContent = "Done";
-  btn.title = "Acknowledge this review; no reply needed";
+  btn.className = "q-done q-ack";
+  btn.innerHTML = REVIEW_ACK_SVG;
+  btn.title = "Acknowledge this review";
   btn.setAttribute("aria-label", "Mark " + id + " reviewed");
   btn.onclick = (ev) => markReviewed(id, btn, ev);
   return btn;
@@ -1493,18 +1851,21 @@ function detailReviewDoneButton(id) {
 // flight; on failure it restores and says why instead of dropping the row.
 async function markReviewed(id, btn, ev) {
   if (ev && ev.stopPropagation) ev.stopPropagation();
+  // Icon controls keep their glyph while busy (aria-busy swaps the visual
+  // state via CSS); text Done buttons still show the in-flight ellipsis.
+  const iconOnly = !!(btn && btn.classList && btn.classList.contains("q-ack"));
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "…";
     btn.setAttribute("aria-busy", "true");
+    if (!iconOnly) btn.textContent = "…";
   }
   try {
     await post("/api/messages/" + encodeURIComponent(id) + "/review", {});
   } catch (err) {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Done";
       btn.removeAttribute("aria-busy");
+      if (!iconOnly) btn.textContent = "Done";
       btn.title = "Could not acknowledge: " + err.message;
     }
     return;
@@ -1522,14 +1883,15 @@ async function markReviewed(id, btn, ev) {
 }
 
 // Bulk acknowledgement: one control over the review ids the panel already
-// rendered, using the same idempotent per-message POST as Done. No new
-// endpoint and no change to review semantics; every row keeps its own Done.
-function reviewClearButton(ids, label) {
+// rendered, using the same idempotent per-message POST as Done. Same check
+// icon as the row control plus the visible label "All"; the count lives in
+// the accessible name. No new endpoint; every row keeps its own Done.
+function reviewClearButton(ids) {
   const list = (ids || []).filter(Boolean);
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "q-done review-clear";
-  btn.textContent = label || "Clear reviews";
+  btn.className = "q-done review-clear q-ack";
+  btn.innerHTML = REVIEW_ACK_SVG + '<span class="q-ack-label">All</span>';
   btn.title = "Acknowledge all " + list.length + " review rows";
   btn.setAttribute("aria-label", btn.title);
   btn.onclick = (ev) => clearReviews(list, btn, ev);
@@ -1541,7 +1903,7 @@ async function clearReviews(ids, btn, ev) {
   const list = (ids || []).filter(Boolean);
   if (!list.length) return;
   // Clearing has no dialog: it only marks rows reviewed and never deletes.
-  const original = btn ? btn.textContent : "";
+  // The [icon][All] label stays put; disabled + aria-busy carry the state.
   if (btn) {
     btn.disabled = true;
     btn.setAttribute("aria-busy", "true");
@@ -1549,7 +1911,6 @@ async function clearReviews(ids, btn, ev) {
   let cleared = 0;
   try {
     for (const id of list) {
-      if (btn) btn.textContent = "Clearing " + (cleared + 1) + "/" + list.length + "…";
       await post("/api/messages/" + encodeURIComponent(id) + "/review", {});
       cleared += 1;
     }
@@ -1557,7 +1918,6 @@ async function clearReviews(ids, btn, ev) {
     if (btn) {
       btn.disabled = false;
       btn.removeAttribute("aria-busy");
-      btn.textContent = original;
       btn.title = "Cleared " + cleared + " of " + list.length + ": " + err.message;
     }
     // Keep the rows that did clear from reappearing on the next poll.
@@ -1571,19 +1931,524 @@ async function clearReviews(ids, btn, ev) {
   if (btn) {
     btn.disabled = false;
     btn.removeAttribute("aria-busy");
-    btn.textContent = original;
   }
   await loadQueue();
   loadOverview();
   loadHistory({ silent: true });
 }
 
-function qcount(n, cls, label) {
+// ---- Interact Review and Answer tabs -----------------------------------
+// Review rows come from the queue payload the panel already polls. Dedicated
+// answers come from GET /api/messages?state=user_answer and clear through the
+// idempotent POST /api/messages/<id>/answer/read. Both tabs stay hidden while
+// their list is empty and neither hosts a reply form.
+let composeAnswerRows = [];
+let composeAnswerError = "";
+let composeAnswerLoading = null;
+
+function composeReviewList() {
+  return reviewRows(state.queueRaw);
+}
+function composeAnswerList() {
+  return Array.isArray(composeAnswerRows) ? composeAnswerRows : [];
+}
+function answerData(answer) {
+  const a = typeof answer === "string" ? { body: answer, format: "markdown" }
+    : (answer && typeof answer === "object" ? answer : {});
+  const body = a.body == null ? "" : String(a.body);
+  const fmt = String(a.format || "markdown").trim().toLowerCase() === "text" ? "text" : "markdown";
+  const points = (Array.isArray(a.key_points) ? a.key_points : [])
+    .map((p) => String(p == null ? "" : p).trim()).filter(Boolean).slice(0, 10);
+  return { body: body, format: fmt, key_points: points };
+}
+function answerBodyHtml(answer) {
+  const a = answerData(answer);
+  if (!a.body.trim()) return '<div class="answer-body answer-empty-body dim">(no answer body)</div>';
+  if (a.format === "text") {
+    return '<div class="answer-body answer-text">' +
+      escHtml(a.body).replace(/\n/g, "<br>") + "</div>";
+  }
+  if (typeof artifactMarkdownHtml === "function") {
+    return '<div class="answer-body markdown">' + artifactMarkdownHtml(a.body) + "</div>";
+  }
+  return '<div class="answer-body">' +
+    escHtml(a.body).replace(/\n/g, "<br>") + "</div>";
+}
+function answerPointsNode(answer) {
+  const points = answerData(answer).key_points;
+  if (!points.length) return null;
+  const ul = document.createElement("ul");
+  ul.className = "answer-points";
+  points.forEach((p) => {
+    const li = document.createElement("li");
+    li.textContent = p;
+    ul.appendChild(li);
+  });
+  return ul;
+}
+function answerDoneButton(id) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "q-done";
+  btn.textContent = "Done";
+  btn.title = "Mark this answer read; no reply needed";
+  btn.setAttribute("aria-label", "Mark " + id + " answer read");
+  btn.onclick = (ev) => markAnswerRead(id, btn, ev);
+  return btn;
+}
+function detailAnswerDoneButton(id) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Done";
+  btn.title = "Mark this answer read; no reply needed";
+  btn.setAttribute("aria-label", "Mark " + id + " answer read");
+  btn.onclick = (ev) => markAnswerRead(id, btn, ev);
+  return btn;
+}
+async function markAnswerRead(id, btn, ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "…";
+    btn.setAttribute("aria-busy", "true");
+  }
+  try {
+    await post("/api/messages/" + encodeURIComponent(id) + "/answer/read", {});
+  } catch (err) {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Done";
+      btn.removeAttribute("aria-busy");
+      btn.title = "Could not mark read: " + String((err && err.message) || err);
+    }
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Read";
+    btn.setAttribute("data-read", "true");
+    btn.removeAttribute("aria-busy");
+    btn.title = "Marked read";
+  }
+  await loadAnswers();
+  await loadQueue();
+  loadOverview();
+  if (state.messageId === id && typeof openMessage === "function") {
+    await openMessage(id, { keepRun: true });
+  }
+}
+function answerClearButton(ids, label) {
+  const list = (ids || []).filter(Boolean);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "q-done review-clear";
+  btn.textContent = label || "Clear answers";
+  btn.title = "Clear answers: mark all " + list.length + " answers read";
+  btn.setAttribute("aria-label", btn.title);
+  btn.onclick = (ev) => clearAnswers(list, btn, ev);
+  return btn;
+}
+async function clearAnswers(ids, btn, ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const list = (ids || []).filter(Boolean);
+  if (!list.length) return;
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+  }
+  let cleared = 0;
+  try {
+    for (const id of list) {
+      if (btn) {
+        btn.textContent = "Clearing " + (cleared + 1) + "/" + list.length + "…";
+        btn.title = "Clear answers: clearing " + (cleared + 1) + " of " + list.length + "…";
+        btn.setAttribute("aria-label", btn.title);
+      }
+      await post("/api/messages/" + encodeURIComponent(id) + "/answer/read", {});
+      cleared += 1;
+    }
+  } catch (err) {
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.textContent = original;
+      btn.title = "Cleared " + cleared + " of " + list.length + ": " +
+        String((err && err.message) || err);
+      btn.setAttribute("aria-label", btn.title);
+    }
+    if (cleared) {
+      await loadAnswers();
+      await loadQueue();
+      loadOverview();
+    }
+    return;
+  }
+  if (btn) {
+    btn.disabled = false;
+    btn.removeAttribute("aria-busy");
+    btn.textContent = original;
+  }
+  await loadAnswers();
+  await loadQueue();
+  loadOverview();
+}
+async function loadAnswers() {
+  if (composeAnswerLoading) return composeAnswerLoading;
+  composeAnswerLoading = api("/api/messages?state=user_answer&limit=50")
+    .then((data) => {
+      const rows = Array.isArray(data && data.messages) ? data.messages : [];
+      composeAnswerRows = rows.filter((m) => m && m.state === "user_answer").map((m) => ({
+        id: String(m.id || ""),
+        subject: m.subject || m.id || "(no subject)",
+        agent: m.recipient || m.agent || "",
+        project: m.project,
+        created_at: m.created_at,
+        completed_at: m.completed_at,
+        body: m.body == null ? "" : String(m.body),
+        answer: m.answer == null ? null : answerData(m.answer),
+      }));
+      composeAnswerError = "";
+    })
+    .catch((err) => {
+      composeAnswerError = String((err && err.message) || err || "Could not load answers");
+    })
+    .finally(() => {
+      composeAnswerLoading = null;
+      syncComposeExtraTabs();
+    });
+  return composeAnswerLoading;
+}
+// --8<-- review-expand:pure
+// Review rows expand inline to the latest run's result.summary, fetched lazily
+// from GET /api/messages/<id> and cached per id; expanding never acknowledges.
+let reviewExpanded = {}, reviewSummaryCache = {}, reviewRowEls = {};
+function reviewPrune(rows) {
+  const alive = {};
+  (Array.isArray(rows) ? rows : []).forEach((m) => { if (m && m.id) alive[String(m.id)] = true; });
+  [reviewExpanded, reviewSummaryCache].forEach((map) => Object.keys(map).forEach((id) => {
+    if (!alive[id]) delete map[id]; }));
+}
+function reviewSummaryHtml(text) {
+  const body = String(text == null ? "" : text);
+  if (!body.trim()) return '<div class="review-summary-empty dim">No summary recorded for this review</div>';
+  if (typeof artifactMarkdownHtml === "function") {
+    return '<div class="review-summary-body markdown">' + artifactMarkdownHtml(body) + "</div>";
+  }
+  return '<div class="review-summary-body review-summary-text">' +
+    escHtml(body).replace(/\n/g, "<br>") + "</div>";
+}
+function fillReviewSummary(section, key) {
+  if (!section) return;
+  const entry = reviewSummaryCache[key];
+  section.innerHTML = "";
+  if (!entry || entry.status === "loading") {
+    const wait = document.createElement("div");
+    wait.className = "review-summary-status dim"; wait.setAttribute("role", "status");
+    wait.textContent = "Loading summary…"; section.append(wait); return;
+  }
+  if (entry.status === "error") {
+    const err = document.createElement("div"), retry = document.createElement("button");
+    err.className = "review-summary-status bad"; err.setAttribute("role", "alert");
+    err.textContent = "Could not load summary: " + (entry.error || "request failed");
+    retry.type = "button"; retry.className = "review-summary-retry"; retry.textContent = "Retry";
+    retry.setAttribute("aria-label", "Retry loading summary");
+    retry.onclick = (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation();
+      delete reviewSummaryCache[key]; loadReviewSummary(key); fillReviewSummary(section, key); };
+    section.append(err, retry); return;
+  }
+  section.innerHTML = reviewSummaryHtml(entry.summary);
+}
+function loadReviewSummary(id) {
+  const key = String(id == null ? "" : id);
+  if (!key) return null;
+  if (reviewSummaryCache[key]) return reviewSummaryCache[key];
+  const entry = reviewSummaryCache[key] = { status: "loading", summary: "", error: "" };
+  api("/api/messages/" + encodeURIComponent(key)).then((data) => {
+    if (reviewSummaryCache[key] !== entry) return;
+    const runs = data && Array.isArray(data.runs) ? data.runs : [];
+    const result = runs.length ? runs[runs.length - 1].result : null;
+    const value = typeof result === "string" ? result
+      : (result && typeof result === "object" && result.summary != null ? result.summary : "");
+    entry.summary = value == null ? "" : String(value); entry.status = "ready";
+  }).catch((err) => {
+    if (reviewSummaryCache[key] !== entry) return;
+    entry.error = String((err && err.message) || err || "Could not load summary");
+    entry.status = "error";
+  }).finally(() => {
+    const els = reviewRowEls[key];
+    if (reviewSummaryCache[key] === entry && els && reviewExpanded[key]) fillReviewSummary(els.section, key);
+  });
+  return entry;
+}
+function toggleReviewRow(id) {
+  const key = String(id == null ? "" : id), els = reviewRowEls[key];
+  if (!key) return;
+  const expand = !reviewExpanded[key];
+  if (expand) reviewExpanded[key] = true; else delete reviewExpanded[key];
+  if (!els) return;
+  els.toggle.setAttribute("aria-expanded", expand ? "true" : "false");
+  els.toggle.setAttribute("aria-label", (expand ? "Hide" : "Show") + " summary for " + els.subject);
+  els.section.hidden = !expand;
+  if (expand) { loadReviewSummary(key); fillReviewSummary(els.section, key); }
+  else els.section.innerHTML = "";
+}
+// --8<-- end review-expand:pure
+function renderReviewPane() {
+  const box = $("#review-pane-list");
+  const empty = $("#review-empty");
+  if (!box) return;
+  const rows = composeReviewList();
+  reviewPrune(rows); reviewRowEls = {};
+  box.innerHTML = "";
+  box.hidden = !rows.length;
+  if (empty) empty.hidden = rows.length > 0;
+  if (!rows.length) return;
+  const head = document.createElement("div");
+  head.className = "review-head";
+  head.textContent = "Review";
+  head.append(reviewClearButton(rows.map((m) => m.id)));
+  box.append(head);
+  const list = document.createElement("ul");
+  list.className = "q-list";
+  rows.forEach((m) => {
+    const li = document.createElement("li");
+    li.className = "q-item review-item";
+    const key = m.id == null ? "" : String(m.id);
+    const expanded = Boolean(key && reviewExpanded[key]);
+    const title = document.createElement("button");
+    title.type = "button"; title.className = "t review-toggle";
+    title.textContent = m.subject; title.title = m.subject || "";
+    title.id = "review-toggle-" + key;
+    title.setAttribute("aria-expanded", expanded ? "true" : "false");
+    title.setAttribute("aria-controls", "review-summary-" + key);
+    title.setAttribute("aria-label", (expanded ? "Hide" : "Show") + " summary for " + (m.subject || key));
+    const meta = document.createElement("span");
+    meta.className = "q-meta";
+    if (m.agent) {
+      const agent = document.createElement("span");
+      agent.textContent = "→ " + m.agent;
+      meta.append(agent);
+    }
+    if (m.project) {
+      const project = document.createElement("span");
+      project.textContent = m.project;
+      meta.append(project);
+    }
+    if (m.created_at) {
+      const when = document.createElement("span");
+      stampAgo(when, m.created_at, " ago");
+      meta.append(when);
+    }
+    if (m.id) meta.append(reviewDoneButton(m.id));
+    const section = document.createElement("div");
+    section.className = "review-summary"; section.id = "review-summary-" + key;
+    section.setAttribute("role", "region"); section.setAttribute("aria-labelledby", title.id);
+    section.hidden = !expanded;
+    li.append(title, meta, section);
+    if (key) {
+      reviewRowEls[key] = { toggle: title, section: section, subject: m.subject || key };
+      if (expanded) { loadReviewSummary(key); fillReviewSummary(section, key); }
+      li.onclick = (ev) => {
+        const t = ev && ev.target;
+        if (t && t.closest && (t.closest(".review-summary") || t.closest(".q-done"))) return;
+        toggleReviewRow(key);
+      };
+    }
+    list.append(li);
+  });
+  box.append(list);
+}
+function renderAnswerPane() {
+  const box = $("#answer-pane-list");
+  const empty = $("#answer-empty");
+  if (!box) return;
+  const rows = composeAnswerList();
+  const err = composeAnswerError ? String(composeAnswerError) : "";
+  box.innerHTML = "";
+  box.hidden = !rows.length && !err;
+  if (empty) empty.hidden = rows.length > 0 || Boolean(err);
+  if (err) {
+    const alert = document.createElement("div");
+    alert.className = "answer-error bad";
+    alert.setAttribute("role", "alert");
+    alert.textContent = "Could not load answers: " + err;
+    box.append(alert);
+  }
+  if (!rows.length) return;
+  const head = document.createElement("div");
+  head.className = "review-head";
+  head.textContent = "Answer";
+  const hint = document.createElement("span");
+  hint.className = "dim";
+  hint.textContent = "no reply needed · press Done";
+  head.append(hint);
+  head.append(answerClearButton(rows.map((m) => m.id)));
+  box.append(head);
+  rows.forEach((m) => {
+    const card = document.createElement("article");
+    card.className = "answer-card";
+    card.setAttribute("data-answer-id", m.id);
+    if (typeof setFileLinkBase === "function") setFileLinkBase(card, m.link_base || "");
+    const title = document.createElement("div");
+    title.className = "answer-subject";
+    title.textContent = m.subject;
+    title.title = m.subject || "";
+    const meta = document.createElement("div");
+    meta.className = "q-meta";
+    const stateBadge = document.createElement("span");
+    stateBadge.className = "badge user_answer";
+    stateBadge.textContent = "user_answer";
+    meta.append(stateBadge);
+    if (m.agent) {
+      const agent = document.createElement("span");
+      agent.textContent = "→ " + m.agent;
+      meta.append(agent);
+    }
+    if (m.project) {
+      const project = document.createElement("span");
+      project.textContent = m.project;
+      meta.append(project);
+    }
+    if (m.created_at) {
+      const when = document.createElement("span");
+      stampAgo(when, m.created_at, " ago");
+      meta.append(when);
+    }
+    if (m.id) meta.append(answerDoneButton(m.id));
+    card.append(title, meta);
+    if (m.body && m.body.trim()) {
+      const context = document.createElement("div");
+      context.className = "answer-context dim";
+      context.textContent = m.body;
+      card.append(context);
+    }
+    const bodyWrap = document.createElement("div");
+    bodyWrap.className = "answer-body-wrap";
+    bodyWrap.innerHTML = answerBodyHtml(m.answer);
+    card.append(bodyWrap);
+    const points = answerPointsNode(m.answer);
+    if (points) card.append(points);
+    if (m.id) card.onclick = () => openMessage(m.id, { trigger: card });
+    box.append(card);
+  });
+}
+function composeTabCountText(name, n) {
+  const one = name === "review" ? "review" : "answer";
+  const many = one + "s";
+  return n ? name.charAt(0).toUpperCase() + name.slice(1) + ", " + n + " " +
+    (n === 1 ? one : many) + " waiting" : name.charAt(0).toUpperCase() + name.slice(1);
+}
+function syncComposeExtraTabs() {
+  if (typeof document === "undefined" || !document.querySelector) return;
+  const reviewTab = $("#compose-tab-review");
+  const reviewBadge = $("#review-badge");
+  const answerTab = $("#compose-tab-answer");
+  const answerBadge = $("#answer-badge");
+  const reviews = composeReviewList();
+  const answers = composeAnswerList();
+  const answerError = Boolean(composeAnswerError);
+  reviewPrune(reviews);
+  [[reviewTab, reviewBadge, "review", reviews.length],
+   [answerTab, answerBadge, "answer", answers.length]].forEach(([tab, badge, name, count]) => {
+    if (tab) {
+      tab.hidden = !count && !(name === "answer" && answerError);
+      tab.setAttribute("aria-label", composeTabCountText(name, count));
+    }
+    if (badge) {
+      badge.textContent = count ? String(count) : "";
+      badge.hidden = !count;
+    }
+  });
+  const active = document.querySelector("#compose-tabs [data-compose-tab].on");
+  const activeTab = active ? active.dataset.composeTab : "";
+  if ((activeTab === "review" && !reviews.length) ||
+      (activeTab === "answer" && !answers.length && !answerError)) {
+    if (typeof setComposeTab === "function") setComposeTab("send");
+  }
+  const stillActive = document.querySelector("#compose-tabs [data-compose-tab].on");
+  const tab = stillActive ? stillActive.dataset.composeTab : "";
+  if (tab === "review") renderReviewPane();
+  else if (tab === "answer") renderAnswerPane();
+}
+function renderComposeExtra() {
+  if (typeof document === "undefined" || !document.querySelector) return;
+  const active = document.querySelector("#compose-tabs [data-compose-tab].on");
+  const tab = active ? active.dataset.composeTab : "";
+  if (tab === "review") renderReviewPane();
+  else if (tab === "answer") renderAnswerPane();
+}
+
+// Status counts in a card header are bare numbers/icons with a hover/assistive
+// label: no text label and no badge outline. Running reuses the Following
+// panel's spinner on its own (the count stays in the title/aria-label);
+// warning/attention/dead counts carry a small icon. The label stays out of
+// the visible text (a title plus aria-label) so the header reads as "3  1"
+// rather than "3 queued  1 urgent". The page-header strip passes
+// withSpinner=false so its running count stays a bare number.
+// --8<-- queue-count:pure
+const QCOUNT_ICON = { warn: "⚠", review: "◆", answer: "✉", bad: "✕" };
+const QCOUNT_LABEL = { running: "running", queued: "queued", zero: "queued",
+  urgent: "urgent", warn: "needs input", review: "review", answer: "answer", bad: "dead" };
+function qcount(n, cls, label, withSpinner) {
   const el = document.createElement("span");
   el.className = "q-count " + cls;
-  el.textContent = n + " " + label;
+  const count = Number(n);
+  const text = Number.isFinite(count) ? String(count) : String(n == null ? "" : n);
+  el.setAttribute("aria-label", text + " " + label);
+  el.title = text + " " + label;
+  if (cls === "running" && withSpinner !== false) {
+    const spinner = document.createElement("span");
+    spinner.className = "q-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    el.append(spinner);
+    return el;
+  }
+  const icon = QCOUNT_ICON[cls];
+  if (icon) {
+    const glyph = document.createElement("span");
+    glyph.className = "q-count-icon";
+    glyph.textContent = icon;
+    glyph.setAttribute("aria-hidden", "true");
+    el.append(glyph, document.createTextNode(text));
+    return el;
+  }
+  el.textContent = text;
   return el;
 }
+
+// Per-agent status counts for the card header: running never renders when
+// zero; the queued number is the non-urgent remainder of the server count
+// and renders as a bare 0 (dimmed) when empty; the urgent number counts
+// queued rows whose priority is urgent, so three normal plus one urgent
+// reads "3  1" instead of "4 queued". No text labels.
+function queueUrgentCount(a) {
+  const items = Array.isArray(a && a.items) ? a.items : [];
+  return items.filter((m) => m && String(m.state || "queued") === "queued"
+    && queuePriorityKey(m.priority) === "urgent").length;
+}
+function queueStatusParts(a) {
+  const running = Number(a && a.running) || 0;
+  const queued = Number(a && a.queued) || 0;
+  const urgent = queueUrgentCount(a);
+  const normalQueued = Math.max(0, queued - urgent);
+  const needs = Number(a && a.needs_input) || 0;
+  const review = Number(a && a.user_review) || 0;
+  const answer = Number(a && a.user_answer) || 0;
+  const dead = Number(a && a.dead) || 0;
+  const parts = [];
+  if (running) parts.push(["running", running]);
+  if (normalQueued || !urgent) {
+    parts.push([normalQueued ? "queued" : "zero", normalQueued]);
+  }
+  if (urgent) parts.push(["urgent", urgent]);
+  if (needs) parts.push(["warn", needs]);
+  if (review) parts.push(["review", review]);
+  if (answer) parts.push(["answer", answer]);
+  if (dead) parts.push(["bad", dead]);
+  return parts;
+}
+// --8<-- end queue-count
 
 
 function renderQueue(raw) {
@@ -1596,40 +2461,51 @@ function renderQueue(raw) {
   const data = counts.data;
   // Kept so the collapse/reorder controls can redraw without a refetch.
   state.queueRaw = data;
-  // Review rows live in the History panel and are read from this payload, so
-  // a queue read that lands after the history read still populates them. The
-  // queue tests extract this function alone, so the gate degrades to a no-op
-  // when the helper is not in scope rather than throwing.
-  if (typeof historyPaintReviews === "function") historyPaintReviews();
-  // Queue tests extract this function alone, so the gate must degrade to off
-  // when the helper is not in scope rather than throw.
-  state.queueDefer = typeof queueDeferSupported === "function"
-    ? queueDeferSupported(data) : false;
-  // The panel-head bulk control mirrors the rows the queue payload holds, so
-  // it never offers to clear a review that is no longer rendered.
-  const clearIds = reviewRows(data).map((m) => m.id).filter(Boolean);
-  const clearBtn = $("#queue-clear-reviews");
-  if (clearBtn) {
-    clearBtn.hidden = !clearIds.length;
-    clearBtn.textContent = "Clear reviews" + (clearIds.length ? " (" + clearIds.length + ")" : "");
-    clearBtn.title = clearIds.length
-      ? "Acknowledge all " + clearIds.length + " review rows"
-      : "No reviews to clear";
-    clearBtn.onclick = () => clearReviews(clearIds, clearBtn);
-  }
+  if (typeof syncComposeExtraTabs === "function") syncComposeExtraTabs();
   // Idle groups are dropped at render time only: the payload keeps them for
-  // the header totals, the review section and the History panel.
+  // the header totals and the Interact Review section.
   const agents = orderQueueAgents(data.agents, queuePrefs.order).filter(queueAgentHasWork);
-  const parts = [counts.total + " queued"];
-  if (counts.running) parts.push(counts.running + " running");
+  // The strip shows bare queue/running counts (no "queued"/"running" words)
+  // plus any non-label bits; the title attribute and aria-label carry the
+  // plain-language meaning for hover and assistive tech. The queued count
+  // takes the panel's ready/queued tone, running keeps its bare number in
+  // the accent tone, and review/needs-input/dead reuse qcount()'s icon chips
+  // only when nonzero.
+  const parts = [qcount(counts.total, "queued", QCOUNT_LABEL.queued)];
+  const labels = [counts.total + " queued"];
+  if (counts.running) {
+    parts.push(qcount(counts.running, "running", QCOUNT_LABEL.running, false));
+    labels.push(counts.running + " running");
+  }
+  [
+    ["review", counts.review],
+    ["answer", counts.answer],
+    ["warn", counts.attention],
+    ["bad", counts.dead],
+  ].forEach(([cls, n]) => {
+    if (!n) return;
+    parts.push(qcount(n, cls, QCOUNT_LABEL[cls] || cls));
+    labels.push(n + " " + (QCOUNT_LABEL[cls] || cls));
+  });
   // `oldest_queued_seconds` answers "is this queue moving?": a deferred or
   // starved queue is visible from the header without expanding a card.
   const oldestQueued = oldestQueuedSeconds(data, state.metrics && state.metrics.raw);
   if (counts.total && oldestQueued != null) {
     parts.push("oldest " + queueAgeLabel(oldestQueued));
+    labels.push("oldest " + queueAgeLabel(oldestQueued));
   }
-  if (data.derived) parts.push("basic view");
-  $("#queue-total").textContent = parts.join(" · ");
+  if (data.derived) {
+    parts.push("basic view");
+    labels.push("basic view");
+  }
+  const totalEl = $("#queue-total");
+  totalEl.textContent = "";
+  parts.forEach((part, index) => {
+    if (index) totalEl.append(" · ");
+    totalEl.append(part);
+  });
+  totalEl.setAttribute("aria-label", labels.join(" · "));
+  totalEl.title = labels.join(" · ");
   document.title = queueTitle(data);
   box.innerHTML = "";
   if (!agents.length) {
@@ -1652,6 +2528,16 @@ function renderQueue(raw) {
     const shown = allItems;
     const hasBody = !!(running || shown.length);
     const collapsed = queueIsCollapsed(queuePrefs.collapsed, agentName);
+    // A collapsed card hides its running row, so surface that run's
+    // pause/resume control in the header itself; expanded cards keep it on
+    // the running row.
+    let headerRun = null;
+    if (collapsed) {
+      for (let i = 0; i < allItems.length; i += 1) {
+        headerRun = queueLiveRun(allItems[i], agentName);
+        if (headerRun) break;
+      }
+    }
     const bodyId = "q-body-" + index;
     const listId = bodyId + "-list";
     const card = document.createElement("div");
@@ -1685,12 +2571,26 @@ function renderQueue(raw) {
 
     const counts = document.createElement("span");
     counts.className = "q-counts";
-    if (running) counts.append(qcount(running, "running", "running"));
-    counts.append(qcount(queued, queued ? "queued" : "zero", "queued"));
-    if (a.needs_input) counts.append(qcount(a.needs_input, "warn", "input"));
-    if (a.user_review) counts.append(qcount(a.user_review, "review", "review"));
-    if (a.dead) counts.append(qcount(a.dead, "bad", "dead"));
+    if (typeof queueStatusParts === "function") {
+      queueStatusParts(a).forEach(([cls, n]) => counts.append(qcount(n, cls, QCOUNT_LABEL[cls] || cls)));
+    } else {
+      // Tests extract renderQueue alone: degrade to the inline shape.
+      if (running) counts.append(qcount(running, "running", "running"));
+      counts.append(qcount(queued, queued ? "queued" : "zero", "queued"));
+      if (a.needs_input) counts.append(qcount(a.needs_input, "warn", "input"));
+      if (a.user_review) counts.append(qcount(a.user_review, "review", "review"));
+      if (a.user_answer) counts.append(qcount(a.user_answer, "answer", "answer"));
+      if (a.dead) counts.append(qcount(a.dead, "bad", "dead"));
+    }
     head.append(counts);
+    // Kept outside the q-toggle hit target so it stays clickable while
+    // collapsed and never expands the card. The turn tile sits directly right
+    // of the pause button, scaled to the button height.
+    if (headerRun) {
+      head.append(queueRunControl(headerRun, "q-head-ctl"));
+      const headerTile = liveTurnTile(headerRun);
+      if (headerTile) head.append(headerTile);
+    }
 
     // Reorder is drag on the card header, never on the item rows (those open
     // messages); the resulting order persists in queuePrefs.order.
@@ -1746,15 +2646,17 @@ function renderQueue(raw) {
         const t = document.createElement("span");
         t.className = "t";
         t.textContent = m.subject || m.id;
+        t.title = m.subject || m.id || "";
         const meta = document.createElement("span");
         meta.className = "q-meta";
         const stateKey = String(m.state || "queued");
-        const state = document.createElement("span");
-        state.className = "badge " + stateKey + (stateKey === "running" ? " q-running-badge" : "");
-        state.textContent = stateKey === "running" ? "Running" : stateKey;
-        if (stateKey === "running") {
-          state.title = "Running now — pinned above queued work";
-          state.setAttribute("aria-label", "Status: Running — pinned above queued work");
+        // Running is already shown by the row's side colour (li.q-running);
+        // only non-running states carry a text badge.
+        if (stateKey !== "running") {
+          const state = document.createElement("span");
+          state.className = "badge " + stateKey;
+          state.textContent = stateKey;
+          meta.append(state);
         }
         const chip = queuePriorityChip(m);
         if (chip.label) {
@@ -1768,19 +2670,72 @@ function renderQueue(raw) {
         }
         const when = document.createElement("span");
         stampAgo(when, m.created_at, " ago");
-        meta.append(state, when);
+        meta.append(when);
         if (m.project) {
           const proj = document.createElement("span");
           proj.textContent = m.project;
           meta.append(proj);
         }
-        // Review rows carry their one action inline; no textarea anywhere.
+        // Review and answer rows carry their one action inline; no textarea anywhere.
         if (m.state === "user_review") meta.append(reviewDoneButton(m.id));
-        if (state.queueDefer) {
-          const defer = queueDeferControl(m);
-          if (defer) meta.append(defer);
+        if (m.state === "user_answer" && m.id) meta.append(answerDoneButton(m.id));
+        const deferredBadge = queueDeferredBadge(m);
+        if (deferredBadge) meta.append(deferredBadge);
+        if (m.state === "queued" && m.editable === true) {
+          const edit = document.createElement("button");
+          edit.type = "button";
+          edit.className = "q-edit";
+          edit.textContent = "View / edit";
+          edit.title = "View and edit this queued message before it starts";
+          edit.setAttribute("aria-label",
+            "View or edit queued message: " + (m.subject || m.id));
+          edit.onclick = (ev) => {
+            ev.stopPropagation();
+            openMessageEdit(m.id);
+          };
+          meta.append(edit);
         }
         li.append(t, meta);
+        if (stateKey === "queued" && m.id) {
+          // Iconified top-right cancel for unstarted queued work only; the
+          // click never opens the message.
+          li.className += " q-cancellable";
+          const cancel = document.createElement("button");
+          cancel.type = "button";
+          cancel.className = "q-cancel";
+          cancel.title = "Cancel queued task";
+          cancel.setAttribute("aria-label", "Cancel queued task");
+          cancel.setAttribute("data-msg-id", m.id);
+          cancel.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+          cancel.onclick = (ev) => {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            if (cancel.disabled) return;
+            cancel.disabled = true;
+            post("/api/messages/" + encodeURIComponent(m.id) + "/cancel",
+              { reason: "cancelled from panel", reason_code: "operator" })
+              .then(() => { if (typeof loadQueue === "function") loadQueue(); loadOverview(); })
+              .catch((err) => {
+                cancel.disabled = false;
+                cancel.title = "Could not cancel: " + String((err && err.message) || err);
+              });
+          };
+          li.append(cancel);
+        }
+        const liveRun = queueLiveRun(m, agentName);
+        if (liveRun) {
+          // Running rows get the Active panel's pause/resume control at the
+          // right edge; stopPropagation keeps the row's open click out of it.
+          li.className += " q-pausable";
+          if (liveRun.paused && (" " + li.className + " ").indexOf(" q-paused ") < 0) {
+            li.className += " q-paused";
+          }
+          const ctls = document.createElement("span");
+          ctls.className = "q-row-ctls";
+          ctls.append(queueRunControl(liveRun, "q-pause-ctl"));
+          const turnTile = liveTurnTile(liveRun);
+          if (turnTile) ctls.append(turnTile);
+          li.append(ctls);
+        }
         li.onclick = () => openMessage(m.id, { trigger: li });
         list.append(li);
       });
@@ -1803,16 +2758,371 @@ function renderQueue(raw) {
   });
 }
 
+// A queue row is a live run when the supervisor still owns it: executing
+// (state running) or paused mid-run (state paused / paused flag). /api/queue
+// carries run_id and paused on the row; the overview's live Active list fills
+// in pausing/paused when the row predates the pause request.
+function queueLiveRun(m, agentName) {
+  if (!m || typeof m !== "object") return null;
+  const stateKey = String(m.state || "queued");
+  if (stateKey !== "running" && stateKey !== "paused" && m.paused !== true) return null;
+  const active = state && state.overview && Array.isArray(state.overview.active)
+    ? state.overview.active : [];
+  const ov = active.find((r) => r && (
+    (m.run_id && (r.run_id === m.run_id || r.id === m.run_id)) ||
+    (m.id && r.message_id === m.id) ||
+    (!m.id && !m.run_id && agentName && r.agent === agentName)
+  )) || null;
+  const runId = m.run_id || (ov && (ov.run_id || ov.id)) || "";
+  if (!runId) return null;
+  const paused = m.paused === true || stateKey === "paused" ||
+    !!(ov && (ov.paused === true || ov.status === "paused"));
+  // /api/queue rows carry no turn fields; the overview's live Active row (when
+  // matched above) supplies main turns and the configured limit. Row fields win
+  // when a payload carries them directly.
+  const turns = m.turns !== undefined ? m.turns : (ov ? ov.turns : undefined);
+  const turnLimit = m.turn_limit !== undefined ? m.turn_limit
+    : (m.turnLimit !== undefined ? m.turnLimit
+      : (ov ? (ov.turn_limit !== undefined ? ov.turn_limit : ov.turnLimit) : undefined));
+  return {
+    run_id: String(runId),
+    paused: paused,
+    pausing: m.pausing === true || !!(ov && ov.pausing === true),
+    turns: turns,
+    turn_limit: turnLimit,
+  };
+}
+
+// Compact turn-budget tile for live runs beside the pause button (Active and
+// Queue rows/headers). Reuses the Following tile's continuous ramp model and
+// the shared border/tint/fill CSS at pause-button height; a separate element
+// outside the pause and open-run click targets.
+function liveTurnTile(run) {
+  if (typeof followTurnTileModel !== "function") return null;
+  const model = followTurnTileModel(run);
+  if (!model.turnText) return null;
+  const neutral = model.turnColor === "neutral";
+  const fill = model.turnFillPct == null ? 0 : model.turnFillPct;
+  const tile = document.createElement("span");
+  tile.className = "turn-tile" + (neutral ? " neutral" : "");
+  tile.textContent = model.turnText;
+  tile.setAttribute("role", "img");
+  tile.setAttribute("title", model.turnTooltip || "");
+  tile.setAttribute("aria-label", model.turnAria || "");
+  tile.setAttribute("data-fill", String(fill));
+  if (tile.style && tile.style.setProperty) {
+    tile.style.setProperty("--rp-turn-fill", fill + "%");
+    tile.style.setProperty("--rp-turn-color", neutral ? "var(--dim)" : model.turnColor);
+  }
+  tile.onclick = (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); };
+  return tile;
+}
+
+// Iconified pause/resume for queue rows and collapsed headers. Mirrors the
+// Active panel's .active-ctl: same SVG/labels/disabled-while-pausing state,
+// POSTs /api/runs/<run_id>/pause|resume, and never opens the run.
+function queueRunControl(run, extraClass) {
+  const paused = run.paused === true;
+  const pausing = run.pausing === true;
+  const ctl = document.createElement("button");
+  ctl.type = "button";
+  ctl.className = "active-ctl " + (extraClass ? extraClass + " " : "") +
+    (paused ? "play" : "pause");
+  const label = paused ? "Resume run" : (pausing ? "Pausing…" : "Pause run");
+  ctl.title = label;
+  ctl.setAttribute("aria-label", label);
+  ctl.disabled = !paused && pausing;
+  ctl.innerHTML = paused
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M7 5.2v13.6L19 12z"/></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6.5" y="5" width="3.6" height="14" rx="1"/><rect x="13.9" y="5" width="3.6" height="14" rx="1"/></svg>';
+  ctl.onclick = (ev) => {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    if (ctl.disabled) return;
+    ctl.disabled = true;
+    post("/api/runs/" + encodeURIComponent(run.run_id) + (paused ? "/resume" : "/pause"), {})
+      .then(() => { loadOverview(); if (typeof loadQueue === "function") loadQueue(); })
+      .catch((err) => {
+        ctl.disabled = false;
+        const message = String((err && err.message) || err);
+        if (typeof alert === "function") alert(message);
+        else ctl.title = "Could not update run: " + message;
+      });
+  };
+  return ctl;
+}
+
+let queueLoading = false;
 async function loadQueue() {
+  if (queueLoading) return;
+  queueLoading = true;
   try {
-    renderQueue(await api("/api/queue?limit=100"));
-  } catch (err) {
-    // Endpoint absent (older supervisor) or errored: derive from overview.
-    if (state.overview) renderQueue(queueFromOverview(state.overview));
-    else {
-      $("#queue-total").textContent = "queue unavailable";
-      document.title = "Agent Supervisor";
+    try {
+      renderQueue(await api("/api/queue?limit=100"));
+    } catch (err) {
+      // Endpoint absent (older supervisor) or errored: derive from overview.
+      if (state.overview) renderQueue(queueFromOverview(state.overview));
+      else {
+        $("#queue-total").textContent = "queue unavailable";
+        document.title = "Agent Supervisor";
+      }
     }
+    if (typeof loadAnswers === "function") loadAnswers();
+  } finally {
+    queueLoading = false;
   }
 }
 
+// --8<-- inbox-slice:pure
+// /api/overview only carries the newest 150 messages, so it is the right source
+// for the all-on inbox and the wrong one for a narrowed status filter: the chip
+// total comes from an all-history GROUP BY, while the rows would come from that
+// 150-row slice (Queued 13 but 4 rows). The read-only /api/messages route
+// already takes state=, category= and limit=, so a narrowed filter reads its
+// own set and the two agree.
+function inboxStatusesNarrowed(statuses) {
+  return anyStatusOn(statuses) && !statusesAtDefault(statuses);
+}
+// The default active filter (and all categories) can reuse the active-only
+// overview slice; any other selection or hidden category reads /api/messages.
+function inboxUsesFetched(statuses, categories) {
+  if (!anyStatusOn(statuses)) return false;
+  if (!statusesAtDefault(statuses)) return true;
+  return !allCategoriesOn(categories);
+}
+function inboxFetchStates(statuses) {
+  const out = [];
+  STATUS_FILTERS.forEach(([key]) => {
+    if (!statusOn(statuses, key)) return;
+    STATUS_STATES[key].forEach((state) => {
+      if (!out.includes(state)) out.push(state);
+    });
+  });
+  return out;
+}
+// SQL `category IN (...)` cannot match a NULL category, which the client reads
+// as "other". Send the category param only while "other" is hidden (those rows
+// are hidden anyway) and keep the client filter authoritative otherwise, so a
+// narrowed status filter never drops NULL-category rows from view.
+function inboxFetchCategories(categories) {
+  if (categoryOn(categories, "other")) return [];
+  return INBOX_CATS.filter((key) => categoryOn(categories, key));
+}
+function inboxQuery(statuses, categories, cap) {
+  if (!inboxUsesFetched(statuses, categories)) return "";
+  const parts = [];
+  const states = inboxFetchStates(statuses);
+  if (states.length) parts.push("state=" + encodeURIComponent(states.join(",")));
+  const cats = inboxFetchCategories(categories);
+  if (cats.length) parts.push("category=" + encodeURIComponent(cats.join(",")));
+  parts.push("limit=" + String(Math.max(1, Number(cap) || INBOX_CAP)));
+  return "/api/messages?" + parts.join("&");
+}
+// The list source: the overview slice for the all-on view, the fetched set for
+// a narrowed one. Keeping this in one helper is what makes the two paths
+// testable without a DOM.
+function inboxSource(overviewMessages, statuses, fetched, categories) {
+  if (inboxUsesFetched(statuses, categories)) {
+    return Array.isArray(fetched) ? fetched : [];
+  }
+  return Array.isArray(overviewMessages) ? overviewMessages : [];
+}
+// How many rows match the active status and category filters: the same
+// all-history GROUP BY that feeds the chips, summed over the visible axes.
+function inboxMatchTotal(categories, statuses, catFilters) {
+  return (Array.isArray(categories) ? categories : []).reduce((total, row) => {
+    const key = statusKey(row && row.state);
+    if (!key || !statusOn(statuses, key)) return total;
+    if (!categoryOn(catFilters, row.category)) return total;
+    return total + (Number(row.n) || 0);
+  }, 0);
+}
+// The cap is never silent: a narrowed filter that matched more rows than it
+// can show says so instead of looking complete.
+function inboxSliceNote(inbox, shown) {
+  if (!inbox || !inbox.rows) return "";
+  if (inbox.error && !inbox.rows.length) return "could not load matching messages";
+  if (inbox.total > shown) return "showing " + shown + " of " + inbox.total + " matching";
+  if (inbox.error) return "could not refresh — showing the last loaded list";
+  return "";
+}
+// --8<-- end inbox-slice:pure
+
+// ---- queued message view/edit before dispatch ----------------------------
+// Only a queued panel/human-origin message (server `editable`) can be edited;
+// the server re-checks state and provenance inside its transaction so a race
+// with the supervisor claim fails cleanly with 409.
+// --8<-- message-edit:pure
+function messageEditEligible(item) {
+  return !!(item && item.id && item.state === "queued" && item.editable === true);
+}
+function messageEditPayload(subject, body) {
+  let clean = String(subject == null ? "" : subject).trim();
+  if (!clean) return { ok: false, error: "Subject is required." };
+  clean = clean.replace(/[\r\n]+/g, " ");
+  if (clean.length > 200) {
+    return { ok: false, error: "Subject must be 200 characters or fewer." };
+  }
+  const text = String(body == null ? "" : body);
+  if (text.length > 100000) {
+    return { ok: false, error: "Body must be 100000 characters or fewer." };
+  }
+  return { ok: true, body: { subject: clean, body: text } };
+}
+// --8<-- end message-edit:pure
+let msgEditId = null;
+let msgEditReturn = null;
+let msgEditBusy = false;
+let msgEditToastTimer = null;
+
+function msgEditEls() {
+  return {
+    modal: $("#msg-edit"), subject: $("#msg-edit-subject"), body: $("#msg-edit-body"),
+    loading: $("#msg-edit-loading"), error: $("#msg-edit-error"),
+    save: $("#msg-edit-save"), cancel: $("#msg-edit-cancel")
+  };
+}
+function msgEditSetError(message) {
+  const p = msgEditEls();
+  if (!p.error) return;
+  p.error.textContent = message || "";
+  p.error.hidden = !message;
+}
+function msgEditSetBusy(busy, label) {
+  msgEditBusy = !!busy;
+  const p = msgEditEls();
+  if (p.save) {
+    p.save.disabled = msgEditBusy || !msgEditId;
+    p.save.textContent = msgEditBusy && label ? label : "Save";
+  }
+  if (p.subject) p.subject.disabled = msgEditBusy;
+  if (p.body) p.body.disabled = msgEditBusy;
+}
+function msgEditToast(text) {
+  const el = $("#msg-edit-toast");
+  if (!el) return;
+  el.textContent = String(text || "");
+  el.classList.add("show");
+  clearTimeout(msgEditToastTimer);
+  msgEditToastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+function closeMessageEdit() {
+  const p = msgEditEls();
+  if (!p.modal || p.modal.hidden) return;
+  p.modal.hidden = true;
+  msgEditId = null;
+  msgEditBusy = false;
+  msgEditSetError("");
+  if (p.loading) p.loading.hidden = true;
+  const back = msgEditReturn;
+  msgEditReturn = null;
+  if (back && typeof back.focus === "function" && document.contains(back)) back.focus();
+}
+async function openMessageEdit(id) {
+  const p = msgEditEls();
+  if (!p.modal || !id) return;
+  msgEditReturn = document.activeElement;
+  msgEditId = String(id);
+  msgEditSetError("");
+  if (p.subject) p.subject.value = "";
+  if (p.body) p.body.value = "";
+  if (p.loading) p.loading.hidden = false;
+  p.modal.hidden = false;
+  msgEditSetBusy(false);
+  if (p.subject) p.subject.disabled = true;
+  if (p.body) p.body.disabled = true;
+  if (p.save) { p.save.disabled = true; p.save.textContent = "Save"; }
+  if (p.cancel) p.cancel.focus();
+  try {
+    const res = await fetch("/api/messages/" + encodeURIComponent(msgEditId),
+                            { headers: headers() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("Could not load message (" + res.status + ")"));
+    if (msgEditId !== String(id)) return;
+    const m = data.message || {};
+    if (m.state !== "queued" || m.editable === false) {
+      throw new Error("This message is no longer an editable queued message.");
+    }
+    if (p.subject) p.subject.value = String(m.subject == null ? "" : m.subject);
+    if (p.body) p.body.value = String(m.body == null ? "" : m.body);
+    if (p.loading) p.loading.hidden = true;
+    if (p.subject) p.subject.disabled = false;
+    if (p.body) p.body.disabled = false;
+    if (p.save) { p.save.disabled = false; p.save.textContent = "Save"; }
+    if (p.subject) p.subject.focus();
+  } catch (err) {
+    if (msgEditId !== String(id)) return;
+    if (p.loading) p.loading.hidden = true;
+    msgEditSetError(String((err && err.message) || err || "Could not load message"));
+    if (p.cancel) p.cancel.focus();
+  }
+}
+async function saveMessageEdit() {
+  if (msgEditBusy || !msgEditId) return;
+  const p = msgEditEls();
+  const model = messageEditPayload(
+    p.subject ? p.subject.value : "", p.body ? p.body.value : "");
+  if (!model.ok) {
+    msgEditSetError(model.error);
+    if (p.subject) p.subject.focus();
+    return;
+  }
+  const id = msgEditId;
+  msgEditSetError("");
+  msgEditSetBusy(true, "Saving…");
+  try {
+    const res = await fetch("/api/messages/" + encodeURIComponent(id), {
+      method: "PUT",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify(model.body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("Save failed (" + res.status + ")"));
+    if (msgEditId === id) closeMessageEdit();
+    msgEditToast("Message updated");
+    if (typeof loadQueue === "function") loadQueue().catch(() => {});
+    if (typeof loadOverview === "function") loadOverview();
+    if (typeof msRefresh === "function" && typeof msDrive !== "undefined" && msDrive.on) {
+      msRefresh(true);
+    }
+  } catch (err) {
+    msgEditSetError(String((err && err.message) || err || "Save failed"));
+    msgEditSetBusy(false);
+  }
+}
+function msgEditKeydown(ev) {
+  const p = msgEditEls();
+  if (!p.modal || p.modal.hidden) return;
+  if (ev.key === "Escape") { ev.preventDefault(); closeMessageEdit(); return; }
+  if (ev.key !== "Tab") return;
+  const focusables = Array.prototype.slice.call(p.modal.querySelectorAll(
+    "button:not([hidden]):not([disabled]), input:not([hidden]):not([disabled])," +
+    " textarea:not([hidden]):not([disabled])"));
+  if (!focusables.length) return;
+  const idx = focusables.indexOf(document.activeElement);
+  if (ev.shiftKey && idx <= 0) {
+    ev.preventDefault();
+    focusables[focusables.length - 1].focus();
+  } else if (!ev.shiftKey && idx >= focusables.length - 1) {
+    ev.preventDefault();
+    focusables[0].focus();
+  }
+}
+function initMessageEdit() {
+  const modal = $("#msg-edit");
+  if (!modal) return;
+  modal.addEventListener("keydown", msgEditKeydown);
+  const wire = (sel, fn) => {
+    const el = $(sel);
+    if (el) el.addEventListener("click", fn);
+  };
+  wire("#msg-edit-backdrop", () => closeMessageEdit());
+  wire("#msg-edit-cancel", () => closeMessageEdit());
+  wire("#msg-edit-save", () => saveMessageEdit());
+  const subject = $("#msg-edit-subject");
+  if (subject) {
+    subject.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); saveMessageEdit(); }
+    });
+  }
+}
+initMessageEdit();

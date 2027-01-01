@@ -1,193 +1,49 @@
-// ---- panel auto-refresh -----------------------------------------------
-// The live panels read the existing JSON endpoints instead of asking for a
-// reload. Artifacts are cheap and change a few seconds apart, so they poll;
-// metrics keep their one-read-per-minute throttle and are only forced when the
-// browser tab regains focus. One timer exists at a time: a tab/mode switch or
-// visibility change replaces it rather than stacking another.
-// --8<-- panel-refresh:pure
-const PANEL_POLL_MS = 5000;
-let panelPoller = null;
-let panelPollKey = "";
-
-// Panels that are actually on screen and may be polled right now. Hidden
-// browser tabs do no network work at all.
-function panelPollTargets() {
-  if (document.hidden) return [];
-  return ["artifacts", "metrics"].filter((id) => panelVisible(dock.hidden, id));
-}
-
-function refreshPanels(opts) {
-  const force = Boolean(opts && opts.force);
-  const targets = panelPollTargets();
-  if (targets.indexOf("artifacts") !== -1) loadArtifacts({ reset: true, silent: true });
-  if (targets.indexOf("metrics") !== -1) loadMetrics({ force: force });
-}
-
-function stopPanelPoller() {
-  if (panelPoller != null) { clearInterval(panelPoller); panelPoller = null; }
-}
-
-function startPanelPoller() {
-  stopPanelPoller();
-  panelPollKey = panelPollTargets().join(",");
-  if (!panelPollKey) return;
-  panelPoller = setInterval(refreshPanels, PANEL_POLL_MS);
-}
-
-// Call after any tab or mode change: only a different set of visible panels
-// restarts the timer, so ordinary renders do not reset the cadence.
-function syncPanelPoller() {
-  const key = panelPollTargets().join(",");
-  if (key === panelPollKey && (panelPoller != null || !key)) return;
-  if (!key) { panelPollKey = ""; stopPanelPoller(); return; }
-  startPanelPoller();
-}
-
-function initPanelRefresh() {
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { stopPanelPoller(); return; }
-    startPanelPoller();
-    refreshPanels({ force: true });
+// --8<-- follow-diff:dom
+function buildDiffSide(kind, label, lines) {
+  const col = followElement("div", "ev-diff-col ev-diff-col-" + kind);
+  col.appendChild(followElement("div", "ev-diff-col-head", label));
+  const body = followElement("div", "ev-diff-lines");
+  if (!lines.length) {
+    const empty = followElement("div", "ev-diff-line empty");
+    empty.appendChild(followElement("span", "ev-diff-gutter", ""));
+    empty.appendChild(followElement("span", "ev-diff-text", "(empty)"));
+    body.appendChild(empty);
+  }
+  lines.forEach((line) => {
+    const rowEl = followElement("div", "ev-diff-line " + (line.kind || "context"));
+    const gutter = followElement("span", "ev-diff-gutter",
+      line.no === "" || line.no == null ? "" : String(line.no));
+    if (gutter.setAttribute) gutter.setAttribute("aria-hidden", "true");
+    rowEl.appendChild(gutter);
+    rowEl.appendChild(followElement("span", "ev-diff-text", line.text));
+    body.appendChild(rowEl);
   });
-  window.addEventListener("focus", () => {
-    startPanelPoller();
-    refreshPanels({ force: true });
-  });
-  startPanelPoller();
+  col.appendChild(body);
+  return col;
 }
-// --8<-- end panel-refresh:pure
-
-// --8<-- follow-model-call:dom
-// In-flight model-call placeholder rows. A start registers a pending call and
-// renders a spinner; thinking events swap it for the thinking block, call-end
-// and next assistant/tool events remove it silently, and terminal run status
-// clears any leftover. Pairing is by turnId when present, else sequence.
-const followModelCalls = { runId: "", active: [], pending: null };
-
-function followCallTurnId(ev) {
-  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
-  const raw = d.turnId !== undefined ? d.turnId : (d.turn_id !== undefined ? d.turn_id : d.turn);
-  return raw == null ? "" : followCollapseSpace(raw);
-}
-
-function followCallKey(ev) {
-  const turnId = followCallTurnId(ev);
-  if (turnId) return "turn:" + turnId;
-  const seq = ev && ev.seq != null ? String(ev.seq) : "";
-  return seq ? "seq:" + seq : "anon";
-}
-
-function followModelCallsLive() {
-  const status = String(followActivity.status || "").trim().toLowerCase();
-  if (!status) return true;
-  return followStatusInfo(status).cls === "running";
-}
-
-function followDetachCallNode(node) {
-  if (!node) return;
-  const parent = node.parentNode;
-  if (parent && typeof parent.removeChild === "function") {
-    try { parent.removeChild(node); } catch (e) { /* already detached */ }
-  } else {
-    node.hidden = true;
+function buildDiffView(diff) {
+  const wrap = followElement("div", "ev-diff");
+  if (wrap.setAttribute) {
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", "Split diff: +" + diff.added + " -" + diff.removed);
   }
+  const cols = followElement("div", "ev-diff-cols");
+  cols.appendChild(buildDiffSide("old", "Original", diff.oldLines));
+  cols.appendChild(buildDiffSide("new", "New", diff.newLines));
+  wrap.appendChild(cols);
+  return wrap;
 }
+function buildDiffStat(diff) {
+  const stat = followElement("span", "ev-diff-stat");
+  stat.appendChild(followElement("span", "ev-diff-add", "+" + diff.added));
+  stat.appendChild(followElement("span", "ev-diff-del", "-" + diff.removed));
+  if (stat.setAttribute) {
+    stat.setAttribute("aria-label", diff.added + " lines added, " + diff.removed + " lines removed");
+  }
+  return stat;
+}
+// --8<-- end follow-diff:dom
 
-function followDropModelCalls(match) {
-  const kept = [];
-  (followModelCalls.active || []).forEach((entry) => {
-    if (!match || match(entry)) followDetachCallNode(entry.node);
-    else kept.push(entry);
-  });
-  followModelCalls.active = kept;
-}
-
-function followSyncModelCalls() {
-  const runId = String(followActivity.runId || "");
-  if (followModelCalls.runId !== runId) {
-    followModelCalls.runId = runId;
-    followModelCalls.active = [];
-    followModelCalls.pending = null;
-  }
-  if (!followModelCallsLive()) followDropModelCalls(null);
-}
-
-function followMatchModelCall(ev) {
-  const active = followModelCalls.active || [];
-  if (!active.length) return null;
-  const turnId = followCallTurnId(ev);
-  if (turnId) {
-    for (let i = active.length - 1; i >= 0; i--) {
-      if (active[i].turnId === turnId) return active[i];
-    }
-    return null;
-  }
-  return active[active.length - 1];
-}
-
-function followThinkingText(ev) {
-  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
-  const raw = d.content !== undefined ? d.content
-    : (d.text !== undefined ? d.text : d.thinking);
-  return String(raw == null ? "" : raw).trim();
-}
-
-function followNoteModelCall(ev) {
-  if (!ev || !ev.type) return;
-  const t = String(ev.type);
-  followSyncModelCalls();
-  if (t === "model.call_start") {
-    const key = followCallKey(ev);
-    if (!followModelCallsLive()) { followModelCalls.pending = null; return; }
-    followDropModelCalls((entry) => entry.key === key);
-    followModelCalls.pending = {
-      key: key,
-      turnId: followCallTurnId(ev),
-      seq: ev.seq != null ? ev.seq : null,
-    };
-    return;
-  }
-  followModelCalls.pending = null;
-  if (t === "assistant.reasoning" || t === "assistant.thought_delta" ||
-      t === "assistant.reasoning_delta") {
-    if (!followThinkingText(ev)) return;
-    const match = followMatchModelCall(ev);
-    if (match) followDropModelCalls((entry) => entry === match);
-    return;
-  }
-  if (t === "model.call_finished" || t === "model.call_failure") {
-    const match = followMatchModelCall(ev);
-    if (match) followDropModelCalls((entry) => entry === match);
-    return;
-  }
-  if (t === "model.call_final_result") {
-    followDropModelCalls(null);
-    return;
-  }
-  if (/^(assistant\.|tool\.)|^result$/.test(t)) followDropModelCalls(null);
-}
-
-function followModelCallStartNode(ev) {
-  const pending = followModelCalls.pending;
-  followModelCalls.pending = null;
-  if (!pending || pending.key !== followCallKey(ev)) return null;
-  const row = document.createElement("div");
-  row.className = "ev model-call running";
-  if (row.setAttribute) {
-    row.setAttribute("role", "status");
-    row.setAttribute("aria-live", "polite");
-    row.setAttribute("aria-label", "Waiting for model response");
-  }
-  const spinner = followElement("span", "ev-model-spinner");
-  if (spinner.setAttribute) spinner.setAttribute("aria-hidden", "true");
-  row.appendChild(spinner);
-  row.appendChild(followElement("span", "ev-model-label", "Waiting for model…"));
-  followModelCalls.active.push({
-    key: pending.key, turnId: pending.turnId, seq: pending.seq, node: row,
-  });
-  return row;
-}
-// --8<-- end follow-model-call:dom
 function eventNode(ev) {
   const t = ev.type;
   const d = ev.data || {};
@@ -246,6 +102,18 @@ function eventNode(ev) {
     if (badge) el.appendChild(badge);
     return el;
   }
+  if (t === "run.validating" || t === "run.repairing") {
+    el.className += " dim";
+    const repairErrors = Array.isArray(d.errors) ? d.errors : [];
+    el.appendChild(followElement("span", "k",
+      t === "run.validating" ? "validating" : "repairing"));
+    el.appendChild(followElement("span", "txt",
+      t === "run.validating"
+        ? String(d.phase || "result.json")
+        : String(repairErrors[0] || "result.json")));
+    if (badge) el.appendChild(badge);
+    return el;
+  }
   if (t === "result") {
     el.className += " result dim";
     const usage = d.usage || {};
@@ -262,11 +130,15 @@ function appendEvents(events) {
   let added = 0;
   (Array.isArray(events) ? events : []).forEach((ev) => {
     if (!ev) return;
-    if (typeof followNoteModelCall === "function") followNoteModelCall(ev);
-    noteFollowEvent(ev);
-    const node = eventNode(ev);
-    if (node) { box.appendChild(node); added++; }
-    state.lastSeq = Math.max(state.lastSeq, ev.seq);
+    // Isolate each event so one malformed record cannot drop the batch tail.
+    try {
+      if (typeof followNoteModelCall === "function") followNoteModelCall(ev);
+      noteFollowEvent(ev);
+      const node = eventNode(ev);
+      if (node) { box.appendChild(node); added++; }
+    } catch (err) { /* keep the batch draining */ }
+    const seq = Number(ev.seq);
+    if (Number.isFinite(seq)) state.lastSeq = Math.max(state.lastSeq, seq);
   });
   if (added && state.follow) {
     box.scrollTop = box.scrollHeight;
@@ -1076,9 +948,7 @@ function ensureLogsLoaded() {
   });
 }
 
-// Auto-follow: keep the transcript pinned to the newest output of the active
-// run. Scrolling up pauses it; returning to the bottom resumes it. There is no
-// on/off control: the Following panel's Console tab is where it is read.
+// Auto-follow pins the transcript to the newest output; scrolling up pauses.
 function setFollow(on) {
   state.follow = on;
   if (on) {
@@ -1121,7 +991,7 @@ async function loadEvents(runId) {
   // The events route pages at 1000 rows. Keep reading after the last seq so
   // a long or stopped run replays its history through the final event, not
   // only the first page.
-  const events = Array.isArray(data.events) ? data.events.slice() : [];
+  let events = Array.isArray(data.events) ? data.events.slice() : [];
   let after = 0;
   let pages = 1;
   const track = (ev) => {
@@ -1149,6 +1019,28 @@ async function loadEvents(runId) {
     if (after <= previous) break;
     page = next;
   }
+  // Retry/repair phases reuse a run_id with seq restarting at 0, so stored
+  // events can arrive with duplicate seqs or timestamps out of order. Keep
+  // the server's seq order, breaking duplicate seqs by ts and preserving
+  // original order on ties so neither duplicate row (e.g. the final assistant
+  // message) is dropped or reordered away.
+  const ordered = events.map((ev, index) => ({ ev: ev, index: index }));
+  const eventMs = (ev) => {
+    if (!ev) return 0;
+    const raw = ev.ts !== undefined ? ev.ts : ev.timestamp;
+    const parsed = Date.parse(String(raw == null ? "" : raw));
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  ordered.sort((a, b) => {
+    const sa = a.ev && a.ev.seq != null ? Number(a.ev.seq) : NaN;
+    const sb = b.ev && b.ev.seq != null ? Number(b.ev.seq) : NaN;
+    if (Number.isFinite(sa) && Number.isFinite(sb) && sa !== sb) return sa - sb;
+    if (Number.isFinite(sa) !== Number.isFinite(sb)) return Number.isFinite(sa) ? -1 : 1;
+    const ta = eventMs(a.ev), tb = eventMs(b.ev);
+    if (ta && tb && ta !== tb) return ta - tb;
+    return a.index - b.index;
+  });
+  events = ordered.map((item) => item.ev);
   data.events = events;
   $("#transcript").innerHTML = "";
   $("#transcript").classList.remove("empty");
@@ -1160,6 +1052,11 @@ async function loadEvents(runId) {
   if (!runInfo.timing && data.timing) runInfo.timing = data.timing;
   if (!runInfo.subject) runInfo.subject = followActiveSubject(state.overview, runId);
   beginFollowRun(runInfo);
+  // Seed the base before replaying rows so the first linkify pass resolves in
+  // context instead of re-scanning the transcript when openRun sets it again.
+  if (runInfo.link_base && typeof setFileLinkBaseOn === "function") {
+    setFileLinkBaseOn("#transcript", runInfo.link_base);
+  }
   appendEvents(data.events);
   // The run payload's server telemetry (turns/turn_id/usage/timing, PR
   // #1642/#1648) is authoritative over the event-folded estimate. GET
@@ -1174,10 +1071,15 @@ async function loadEvents(runId) {
     status: data.run && data.run.status,
     turns: data.run && data.run.turns,
     subagent_turns: data.run && data.run.subagent_turns,
+    turn_seed: data.run && data.run.turn_seed,
     turn_id: data.run && data.run.turn_id,
+    turn_limit: data.run && data.run.turn_limit != null ? data.run.turn_limit
+      : (data.run && data.run.turnLimit != null ? data.run.turnLimit
+         : followActiveLimit(state.overview, runId)),
     usage: usage && typeof usage === "object" ? usage : null,
     timing: data.timing || (data.run && data.run.timing) || null,
   });
+  followCloseTerminalTranscript(data.run, data.events);
   // Carry the batch to the run detail panel so failure classes come from the
   // same read instead of a second request.
   return Object.assign({}, data.run, {
@@ -1185,8 +1087,123 @@ async function loadEvents(runId) {
   });
 }
 
+function followTerminalRunStatus(run) {
+  const status = String(run && run.status != null ? run.status : "").trim().toLowerCase();
+  if (!status) return "";
+  if (status === "dead") return status;
+  return typeof followTerminalStatus === "function" && followTerminalStatus(status)
+    ? status : "";
+}
+
+function followTerminalRowNode(run) {
+  const info = run && typeof run === "object" ? run : {};
+  const status = followTerminalRunStatus(info);
+  if (!status) return null;
+  const done = status === "completed" || status === "done";
+  const cause = String((info.stop_cause !== undefined ? info.stop_cause : info.stopCause) || "").trim().toLowerCase();
+  const restarted = status === "restarted" || cause === "restart";
+  const label = done ? "done" : (restarted ? "restarted"
+    : (typeof followStatusInfo === "function" ? followStatusInfo(status).label : status));
+  const bits = [label || status];
+  const exit = info.exit_code !== undefined ? info.exit_code : info.exitCode;
+  if (exit !== undefined && exit !== null && exit !== "") bits.push("exit " + exit);
+  const err = info.error == null ? "" : String(info.error).trim();
+  if (!done && !restarted && status !== "cancelled" && status !== "canceled") {
+    const klass = typeof runFailureClass === "function" ? runFailureClass(err) : "";
+    if (klass && klass !== "unknown") bits.push(klass);
+  }
+  if (restarted && err) bits.push(err);
+  const result = info.result && typeof info.result === "object" ? info.result : null;
+  const summary = result && result.summary != null
+    ? String(result.summary).replace(/\s+/g, " ").trim() : "";
+  const row = document.createElement("div");
+  row.className = "ev result dim run-terminal";
+  row.textContent = bits.join(" · ") +
+    (summary ? " · " + (summary.length > 400 ? summary.slice(0, 399) + "…" : summary) : "");
+  return row;
+}
+
+// Terminal runs always end on a result row: an existing result event that
+// closes the substantive transcript is left as today (trailing warning notices
+// do not hide it); otherwise append a closing row from the run record (status,
+// exit_code, failure class, result.summary).
+function followTranscriptClosed(box) {
+  const children = box.children || [];
+  for (let i = children.length - 1; i >= 0; i--) {
+    const cls = children[i] && children[i].className ? String(children[i].className) : "";
+    if (!cls || /\bwarn\b/.test(cls)) continue;
+    return /\bresult\b/.test(cls) && !/\brunning\b/.test(cls);
+  }
+  return false;
+}
+
+function followCloseTerminalTranscript(run, events) {
+  if (!followTerminalRunStatus(run)) return null;
+  const box = $("#transcript");
+  if (!box) return null;
+  if (followTranscriptClosed(box)) return null;
+  const row = followTerminalRowNode(run);
+  if (!row) return null;
+  box.appendChild(row);
+  if (state.follow && box.scrollTop !== undefined) box.scrollTop = box.scrollHeight;
+  return row;
+}
+
+const FOLLOW_STREAM_RETRY_MS = 1000;
+const FOLLOW_STREAM_RETRY_MAX_MS = 15000;
+
 function stopStream() {
   if (state.es) { state.es.close(); state.es = null; }
+  if (state.streamRetryTimer != null) { clearTimeout(state.streamRetryTimer); state.streamRetryTimer = null; }
+  state.streamRetryMs = 0;
+  state.streamToken = (state.streamToken || 0) + 1;
+}
+
+// /api/runs/<id> wraps the run as { run: {...} }; a SSE usage frame is the run.
+function followStreamRun(data) {
+  if (!data || typeof data !== "object") return null;
+  if (data.run && typeof data.run === "object" && data.run.status != null) return data.run;
+  return data;
+}
+
+function followStreamStatus(payload) {
+  return payload && payload.status != null ? String(payload.status).trim().toLowerCase() : "";
+}
+
+// A closed/failed stream is not a stopped run: a terminal status finalizes; otherwise resync.
+function resyncFollowStream() {
+  const runId = state.runId;
+  if (!runId) return Promise.resolve(null);
+  const token = state.streamToken || 0;
+  return api("/api/runs/" + runId + "/events?after=" +
+    encodeURIComponent(String(state.lastSeq))).then((data) => {
+    if (token !== (state.streamToken || 0) || state.runId !== runId) return null;
+    if (data && Array.isArray(data.events) && data.events.length) appendEvents(data.events);
+    const payload = followStreamRun(data);
+    const status = followStreamStatus(payload);
+    if (status && followTerminalStatus(status)) {
+      applyFollowTelemetry(Object.assign({ run_id: runId, status: status },
+        payload && (payload.ended_at != null || payload.endedAt != null) ? payload : {}));
+      stopStream();
+      finishFollowStream();
+      followCloseTerminalTranscript(payload, data && data.events);
+    }
+    return data;
+  });
+}
+
+function scheduleFollowReconnect(runId) {
+  if (!runId || state.runId !== runId || state.streamRetryTimer != null) return;
+  const delay = state.streamRetryMs
+    ? Math.min(state.streamRetryMs * 2, FOLLOW_STREAM_RETRY_MAX_MS) : FOLLOW_STREAM_RETRY_MS;
+  state.streamRetryMs = delay;
+  state.streamRetryTimer = setTimeout(() => {
+    state.streamRetryTimer = null;
+    if (state.runId !== runId) return;
+    resyncFollowStream().catch(() => {}).then(() => {
+      if (state.runId === runId && !followActivity.terminal) startStream(runId);
+    });
+  }, delay);
 }
 
 function startStream(runId) {
@@ -1195,28 +1212,39 @@ function startStream(runId) {
   if (TOKEN) params.set("token", TOKEN);
   const es = new EventSource("/api/runs/" + runId + "/stream?" + params.toString());
   state.es = es;
+  const mine = () => state.es === es && state.runId === runId;
   es.onmessage = (msg) => {
-    try {
-      const batch = JSON.parse(msg.data);
-      appendEvents(batch);
-    } catch (err) { /* ignore malformed frame */ }
+    if (!mine()) return;
+    let batch;
+    try { batch = JSON.parse(msg.data); } catch (err) { return; }
+    if (!Array.isArray(batch)) return;
+    state.streamRetryMs = 0;
+    appendEvents(batch);
   };
-  // Server telemetry (PR #1642): a named `usage` frame carries the live
-  // turns/turn_id/usage snapshot; default onmessage event batches stay as is.
+  // Named `usage` frames (PR #1642) update telemetry live.
   es.addEventListener("usage", (msg) => {
-    try {
-      applyFollowTelemetry(JSON.parse(msg.data));
-    } catch (err) { /* ignore malformed frame */ }
+    if (!mine()) return;
+    let frame;
+    try { frame = JSON.parse(msg.data); } catch (err) { return; }
+    const payload = followStreamRun(frame);
+    if (payload) applyFollowTelemetry(payload);
   });
   es.addEventListener("end", () => {
+    if (!mine()) return;
     stopStream();
-    finishFollowStream();
-    // Refresh the lists and badges only. Re-opening the message here (or
-    // following the newest run) rebuilt the answer form and switched the
-    // transcript mid-typing, so neither happens any more.
+    // Refresh lists/badges only; never reopen a message or steal the run.
     loadOverview();
+    // End at the deadline or a non-running snapshot is not a terminal run.
+    if (followActivity.terminal) { finishFollowStream(); return; }
+    resyncFollowStream().then(() => {
+      if (state.runId === runId && !followActivity.terminal) startStream(runId);
+    }).catch(() => { scheduleFollowReconnect(runId); });
   });
-  es.onerror = () => { stopStream(); finishFollowStream(); };
+  es.onerror = () => {
+    if (!mine()) return;
+    stopStream();
+    scheduleFollowReconnect(runId);
+  };
 }
 
 async function openMessage(id, opts) {
@@ -1231,8 +1259,7 @@ async function openMessage(id, opts) {
   // decision 2026-11-27, msg_17957540732581eb847).
   if (typeof rememberRespondMessage === "function") rememberRespondMessage(m);
 
-  const actions = $("#d-actions");
-  if (actions) actions.innerHTML = "";
+  const actions = $("#d-actions"); if (actions) actions.innerHTML = "";
   if (actions && ["dead", "failed", "needs_input"].includes(m.state)) {
     const retry = document.createElement("button");
     retry.textContent = "Retry";
@@ -1256,6 +1283,7 @@ async function openMessage(id, opts) {
   if (actions && m.state === "user_review") {
     actions.appendChild(detailReviewDoneButton(m.id));
   }
+  if (actions && m.state === "user_answer") actions.appendChild(detailAnswerDoneButton(m.id));
 
   const latest = data.runs[data.runs.length - 1];
   // Opening a message from the inbox is a click, so showing its newest run is
@@ -1267,8 +1295,10 @@ async function openMessage(id, opts) {
     renderRunFailure(null, []);
     clearFollowActivity();
     $("#transcript").className = "empty";
+    setFileLinkBaseOn("#transcript", (m && m.link_base) || "");
     $("#transcript").textContent = "no runs yet";
   }
+  renderPreviousRuns(data.runs, latest && !keepRun ? latest.id : state.runId);
   renderOverview();
 }
 
@@ -1399,9 +1429,11 @@ function toolFailurePairs(events) {
   return pairs;
 }
 // A completed run has no failure to show, even if an earlier tool call failed
-// and the run recovered; only a failed run paints the failure strip.
+// and the run recovered; a restart-interrupted run is not a failure either.
 function runFailureModel(run, events) {
-  if (!run || run.status !== "failed") return null;
+  const cause = run && (run.stop_cause !== undefined ? run.stop_cause : run.stopCause);
+  if (!run || run.status !== "failed" ||
+      String(cause || "").trim().toLowerCase() === "restart") return null;
   const text = run.error == null ? "" : String(run.error);
   return {
     failureClass: runFailureClass(text),
@@ -1452,18 +1484,32 @@ async function openRun(runId, opts) {
   }
   renderRunFailure(run, run.events);
   const m = await api("/api/messages/" + run.message_id);
-  state.messageId = run.message_id;
+  if (!run.link_base && m && m.message) run.link_base = m.message.link_base || "";
+  setFileLinkBaseOn("#transcript", run.link_base || "");
+  renderPreviousRuns(m.runs, run.id); state.messageId = run.message_id;
   if (typeof rememberRespondMessage === "function") rememberRespondMessage(m.message);
   if (followActivity.runId === String(run.id)) setFollowSubject(m.message.subject);
-  const actions = $("#d-actions");
-  if (actions) actions.innerHTML = "";
-  if (actions && run.status === "running") {
-    const kill = document.createElement("button");
-    kill.className = "danger";
-    kill.textContent = "Cancel run";
-    kill.onclick = async () => { await post("/api/runs/" + run.id + "/cancel", {}); loadOverview(); };
-    actions.appendChild(kill);
-    if (run.mode === "acp") {
+  const actions = $("#d-actions"); if (actions) actions.innerHTML = "";
+  const paused = run.paused === true || run.status === "paused";
+  if (actions && (run.status === "running" || paused)) {
+    const toggle = document.createElement("button");
+    toggle.textContent = paused ? "Resume" : (run.pausing ? "Pausing…" : "Pause");
+    toggle.title = paused ? "Requeue this paused task; it resumes the same session" : "Pause this run; resume later from Active";
+    toggle.disabled = !paused && !!run.pausing;
+    toggle.onclick = async () => {
+      await post("/api/runs/" + run.id + (paused ? "/resume" : "/pause"), {});
+      loadOverview();
+      openRun(run.id);
+    };
+    actions.appendChild(toggle);
+    if (!paused) {
+      const kill = document.createElement("button");
+      kill.className = "danger";
+      kill.textContent = "Cancel run";
+      kill.onclick = async () => { await post("/api/runs/" + run.id + "/cancel", {}); loadOverview(); };
+      actions.appendChild(kill);
+    }
+    if (!paused && run.mode === "acp") {
       const steer = document.createElement("form");
       steer.className = "row";
       const input = document.createElement("input");
@@ -1495,142 +1541,38 @@ async function openRun(runId, opts) {
   if (actions && m.message.state === "user_review") {
     actions.appendChild(detailReviewDoneButton(m.message.id));
   }
+  if (actions && m.message.state === "user_answer") actions.appendChild(detailAnswerDoneButton(m.message.id));
   rememberSelection();
   renderOverview();
 }
 
-// ---- Projects: read-only markdown browser -------------------------------
-// Two steps: pick a project, then a doc. The server resolves the path inside
-// the registered checkout and returns escaped HTML (or plain text when a doc
-// is too large or not valid UTF-8). Nothing here writes to disk.
-let pbProjects = null;
-let pbToken = 0;
-function pbStatus(text, bad) {
-  const box = $("#pb-status");
-  if (!box) return;
-  box.textContent = text || "";
-  box.classList.toggle("bad", !!bad);
-  box.classList.toggle("dim", !bad);
+function previousRunsModel(runs, currentRunId) {
+  const current = currentRunId == null ? "" : String(currentRunId);
+  return (Array.isArray(runs) ? runs : []).filter((r) =>
+    r && r.id != null && String(r.id) !== current)
+    .sort((a, b) => String(b.started_at || "").localeCompare(String(a.started_at || "")));
 }
-function pbClearDoc() {
-  const body = $("#pb-doc-body");
-  if (!body) return;
-  body.className = "markdown";
-  body.innerHTML = "";
-}
-function pbOption(value, label, disabled) {
-  const opt = document.createElement("option");
-  opt.value = value;
-  opt.textContent = label;
-  opt.disabled = !!disabled;
-  return opt;
-}
-function pbFillDocs(slug) {
-  if (typeof updateProjectDashControl === "function") updateProjectDashControl(slug);
-  const docSel = $("#pb-doc");
-  const project = (pbProjects || []).find((p) => p.slug === slug);
-  docSel.innerHTML = "";
-  pbClearDoc();
-  pbToken += 1;
-  if (!project || !project.exists) {
-    docSel.disabled = true;
-    pbStatus("checkout not available for " + slug, true);
-    return;
-  }
-  if (!project.docs || !project.docs.length) {
-    docSel.disabled = true;
-    pbStatus("no markdown docs found in " + slug, true);
-    return;
-  }
-  project.docs.forEach((path) => docSel.appendChild(pbOption(path, path)));
-  docSel.disabled = false;
-  const readme = project.docs.find((path) => /^readme\.md$/i.test(path));
-  docSel.value = readme || project.docs[0];
-  pbLoadDoc(slug, docSel.value);
-}
-async function pbLoadDoc(slug, path) {
-  const token = ++pbToken;
-  pbClearDoc();
-  pbStatus("loading " + path + "…");
-  try {
-    const data = await api(
-      "/api/project-doc?project=" + encodeURIComponent(slug) +
-      "&path=" + encodeURIComponent(path)
-    );
-    if (token !== pbToken) return;
-    const body = $("#pb-doc-body");
-    if (data.format === "text") {
-      body.classList.add("pb-text");
-      const pre = document.createElement("pre");
-      pre.className = "pb-text";
-      pre.textContent = data.content || "";
-      body.appendChild(pre);
-    } else {
-      // Server-rendered from escaped text only; doc HTML is never trusted raw.
-      body.innerHTML = data.html || "";
-    }
-    const meta = [data.path, data.bytes + " bytes"];
-    if (data.truncated) meta.push("truncated");
-    pbStatus(meta.join(" · "));
-  } catch (err) {
-    if (token !== pbToken) return;
-    pbClearDoc();
-    pbStatus("could not read " + path + ": " + String(err.message || err), true);
-  }
-}
-function renderProjectPicker() {
-  const picker = $("#pb-project");
-  picker.innerHTML = "";
-  if (!pbProjects || !pbProjects.length) {
-    pbClearDoc();
-    pbStatus("no projects configured", true);
-    $("#projects-count").textContent = "";
-    if (typeof updateProjectDashControl === "function") updateProjectDashControl("");
-    return;
-  }
-  pbProjects.forEach((project) => {
-    const label = project.slug +
-      (project.exists ? " (" + project.doc_count + " docs)" : " (missing)");
-    picker.appendChild(pbOption(project.slug, label, !project.exists));
+
+function renderPreviousRuns(runs, currentRunId) {
+  const box = $("#prev-runs"), listEl = $("#prev-runs-list"), summary = $("#prev-runs-summary");
+  if (!box || !listEl) return;
+  const previous = previousRunsModel(runs, currentRunId);
+  listEl.innerHTML = "";
+  box.hidden = !previous.length;
+  if (summary) summary.textContent = "Previous runs (" + previous.length + ")";
+  previous.forEach((r) => {
+    const row = document.createElement("button");
+    row.type = "button"; row.className = "prev-run"; row.title = "Open run " + r.id;
+    const st = followStatusInfo(r.status);
+    row.appendChild(followElement("span",
+      "badge " + (st.cls === "completed" ? "done" : (st.cls || "queued")), st.label));
+    row.appendChild(followElement("span", "prev-run-id", String(r.id)));
+    const meta = followElement("span", "prev-run-meta");
+    stampAgo(meta, r.started_at, " ago" + (r.exit_code == null ? "" : " · exit " + r.exit_code));
+    row.appendChild(meta);
+    row.onclick = () => { openRun(r.id).catch(() => {}); };
+    listEl.appendChild(row);
   });
-  $("#projects-count").textContent = pbProjects.length + " projects";
-  const first = pbProjects.find((project) => project.exists);
-  if (!first) {
-    pbClearDoc();
-    pbStatus("no project checkouts are available", true);
-    if (typeof updateProjectDashControl === "function") updateProjectDashControl("");
-    return;
-  }
-  picker.value = first.slug;
-  pbFillDocs(first.slug);
-}
-async function loadProjects(force) {
-  if (pbProjects && !force) return renderProjectPicker();
-  pbStatus("loading projects…");
-  try {
-    const data = await api("/api/projects");
-    pbProjects = Array.isArray(data.projects) ? data.projects : [];
-    renderProjectPicker();
-  } catch (err) {
-    pbProjects = null;
-    $("#pb-project").innerHTML = "";
-    $("#pb-doc").innerHTML = "";
-    pbClearDoc();
-    $("#projects-count").textContent = "";
-    pbStatus("could not load projects: " + String(err.message || err), true);
-    if (typeof updateProjectDashControl === "function") updateProjectDashControl("");
-  }
-}
-function initProjects() {
-  const picker = $("#pb-project");
-  const docSel = $("#pb-doc");
-  if (!picker || !docSel) return;
-  picker.addEventListener("change", () => pbFillDocs(picker.value));
-  docSel.addEventListener("change", () => {
-    if (picker.value && docSel.value) pbLoadDoc(picker.value, docSel.value);
-  });
-  $("#pb-refresh").addEventListener("click", () => loadProjects(true));
-  loadProjects();
 }
 
 $("#send").addEventListener("submit", async (ev) => {
@@ -1638,10 +1580,13 @@ $("#send").addEventListener("submit", async (ev) => {
   const form = new FormData(ev.target);
   const body = sendFormBody(Object.fromEntries(form.entries()), state.sendProjects || []);
   body.body = body.body || "";
+  const refs = sendRefsPayload(state.sendRefs || []);
+  if (refs) body.refs = refs;
   try {
     const res = await post("/api/messages", body);
     writeSendProject(body.project);
     ev.target.reset();
+    clearSendRefs();
     resetSendPriority(ev.target.querySelector("#send-priority"));
     resetSendProject(body.project);
     await loadOverview();
@@ -2088,7 +2033,8 @@ function prSetActive(slug) {
 
 function prPolling() {
   if (typeof document !== "undefined" && document.hidden) return false;
-  return panelVisible(dock.hidden, "prs");
+  return typeof panelOnScreen === "function"
+    ? panelOnScreen("prs") : panelVisible(dock.hidden, "prs");
 }
 // One timer at a time: becomes visible starts it and forces a read, hidden
 // stops it. A workspace or tab switch that leaves the panel visible keeps the
@@ -2595,7 +2541,7 @@ function initProviders() {
   box.addEventListener("click", providersClick);
   box.addEventListener("submit", providersSubmit);
   box.addEventListener("change", providersChange);
-  loadProviders();
+  if (typeof panelOnScreen !== "function" || panelOnScreen("providers")) loadProviders();
 }
 
 // --8<-- project-services:pure
@@ -2660,6 +2606,18 @@ function projectServicesStatus(service) {
 }
 function projectServicesKey(project, service) {
   return projectServicesSlug(project) + "/" + String((service && service.id) || "");
+}
+function projectServicesPort(service) {
+  if (!service || typeof service !== "object") return null;
+  const raw = service.port;
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : null;
+  }
+  if (typeof raw === "string" && /^\s*\d+\s*$/.test(raw)) {
+    const port = Number(raw);
+    return port >= 1 && port <= 65535 ? port : null;
+  }
+  return null;
 }
 function projectServicesError(data) {
   if (!data) return "request failed";
@@ -2740,11 +2698,17 @@ function projectServicesRender() {
         ? status : "unknown";
       const canAct = projectServicesCanAct(project, service);
       const serviceId = String(service.id || "");
+      const port = projectServicesPort(service);
       html += '<div class="ps-service" data-service="' + escHtml(key) + '">' +
         '<span class="ps-service-label">' + escHtml(service.label || service.id || "service") +
           "</span>" +
         '<span class="ps-service-unit">' + escHtml(service.unit || service.id || "") +
           "</span>" +
+        (port != null
+          ? '<span class="ps-port" title="Listening port ' + port + '">' +
+              '<span aria-hidden="true">:</span>' +
+              '<span class="ps-sr-only">port </span>' + port + "</span>"
+          : "") +
         '<span class="ps-pill ' + statusClass + '">' + escHtml(status) + "</span>" +
         (service.detail
           ? '<span class="ps-service-detail">' + escHtml(service.detail) + "</span>" : "");
@@ -2902,7 +2866,9 @@ function initProjectServices() {
     const view = state.projectServices;
     if (!view.data && !view.loading) loadProjectServices();
   });
-  loadProjectServices();
+  if (typeof panelOnScreen !== "function" || panelOnScreen("project-services")) {
+    loadProjectServices();
+  }
 }
 // --8<-- end project-services:pure
 

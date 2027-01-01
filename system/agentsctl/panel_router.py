@@ -10,9 +10,10 @@
 This router is the only place the flag is read. It adds no ``org.json`` key and
 does not delete the legacy ``static/index.html``: retirement stays with ops
 Track 4 D2 once this flag has been on for a week with the differential green
-and shadow done. ``/static/index.html`` itself remains the legacy raw-asset
-staleness probe until that retirement; the old panel is reachable only through
-the router's legacy branch.
+and shadow done. The legacy ``/static/index.html`` raw-asset route is served
+only in the off/rollback branch; with the flag ``on`` (live since
+2026-12-25T13:04:03Z) it returns 404, while legacy shadow/drift tooling still
+reads the file on disk until retirement.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ ASSETS = (
     "panel-views.js",
     "panel-send-project.js",
     "panel-notes-mobile.js",
+    "panel-routines.js",
+    "panel-links.js",
 )
 
 _OFF_VALUES = frozenset({"", "off", "false", "0", "no", "legacy", "old"})

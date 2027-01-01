@@ -100,9 +100,9 @@ def _schedule_headroom(schedule_id: str | None) -> dict | None:
         conn.row_factory = sqlite3.Row
         try:
             sys.path.insert(0, str(CODE_ROOT / "system"))
-            from agentsctl import metrics  # noqa: PLC0415 - only needed here
+            from agentsctl import metrics_shared  # noqa: PLC0415 - only needed here
 
-            result = metrics.budget_check(conn, schedule=schedule_id, max_tokens=cap, days=days)
+            result = metrics_shared.budget_check(conn, schedule=schedule_id, max_tokens=cap, days=days)
         finally:
             conn.close()
         return {

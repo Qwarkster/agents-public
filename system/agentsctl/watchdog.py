@@ -32,6 +32,7 @@ Environment:
 ``AGENTS_WATCHDOG_ROLLBACK_MAX_AGE_S``  only roll back a release activated this recently (21600)
 ``AGENTS_WATCHDOG_ROLLBACK_COOLDOWN_S`` one rollback per window (1800)
 ``AGENTS_WATCHDOG_GRACE_S``          wait this long after an action before judging again (120)
+``AGENTS_WATCHDOG_DOWN_ALERT_S``     alert when the supervisor stays down without a loop (600)
 """
 
 from __future__ import annotations
@@ -64,6 +65,11 @@ DEFAULT_TICK_MAX_S = 300
 DEFAULT_ROLLBACK_MAX_AGE_S = 6 * 60 * 60
 DEFAULT_ROLLBACK_COOLDOWN_S = 30 * 60
 DEFAULT_GRACE_S = 120.0
+# Dead-man's-switch: a supervisor that is down without crash-loop evidence (a
+# manual stop, OOM with no restarts, a failed unit under the burst threshold)
+# currently produces no alert. After this long without a fresh tick, escalate
+# directly over SMTP so it is noticed now, not at the next hourly update tick.
+DEFAULT_DOWN_ALERT_S = 600
 
 LOG_TAIL_BYTES = 512 * 1024
 
@@ -493,6 +499,8 @@ def check_and_remediate(
 
         if report["state"] != "crashloop":
             state["samples"] = report["samples"]
+            if report["state"] in {"healthy", "starting"}:
+                state.pop("down_since", None)
             if report["state"] == "healthy":
                 cycle = state.get("rollback_cycle")
                 if isinstance(cycle, dict):
@@ -507,6 +515,35 @@ def check_and_remediate(
                     ):
                         state.pop("rollback_cycle", None)
                 state["last_healthy"] = {"at": report["now"], "iso": _now_iso()}
+            elif report["state"] == "down":
+                since = state.get("down_since")
+                try:
+                    since = float(since) if since is not None else None
+                except (TypeError, ValueError):
+                    since = None
+                if since is None:
+                    state["down_since"] = report["now"]
+                elif not dry_run:
+                    down_alert_s = settings.get_int(
+                        "AGENTS_WATCHDOG_DOWN_ALERT_S", DEFAULT_DOWN_ALERT_S
+                    )
+                    if down_alert_s > 0 and report["now"] - since >= down_alert_s:
+                        report["alerted"] = _alert(
+                            settings,
+                            f"watchdog:down:{report['cause']}",
+                            f"agentsctl supervisor down ({report['cause']})",
+                            (
+                                f"agentsctl.service has no fresh tick and no crash-loop evidence.\n"
+                                f"state: down; cause: {report['cause']}\n"
+                                f"tick_age_s: {report['tick_age_s']}\n"
+                                f"restart delta: {report['restart_delta']}; "
+                                f"crash markers: {report['crash_markers']}\n"
+                                f"down for {int(report['now'] - since)}s "
+                                f"(threshold {down_alert_s}s)\n"
+                                f"diagnose: ./agentsctl restart status; ./agentsctl health --fix; "
+                                f"journalctl --user -u {restart_mod.UNIT} -n 50 --no-pager\n"
+                            ),
+                        )
             state["updated_at"] = _now_iso()
             if not dry_run:
                 _save_state(settings, state)
@@ -557,8 +594,10 @@ def check_and_remediate(
                       "checkout already on main and current"}
             if not recovered and blocker:
                 action["escalate"] = (
-                    "a code rollback cannot repair the shared checkout; a human "
-                    "must clear the blocker named above"
+                    "a code rollback cannot repair the shared checkout; "
+                    f"{blocker}. {checkout_guard.STRAY_OUTPUT_REMEDY}, then run "
+                    f"./agentsctl update --json && systemctl --user reset-failed "
+                    f"{restart_mod.UNIT} && systemctl --user start {restart_mod.UNIT}"
                 )
         elif cause == "config":
             action["detail"] = ("the shared org config is invalid; rollback does "

@@ -8,6 +8,13 @@ in ``runtime/worktree-queue/<key>.json`` and the supervisor -- the always-on
 host process, outside the sandbox -- performs it between runs. That is the same
 shape as ``agentsctl restart request``, and it keeps the sandbox policy intact.
 
+Removals wait until no run is active (:func:`running_runs`). The Copilot CLI
+1.0.129 preToolUse hook starts inside the CLI's bwrap sandbox, which mounts git
+worktree metadata for the repository; removing a registered worktree while a
+run is live leaves the sandbox with a missing mount source and bwrap fails
+before the hook runs. CLI treats a failed preToolUse hook as a deny, so the
+drain is deferred to a gap between runs instead of racing an active one.
+
 Refusals are deliberate and sticky: a dirty worktree, an unregistered path or a
 branch that moved since it was verified is recorded with status ``refused`` and
 is not retried, so a bad request cannot spin the queue. Requesting the same
@@ -156,6 +163,22 @@ def load(settings: Settings) -> list[dict]:
 
 def pending(settings: Settings) -> list[dict]:
     return [item for item in load(settings) if item.get("status") == "queued"]
+
+
+def running_runs(conn) -> int:
+    """Count runs marked running; worktree removals wait for zero."""
+    if conn is None:
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE status = 'running'"
+        ).fetchone()
+    except Exception:
+        return 0
+    try:
+        return int(row[0]) if row is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _finish(item: dict, status: str, detail: str, conn=None, **extra) -> dict:
@@ -340,9 +363,33 @@ def apply_one(settings: Settings, item: dict, conn=None) -> dict:
     return _finish(item, "done", detail, conn)
 
 
-def drain(settings: Settings, conn=None, limit: int = MAX_PER_TICK) -> dict:
-    """Apply up to ``limit`` queued requests; the supervisor calls this per tick."""
+def drain(
+    settings: Settings,
+    conn=None,
+    limit: int = MAX_PER_TICK,
+    *,
+    defer_while_running: bool = True,
+) -> dict:
+    """Apply up to ``limit`` queued requests; the supervisor calls this per tick.
+
+    With a database connection and any run still marked ``running`` the whole
+    drain is deferred: removing a registered worktree mid-run makes the CLI's
+    bwrap sandbox fail to start the next preToolUse hook, which CLI 1.0.129
+    turns into a deny. The queue keeps every request queued and is drained on
+    the next idle tick.
+    """
     queued = pending(settings)
+    active = running_runs(conn) if defer_while_running else 0
+    if active:
+        return {
+            "pending_before": len(queued),
+            "processed": 0,
+            "done": 0,
+            "refused": 0,
+            "failed": 0,
+            "deferred_active_runs": active,
+            "items": [],
+        }
     processed: list[dict] = []
     for item in queued[: max(1, limit)]:
         try:
@@ -358,6 +405,7 @@ def drain(settings: Settings, conn=None, limit: int = MAX_PER_TICK) -> dict:
         "done": counts.get("done", 0),
         "refused": counts.get("refused", 0),
         "failed": counts.get("failed", 0),
+        "deferred_active_runs": 0,
         "items": [
             {"path": item["path"], "status": item["status"], "detail": item["detail"]}
             for item in processed

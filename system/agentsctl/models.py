@@ -21,18 +21,27 @@ MESSAGE_STATES = (
     "queued",
     "claimed",
     "running",
+    "paused",
     "done",
     "user_review",
+    "user_answer",
     "needs_input",
     "failed",
     "dead",
     "cancelled",
 )
-RESULT_STATUSES = ("done", "needs_input", "blocked", "failed")
+RESULT_STATUSES = ("done", "needs_input", "blocked", "failed", "restarted")
 # A successful run of these message types is not silently "done": the human
-# asked for a report or a question's answer, so it parks in ``user_review``
-# until acknowledged (panel Done / ``agentsctl acknowledge``).
-USER_REVIEW_TYPES = ("report", "question")
+# asked for a report, so it parks in ``user_review`` until acknowledged (panel
+# Done / ``agentsctl acknowledge``). A dedicated answer (required for a
+# ``question`` message, optional when an agent answers an implied question in a
+# task) parks in ``user_answer`` until marked read (``POST
+# /api/messages/<id>/answer/read`` / ``agentsctl acknowledge``).
+USER_REVIEW_TYPES = ("report",)
+USER_ANSWER_TYPES = ("question",)
+ANSWER_FORMATS = ("markdown", "text")
+ANSWER_MAX_CHARS = 16000
+ANSWER_KEY_POINTS_MAX = 10
 
 
 class ValidationError(ValueError):
@@ -64,6 +73,54 @@ def _coerce_str_list(value: Any) -> list[str]:
 
 def _coerce_dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def normalize_answer(value: Any) -> tuple[dict | None, list[str]]:
+    """Return ``(answer, warnings)`` for a result's dedicated ``answer`` field.
+
+    Canonical shape is ``{"body": str, "format": "markdown"|"text",
+    "key_points": [str, ...]}``; a bare non-empty string is accepted as
+    ``{"body": ..., "format": "markdown"}``. Absent/empty returns ``(None, [])``;
+    a malformed value is dropped with a warning, like the other optional result
+    fields (``result_guard.shape_warnings`` names the problem).
+    """
+    if value is None:
+        return None, []
+    if isinstance(value, str):
+        body = value.strip()
+        if not body:
+            return None, []
+        return {"body": body[:ANSWER_MAX_CHARS], "format": "markdown"}, []
+    if not isinstance(value, dict):
+        return None, ["answer must be an object with a non-empty body (or a string)"]
+    body = value.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None, ["answer.body must be a non-empty string"]
+    warnings: list[str] = []
+    fmt = value.get("format", "markdown")
+    if not isinstance(fmt, str) or fmt.strip().lower() not in ANSWER_FORMATS:
+        warnings.append("answer.format must be 'markdown' or 'text' (using markdown)")
+        fmt = "markdown"
+    else:
+        fmt = fmt.strip().lower()
+    answer: dict[str, Any] = {"body": body.strip()[:ANSWER_MAX_CHARS], "format": fmt}
+    points = value.get("key_points")
+    if points is not None:
+        if not isinstance(points, list):
+            warnings.append("answer.key_points must be a list of strings (dropped)")
+        else:
+            clean = [
+                item.strip()
+                for item in points
+                if isinstance(item, str) and item.strip()
+            ]
+            if len(clean) != len(points):
+                warnings.append(
+                    "answer.key_points entries must be non-empty strings (others dropped)"
+                )
+            if clean:
+                answer["key_points"] = clean[:ANSWER_KEY_POINTS_MAX]
+    return answer, warnings
 
 
 @dataclass
@@ -298,6 +355,10 @@ class AgentResult:
     questions: list[str] = field(default_factory=list)
     # Optional advised answer for a human decision; absent keeps the old shape.
     recommendation: str | None = None
+    # Dedicated question response (required for a done ``question`` message;
+    # optional when an agent answers an implied question in a task). Absent
+    # keeps the old result shape byte-identical.
+    answer: dict | None = None
     next_actions: list[dict] = field(default_factory=list)
     memories: list[dict] = field(default_factory=list)
     # SI-084: supervisor-written acceptance outcome; absent unless configured.
@@ -309,6 +370,9 @@ class AgentResult:
     verify_result: dict | None = None
     # Last transcript activity (turn/tool/error) retained on a failed run.
     last_activity: dict | None = None
+    # Supervisor-written: next_actions that were refused and not enqueued.
+    # Absent on a clean run so the result keeps its previous shape.
+    delegation_failures: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentResult":
@@ -410,6 +474,8 @@ class AgentResult:
             last_activity = None
 
         recommendation = _coerce_str(data.get("recommendation")).strip()[:8000]
+        answer, _answer_warnings = normalize_answer(data.get("answer"))
+        delegation_failures = _as_dict_list(data.get("delegation_failures"))
 
         return cls(
             status=status,
@@ -417,12 +483,14 @@ class AgentResult:
             artifacts=artifacts,
             questions=_coerce_str_list(data.get("questions")),
             recommendation=recommendation or None,
+            answer=answer,
             next_actions=actions,
             memories=memories,
             verify=verify,
             verify_cwd=verify_cwd,
             verify_result=verify_result,
             last_activity=last_activity,
+            delegation_failures=delegation_failures,
         )
 
     @classmethod
@@ -452,6 +520,10 @@ class AgentResult:
         # without one stays byte-identical to the pre-recommendation contract.
         if self.recommendation:
             data["recommendation"] = self.recommendation
+        # Dedicated answer: only present when supplied, so a result without one
+        # stays byte-identical to the pre-answer contract.
+        if self.answer:
+            data["answer"] = self.answer
         # SI-084: only a configured-and-run acceptance adds a key, so an
         # unconfigured run keeps its exact previous payload.
         if self.acceptance:
@@ -467,6 +539,10 @@ class AgentResult:
         # a normal result stays byte-identical.
         if self.last_activity:
             data["last_activity"] = self.last_activity
+        # Supervisor-written refusal record: only present when a delegation
+        # was dropped, so a clean result stays byte-identical.
+        if self.delegation_failures:
+            data["delegation_failures"] = self.delegation_failures
         return data
 
 

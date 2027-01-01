@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -292,6 +293,17 @@ class Settings:
             return Path(override).expanduser().resolve()
         return self.home / "system" / "config" / "org.json"
 
+    @property
+    def inforce_org_config_path(self) -> Path:
+        """Last-good org config snapshot written by the running supervisor.
+
+        Zero-LLM job children fall back to this copy when the checkout's
+        ``org.json`` has moved ahead of their build (deploy/config-version
+        skew), so a schema addition cannot fail a scheduled job and drop its
+        slot while the supervisor itself is still running on the old build.
+        """
+        return self.runtime_dir / "config" / "org.inforce.json"
+
     # -- operational settings -------------------------------------------
     @property
     def max_parallel(self) -> int:
@@ -352,7 +364,7 @@ class Settings:
     @property
     def context_max_bytes_per_turn(self) -> int:
         """Per-turn aggregate cap on tool results; 0 disables (SI-173)."""
-        return max(0, self.get_int("AGENTS_CONTEXT_MAX_BYTES_PER_TURN", 8_000))
+        return max(0, self.get_int("AGENTS_CONTEXT_MAX_BYTES_PER_TURN", 24_000))
 
     @property
     def context_full_output(self) -> bool:
@@ -1111,7 +1123,7 @@ def _as_build_cache(raw: object, where: str) -> dict:
     return {"dir": str(Path(directory).expanduser()) if directory else "", "env": env}
 
 
-def _parse_project_services(raw: object, where: str) -> list[dict[str, str]]:
+def _parse_project_services(raw: object, where: str) -> list[dict[str, object]]:
     """Validate and normalise ``projects.<slug>.services`` allowlist entries."""
     if raw is None:
         return []
@@ -1119,14 +1131,14 @@ def _parse_project_services(raw: object, where: str) -> list[dict[str, str]]:
         raise ConfigError(f"{where} must be a list")
     if len(raw) > MAX_PROJECT_SERVICES:
         raise ConfigError(f"{where} has more than {MAX_PROJECT_SERVICES} entries")
-    services: list[dict[str, str]] = []
+    services: list[dict[str, object]] = []
     seen_ids: set[str] = set()
     seen_units: set[str] = set()
     for index, item in enumerate(raw):
         at = f"{where}[{index}]"
         if not isinstance(item, dict):
-            raise ConfigError(f"{at} must be an object with id, label and unit")
-        extra = sorted(set(item) - {"id", "label", "unit"})
+            raise ConfigError(f"{at} must be an object with id, label, unit and optional port")
+        extra = sorted(set(item) - {"id", "label", "unit", "port"})
         if extra:
             raise ConfigError(f"{at} has unknown keys: {', '.join(extra)}")
         service_id = item.get("id")
@@ -1141,13 +1153,20 @@ def _parse_project_services(raw: object, where: str) -> list[dict[str, str]]:
         if len(label) > 120:
             raise ConfigError(f"{at}.label must be at most 120 characters")
         unit = validate_service_unit(item.get("unit"), f"{at}.unit")
+        port = item.get("port")
+        if port is not None:
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                raise ConfigError(f"{at}.port must be an integer between 1 and 65535")
         if service_id in seen_ids:
             raise ConfigError(f"{at}.id {service_id!r} is duplicated in {where}")
         if unit in seen_units:
             raise ConfigError(f"{at}.unit {unit!r} is duplicated in {where}")
         seen_ids.add(service_id)
         seen_units.add(unit)
-        services.append({"id": service_id, "label": label, "unit": unit})
+        entry: dict[str, object] = {"id": service_id, "label": label, "unit": unit}
+        if port is not None:
+            entry["port"] = port
+        services.append(entry)
     return services
 
 
@@ -1196,8 +1215,9 @@ class ProjectConfig:
     # ``maintenance``: the local checkout exists only for site-local upkeep
     # (install, panel/binary, reading); deliverable work belongs to the owner.
     scope: str = "deliverable"
-    # Explicit allowlist of project services: [{"id", "label", "unit"}].
-    services: list[dict[str, str]] = field(default_factory=list)
+    # Explicit allowlist of project services: [{"id", "label", "unit"}], with
+    # an optional "port" (1-65535) for services that listen on a TCP port.
+    services: list[dict[str, object]] = field(default_factory=list)
     # Shared build cache: {"dir": "<absolute path>", "env": {"NAME": "value"}}.
     # A Rust project sets ``dir`` to a shared CARGO_TARGET_DIR under
     # ~/.cache so every worktree reuses one dependency build instead of
@@ -1295,7 +1315,7 @@ class Org:
     # unless configured (SI-188).
     tool_fail_context: ToolFailContext | None = None
     # Prompt assembly knobs: {"journal_limit": 3, "project_notes_bytes": 2000,
-    # "repo_map_bytes": 1500}. Missing means the defaults in prompts.py
+    # "repo_map_bytes": 1500}. Missing means the defaults in prompt_blocks.py
     # (SI-029, SI-086, SI-092).
     prompt: dict = field(default_factory=dict)
     # Memory maintenance knobs: {"journal_digest_days": 7,
@@ -1311,7 +1331,7 @@ class Org:
     # case escalates to ``main`` as needs_input instead of being dispatched.
     deviation: dict = field(default_factory=dict)
     # Host-wide limits: {"context_max_bytes_per_tool": 20000,
-    # "context_max_bytes_per_turn": 8000,
+    # "context_max_bytes_per_turn": 24000,
     # "context_max_bytes_by_verb": {"sed -n": 4000},
     # "context_compact_after_turns": 10, "wip_checkpoints": 0}. Per-agent
     # entries win over these (SI-030, SI-037, SI-171, SI-173).
@@ -1782,6 +1802,17 @@ class Org:
             ):
                 raise ConfigError(f"{path}: prompt.memory_values must be an integer from 0 to 10")
             prompt["memory_values"] = memory_values
+        preflight_bytes = prompt_raw.get("preflight_bytes")
+        if preflight_bytes is not None:
+            if (
+                isinstance(preflight_bytes, bool)
+                or not isinstance(preflight_bytes, int)
+                or preflight_bytes < 0
+            ):
+                raise ConfigError(
+                    f"{path}: prompt.preflight_bytes must be a non-negative integer"
+                )
+            prompt["preflight_bytes"] = preflight_bytes
         project_notes_bytes = prompt_raw.get("project_notes_bytes")
         if project_notes_bytes is not None:
             if (
@@ -2081,8 +2112,12 @@ def _apply_host_project_repos(org_path: Path, projects: dict) -> None:
     The map is ``{slug: "owner/name"}``. Only an existing project's blank or
     ``example-org/`` placeholder repo is replaced: a real repo already in the
     tracked registry stays, so the override never silently retargets a project
-    the registry names explicitly. A malformed file fails loud rather than
-    falling back to a placeholder that makes triage crash.
+    the registry names explicitly. An unknown slug is ignored with a warning:
+    a host can register a project's map entry before the tracked registry
+    change deploys, and failing ``Org.load`` here would kill every scheduler
+    job (and drop zero-LLM canary slots) until the map is edited. A malformed
+    file or repo value still fails loud rather than falling back to a
+    placeholder that makes triage crash.
     """
     path = _project_repos_path(org_path)
     if not path.is_file():
@@ -2099,7 +2134,12 @@ def _apply_host_project_repos(org_path: Path, projects: dict) -> None:
             raise ConfigError(f"{path}: {slug!r} must map to an 'owner/name' repo")
         project = projects.get(slug)
         if project is None:
-            raise ConfigError(f"{path}: unknown project {slug!r}")
+            print(
+                f"[config] warning: {path}: ignoring unknown project {slug!r}"
+                " in host project-repos override (not in the active org registry)",
+                file=sys.stderr,
+            )
+            continue
         tracked = project.repo or ""
         if tracked and not tracked.lower().startswith("example-org/"):
             continue

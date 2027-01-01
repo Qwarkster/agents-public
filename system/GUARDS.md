@@ -6,10 +6,14 @@ until the next slot. Guards are trusted org commands and run on the host.
 
 ## Self-improvement token budget
 
-`sched_self_improvement` chains two guards:
+`sched_self_improvement` no longer enforces a token cap: the 2026-12-31 human
+decision (msg_179876374038241ced7, on an unlimited token plan) removed the
+`metrics budget` segment from the guard. `metrics budget` itself is unchanged
+for standalone use. The guard chains the pipeline check and the canary-slot
+check:
 
 ```json
-"guard": "./agentsctl work has-work --agent main --backlog-idle --backlog-max-in-progress 3 && ./agentsctl metrics budget --schedule sched_self_improvement --max-tokens 250000000 --days 7 --warn-at 0.8 --override-tokens 250000000 --escalate"
+"guard": "./agentsctl work has-work --agent main --backlog-idle --backlog-max-in-progress 3 && ./agentsctl canary-slot clear --span 180"
 ```
 
 - `--backlog-idle` makes the guard exit 1 once N `org/SELF-IMPROVEMENT.md`
@@ -66,30 +70,16 @@ until the next slot. Guards are trusted org commands and run on the host.
   bookkeeping path upstream-wins (local edits stay in the stash) before and
   after the fast-forward, so the shared checkout is never left with unmerged
   paths; an unmerged code path still refuses the update loudly.
-- `--max-tokens` is the single effective cap (input+output tokens from
-  `schedule_costs` over `--days`). It lives here, in the schedule store, so it is
-  visible and reviewable; the code default (`metrics.DEFAULT_BUDGET_TOKENS`, 10M) is
-  only a fallback for callers that omit the flag, never the live cap.
-- `--warn-at 0.8` starts the warning band at 80% of the cap.
-- Every run prints headroom in JSON (`used`, `cap`, `remaining`, `pct`,
-  `override_cap`, `reset_at`) and in the one-line reason, so a tick can see why
-  it passed or was blocked and when the trailing window relieves itself.
-  `reset_at` is the first run expiry (`started_at + --days`) after which the
-  remaining spend fits the cap; a trailing window ages out run by run.
-- `--escalate` queues a `needs_input`-style escalation email to the human. One
-  escalation is queued per scope, band and UTC day (idempotent), so overlapping
-  slots do not flood the inbox.
-
-Behaviour:
-
-| spend | tick | escalation |
-| --- | --- | --- |
-| below 80% of cap | runs | none |
-| 80% .. cap | runs | queued, recommends the override |
-| above cap | skipped | queued, recommends the override |
-
-The loop is never silently halted: the escalation carries the measured tokens,
-the window, the cap and a recommended override, so a human can approve a new cap.
+- **History**: the guard enforced a 7-day token cap from 2026-11-19 (5M, then
+  10M, 50M and 250M/7d; the 250M cap set 2026-11-23 was removed 2026-12-31).
+  When a `metrics budget` segment is present, `--max-tokens` is the single
+  effective cap (input+output tokens from `schedule_costs` over `--days`), the
+  code default (`metrics.DEFAULT_BUDGET_TOKENS`, 10M) is only a fallback for
+  callers that omit the flag, `--warn-at 0.8` starts the warning band at 80%,
+  every run prints headroom in JSON (`used`, `cap`, `remaining`, `pct`,
+  `override_cap`, `reset_at`), and `--escalate` queues one `needs_input`-style
+  escalation per scope, band and UTC day. To re-introduce a cap, add the segment
+  back to the guard line.
 
 ## Estimated USD (informational)
 
@@ -115,7 +105,8 @@ window in force as `cost.current_peak` and also echoes the configured window as
   MBT" at 21:46 on a Friday meant the following Sunday.)
 
 - Tokens remain the budget unit: `--max-tokens` and the guard band ignore the
-  USD figure entirely, so raising caps is still a `guard` edit in `org.json`.
+  USD figure entirely, so raising caps is still a `guard` edit in
+  `system/config/schedules.json`.
 - Each run is priced at the basis of its `started_at`; `metrics` prints that
   run's basis plus full-window off-peak and peak totals.
 - A usage row with no `cacheReadTokens` split is priced as all input at the
@@ -124,10 +115,13 @@ window in force as `cost.current_peak` and also echoes the configured window as
   sheet and are assumed to be inside that input count.
 - The org has only `deepseek-flash`: no `deepseek-v4-pro` rates exist here.
 
-## Overriding the cap
+## Using `metrics budget` standalone
 
-Raise or lower `--max-tokens` in the schedule's `guard` line (and, once
-approved, `--override-tokens` to match). No code change is needed. Verify with:
+The live guard no longer sets a cap, but `metrics budget` itself is unchanged
+(useful for other schedules or ad-hoc checks). To re-introduce a cap, add a
+`metrics budget --schedule sched_self_improvement --max-tokens <cap> --days 7
+--warn-at 0.8 --override-tokens <cap> --escalate` segment to the schedule's
+`guard` line; no code change is needed. Verify a proposed cap with:
 
 ```sh
 ./agentsctl metrics budget --schedule sched_self_improvement \
@@ -392,10 +386,19 @@ Two structural limits now sit in the enqueue path, before any row is written:
 | `max_depth` | `6`, max `64` | an action whose `reply_to` ancestor chain is deeper than the cap (`reason=chain_depth`) |
 | `max_tasks_from_report` | `1`, max `16` | the second `task` action from a `report`-type message (`reason=report_fanout`) |
 
-Call sites: `runner._enqueue_actions` (every `next_actions` item; a refusal writes
-`action.rejected_chain` and appears in the result's `next_actions` failures) and
+Call sites: `runner._enqueue_actions` (every `next_actions` item) and
 `agentsctl send` (exit 5, `--force` overrides after the sender accepts the cost).
 `agentsctl chain_guard` is not a command; the knobs are config-only.
+
+A `chain_depth` refusal in `runner._enqueue_actions` is auto-recovered instead of
+dropped: the action is retried with `reply_to` re-rooted at the thread root (depth 1),
+keeping `root_id` and `refs.root_message` plus `refs.chain_rerooted`
+(`action.chain_rerooted` audit row). `report_fanout` stays a refusal. Every refusal
+that still drops an action writes `action.rejected_chain`, is appended to the run
+summary as `FAILED DELEGATIONS (not enqueued): ...`, is stored in
+`result.json`/`runs.result_json` as `delegation_failures`, and is shown by
+`agentsctl show`. Mid-run handoffs record dropped actions in
+`run.handoff_delegation_failed`.
 
 Exempt: human-sender messages, scheduler ticks, and `question`-type messages. Depth is
 counted on the `reply_to` chain, so **replying to the thread root resets it to one hop**

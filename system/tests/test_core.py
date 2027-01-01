@@ -49,7 +49,7 @@ def recent_iso(hours: int = 1) -> str:
     """A UTC stamp inside any rolling window the code under test reads."""
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-from agentsctl import acp, acp_pool, artifacts, attachments as attachments_mod, backlog, backup, body_trim, checkout_guard, cleanup, cli, db, gc, email_intake, gates, inbox, location, memory, metrics, notifier, outbox, project, project_scope, prompts, replay, restart, retention, routing, runlog, runner, scheduler, update as update_mod, worktree  # noqa: E402
+from agentsctl import acp, acp_pool, artifacts, attachments as attachments_mod, backlog, backup, body_trim, canary_slot, checkout_guard, cleanup, cli, db, gc, email_intake, gates, inbox, location, memory, metrics, notifier, outbox, project, project_scope, prompts, replay, restart, retention, routing, runlog, runner, scheduler, update as update_mod, worktree  # noqa: E402
 from agentsctl.supervisor import Supervisor  # noqa: E402
 from agentsctl.config import AgentConfig, ConfigError, LocationWindow, Org, ProjectConfig, ProviderOverride, Settings, office_registry_drift, profile_frontmatter_issue, update_json_atomic, write_json_atomic  # noqa: E402
 from agentsctl import providers  # noqa: E402
@@ -64,6 +64,12 @@ class OrgTestCase(unittest.TestCase):
         self.home = Path(self._tmp.name)
         self.settings = Settings(home=self.home, file_env={}, env={})
         self.settings.ensure_dirs()
+        patcher = mock.patch.object(
+            canary_slot, "utcnow",
+            return_value=datetime(2026, 12, 31, 19, 20, tzinfo=timezone.utc),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.conn = db.connect(self.settings.db_path)
         db.init_db(self.conn)
         self.mailbox = inbox.Mailbox(self.settings.mail_dir)
@@ -564,6 +570,152 @@ class SupervisorConcurrencyTests(OrgTestCase):
             release.set()
             supervisor.close()
 
+    def _intake_supervisor(self, names, parallel="1"):
+        org = Org(
+            agents={name: AgentConfig(name=name) for name in names},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+        settings = Settings(
+            home=self.home, file_env={"AGENTS_MAX_PARALLEL": parallel}, env={}
+        )
+        settings.ensure_dirs()
+        (settings.runtime_dir / "low_power.json").write_text(
+            '{"percentage": 100}', encoding="utf-8"
+        )
+        return Supervisor(settings, org)
+
+    def _enqueue_many(self, conn, counts):
+        ids = {}
+        for name, count in counts.items():
+            ids[name] = []
+            for i in range(count):
+                envelope = Envelope.from_dict(
+                    {"to": name, "type": "task", "subject": f"{name}-{i}"}
+                )
+                ids[name].append(inbox.enqueue(conn, envelope, self.mailbox, [name]))
+        return ids
+
+    def test_main_intake_preempts_deeper_queue(self) -> None:
+        """One queued intake message puts main first ahead of a depth-5 agent."""
+        supervisor = self._intake_supervisor(["main", "alpha", "delta"])
+        release = threading.Event()
+        try:
+            conn = supervisor.bootstrap()
+            ids = self._enqueue_many(conn, {"main": 1, "alpha": 1, "delta": 5})
+            order = [agent.name for agent in supervisor._dispatch_order(conn)]
+            self.assertEqual("main", order[0])
+
+            def hold(_message_id: str):
+                release.wait(5)
+                return mock.Mock(status="completed", message_state="done", run_id="test")
+
+            with mock.patch.object(supervisor, "_run_one", side_effect=hold):
+                self.assertEqual(1, supervisor.dispatch(conn))
+                self.assertIn("main", supervisor._busy)
+            self.assertEqual("claimed", self.message_row(ids["main"][0])["state"])
+            self.assertEqual(
+                ["queued"] * 5,
+                [self.message_row(mid)["state"] for mid in ids["delta"]],
+            )
+        finally:
+            release.set()
+            supervisor.close()
+
+    def test_busy_main_does_not_block_deepest_queue(self) -> None:
+        """A busy main with claimable work still yields the slot to the deepest queue."""
+        supervisor = self._intake_supervisor(["main", "delta"], parallel="2")
+        release = threading.Event()
+        try:
+            conn = supervisor.bootstrap()
+            ids = self._enqueue_many(conn, {"main": 1, "delta": 5})
+            with supervisor._lock:
+                supervisor._busy.add("main")
+                supervisor._active = 1
+            order = [agent.name for agent in supervisor._dispatch_order(conn)]
+            self.assertEqual("delta", order[0])
+
+            def hold(_message_id: str):
+                release.wait(5)
+                return mock.Mock(status="completed", message_state="done", run_id="test")
+
+            with mock.patch.object(supervisor, "_run_one", side_effect=hold):
+                self.assertEqual(1, supervisor.dispatch(conn))
+                self.assertIn("delta", supervisor._busy)
+            self.assertEqual("queued", self.message_row(ids["main"][0])["state"])
+            delta_states = [self.message_row(mid)["state"] for mid in ids["delta"]]
+            self.assertEqual(1, delta_states.count("claimed"))
+        finally:
+            release.set()
+            supervisor.close()
+
+    def test_empty_main_keeps_longest_depth_order(self) -> None:
+        """No claimable main work leaves longest-depth ranking untouched."""
+        supervisor = self._intake_supervisor(["main", "alpha", "delta"])
+        try:
+            conn = supervisor.bootstrap()
+            self._enqueue_many(conn, {"alpha": 1, "delta": 3})
+            order = [agent.name for agent in supervisor._dispatch_order(conn)]
+            self.assertEqual(["delta", "alpha", "main"], order)
+        finally:
+            supervisor.close()
+
+    def test_non_main_equal_depths_rotate_lru_with_idle_main(self) -> None:
+        """Idle main does not disturb LRU rotation among equal-depth agents."""
+        supervisor = self._intake_supervisor(["main", "alpha", "beta"])
+        try:
+            conn = supervisor.bootstrap()
+            self._enqueue_many(conn, {"alpha": 1, "beta": 1})
+            with supervisor._lock:
+                supervisor._serve_seq = 3
+                supervisor._last_served = {"alpha": 2, "beta": 1}
+            order = [agent.name for agent in supervisor._dispatch_order(conn)]
+            self.assertEqual(["beta", "alpha", "main"], order)
+        finally:
+            supervisor.close()
+
+    def test_crashed_worker_clears_session_and_closes_run(self) -> None:
+        from concurrent.futures import Future
+
+        supervisor = Supervisor(self.settings, self.org)
+        try:
+            conn = supervisor.bootstrap()
+            message_id = self.enqueue()
+            inbox.claim(conn, "main", 60)
+            conn.execute(
+                "UPDATE messages SET state = 'running', session_id = 'sess_live' WHERE id = ?",
+                (message_id,),
+            )
+            now = db.iso()
+            conn.execute(
+                "INSERT INTO runs(id, message_id, agent, status, started_at, heartbeat_at)"
+                " VALUES ('run_orphan', ?, 'main', 'running', ?, ?)",
+                (message_id, now, now),
+            )
+            with supervisor._lock:
+                supervisor._busy.add("main")
+                supervisor._active = 1
+            crashed = Future()
+            crashed.set_exception(RuntimeError("database is locked"))
+            supervisor._on_done(crashed, "main", message_id)
+            row = self.message_row(message_id)
+            self.assertEqual("queued", row["state"])
+            self.assertIsNone(row["session_id"])
+            audit = self.conn.execute(
+                "SELECT detail_json FROM audit WHERE action = 'session.reset' AND target = ?",
+                (message_id,),
+            ).fetchone()
+            self.assertIsNotNone(audit)
+            self.assertIn("worker crashed", json.loads(audit["detail_json"])["reason"])
+            run = self.conn.execute("SELECT * FROM runs WHERE id = 'run_orphan'").fetchone()
+            self.assertEqual("failed", run["status"])
+            self.assertIn("worker crashed", run["error"])
+            self.assertIsNotNone(run["ended_at"])
+        finally:
+            supervisor.close()
+
     def test_crashed_worker_releases_its_row(self) -> None:
         from concurrent.futures import Future
 
@@ -747,6 +899,19 @@ class ShippedRegistryTests(unittest.TestCase):
                         "LIBRARY_PATH": "~/.cache/delve-sysroot/usr/lib/x86_64-linux-gnu",
                     },
                 },
+                "services": [
+                    {
+                        "id": "delve",
+                        "label": "Delve tabletop service",
+                        "unit": "delve.service",
+                        "port": 8090,
+                    },
+                    {
+                        "id": "delve-backup",
+                        "label": "delve daily SQLite backup",
+                        "unit": "delve-backup.service",
+                    },
+                ],
             },
         )
 
@@ -865,12 +1030,30 @@ class HostProjectReposOverrideTests(OrgTestCase):
             {"placeholder": "no-slash"},
             {"placeholder": "/x"},
             {"placeholder": "   "},
-            {"missing": "private-org/x"},
+            {"missing": "no-slash"},
         ):
             with self.subTest(payload=payload):
                 self._write_override(payload)
                 with self.assertRaises(ConfigError):
                     Org.load(self.config)
+
+    def test_unknown_slug_is_ignored_with_warning(self) -> None:
+        # A host can add a project's map entry before its tracked registry
+        # entry deploys (project registration writes the map first); Org.load
+        # must keep working so zero-LLM scheduler jobs keep their slots.
+        self._write_override(
+            {
+                "not-yet-registered": "private-org/new",
+                "placeholder": "private-org/placeholder",
+            }
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            org = Org.load(self.config)
+        self.assertEqual(org.project("placeholder").repo, "private-org/placeholder")
+        self.assertIsNone(org.project("not-yet-registered"))
+        self.assertIn("not-yet-registered", stderr.getvalue())
+        self.assertIn("ignoring unknown project", stderr.getvalue())
 
     def test_has_work_lead_scan_uses_overridden_repos(self) -> None:
         self._write_override({"placeholder": "private-org/placeholder"})
@@ -1551,6 +1734,37 @@ class ResultTests(unittest.TestCase):
         result = AgentResult.from_dict({"status": "weird", "summary": "x", "questions": ["q"]})
         self.assertEqual(result.status, "needs_input")
 
+    def test_answer_accepts_object_or_string_and_round_trips_only_when_present(self) -> None:
+        plain = AgentResult.from_dict({"status": "done", "summary": "x"})
+        self.assertNotIn("answer", plain.to_dict())
+
+        obj = AgentResult.from_dict(
+            {
+                "status": "done",
+                "summary": "answered",
+                "answer": {
+                    "body": "Use option B.",
+                    "format": "text",
+                    "key_points": ["cheap", "reversible"],
+                },
+            }
+        )
+        self.assertEqual(obj.answer["body"], "Use option B.")
+        self.assertEqual(obj.answer["format"], "text")
+        self.assertEqual(obj.answer["key_points"], ["cheap", "reversible"])
+        self.assertEqual(obj.to_dict()["answer"], obj.answer)
+
+        bare = AgentResult.from_dict(
+            {"status": "done", "summary": "answered", "answer": "  Plain answer  "}
+        )
+        self.assertEqual(bare.answer, {"body": "Plain answer", "format": "markdown"})
+
+        malformed = AgentResult.from_dict(
+            {"status": "done", "summary": "x", "answer": {"format": "markdown"}}
+        )
+        self.assertIsNone(malformed.answer)
+        self.assertNotIn("answer", malformed.to_dict())
+
 
 class HandoffTests(OrgTestCase):
     def test_read_handoff_only_accepts_handoff_status(self) -> None:
@@ -1851,14 +2065,175 @@ class HandoffTests(OrgTestCase):
         )
         self.assertEqual(execution.exit_code, 0)
         rows = self.conn.execute(
-            "SELECT seq, type FROM events WHERE run_id = 'run_job_seq' ORDER BY rowid"
+            "SELECT seq, type, payload FROM events WHERE run_id = 'run_job_seq' ORDER BY rowid"
         ).fetchall()
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         seqs = [row["seq"] for row in rows]
         self.assertEqual(len(seqs), len(set(seqs)), f"duplicate seq in batch: {seqs}")
-        self.assertEqual(rows[2]["type"], "tool.execution_complete")
-        self.assertEqual(rows[1]["type"], "context.truncated")
-        self.assertEqual(rows[1]["seq"], rows[2]["seq"] + 1)
+        # Flush inserts in seq order so a live reader cannot observe the
+        # higher-seq context.truncated side event before the main completion.
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(
+            [row["type"] for row in rows],
+            [
+                "tool.execution_start",
+                "tool.execution_complete",
+                "context.truncated",
+                "result",
+            ],
+        )
+        self.assertEqual(rows[1]["type"], "tool.execution_complete")
+        self.assertEqual(rows[1]["seq"] + 1, rows[2]["seq"])
+        # The script emitted no closing result event; the runner persists one
+        # with the child's exit code so the transcript ends at the terminal row.
+        result_payload = json.loads(rows[3]["payload"])
+        self.assertEqual(result_payload["exitCode"], 0)
+        self.assertTrue(result_payload.get("synthetic"))
+
+    def test_execute_job_second_phase_continues_seq_and_ends_with_result(self) -> None:
+        """Repair/retry phases share run_id; their seq must continue, not reset."""
+        message_id = self.enqueue(subject="multi-phase seq")
+        message = self.message_row(message_id)
+        run_id = "run_job_phases"
+        transcript = self.home / "run_phases.jsonl"
+        out_dir = self.home / "runtime" / "out" / run_id
+        out_dir.mkdir(parents=True)
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status, transcript_path, started_at)"
+            " VALUES (?, ?, 'main', NULL, 'job', 'running', ?, ?)",
+            (run_id, message_id, str(transcript), db.iso()),
+        )
+
+        def phase(script: str, name: str) -> None:
+            runner._execute_job(
+                conn=self.conn,
+                settings=self.settings,
+                argv=[sys.executable, "-c", script],
+                prompt="",
+                cwd=self.home,
+                env=dict(os.environ),
+                log_path=self.home / f"run_phases-{name}.log",
+                transcript_path=transcript,
+                usage_path=self.home / f"usage_{name}.json",
+                run_id=run_id,
+                message=message,
+                timeout=60,
+                on_start=None,
+                result_path=out_dir / "result.json",
+                budget=ContextBudget(50_000),
+            )
+
+        phase(
+            "import json\n"
+            "print(json.dumps({'type': 'session.start', 'data': {'sessionId': 's1'}}), flush=True)\n"
+            "print(json.dumps({'type': 'assistant.message', 'data': {'content': 'first'}}), flush=True)\n",
+            "primary",
+        )
+        phase(
+            "import json\n"
+            "print(json.dumps({'type': 'assistant.message', 'data': {'content': 'repair'}}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'timestamp': '2026-12-27T15:29:20.050Z',"
+            " 'exitCode': 0, 'usage': {}}), flush=True)\n",
+            "repair",
+        )
+
+        rows = self.conn.execute(
+            "SELECT seq, type, payload FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()
+        seqs = [row["seq"] for row in rows]
+        self.assertEqual(len(seqs), len(set(seqs)), f"duplicate seq across phases: {seqs}")
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(
+            [row["type"] for row in rows],
+            ["session.start", "assistant.message", "result", "assistant.message", "result"],
+        )
+        # The CLI's own result event is kept (not duplicated by a synthetic one)
+        # and the transcript ends assistant.message -> result(exitCode 0).
+        self.assertEqual(rows[-1]["type"], "result")
+        self.assertFalse(json.loads(rows[-1]["payload"]).get("synthetic", False))
+        self.assertEqual(json.loads(rows[-1]["payload"])["exitCode"], 0)
+        self.assertEqual(rows[-2]["type"], "assistant.message")
+        self.assertLess(rows[-2]["seq"], rows[-1]["seq"])
+
+    def test_execute_job_long_tool_call_flushes_events_while_running(self) -> None:
+        message_id = self.enqueue(subject="long tool call")
+        message = self.message_row(message_id)
+        run_id = "run_job_long_tool"
+        transcript = self.home / "run_long_tool.jsonl"
+        out_dir = self.home / "runtime" / "out" / run_id
+        out_dir.mkdir(parents=True)
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status, transcript_path, started_at)"
+            " VALUES (?, ?, 'main', NULL, 'job', 'running', ?, ?)",
+            (run_id, message_id, str(transcript), db.iso()),
+        )
+        script = (
+            "import json, time\n"
+            "print(json.dumps({'type': 'tool.execution_start', 'data':"
+            " {'toolName': 'bash', 'arguments': {'command': 'sleep 2'}, 'toolCallId': 'c1'}}),"
+            " flush=True)\n"
+            "time.sleep(2.0)\n"
+            "print(json.dumps({'type': 'tool.execution_complete', 'data':"
+            " {'success': True, 'toolCallId': 'c1'}}), flush=True)\n"
+            "print(json.dumps({'type': 'assistant.message', 'data': {'content': 'done'}}), flush=True)\n"
+        )
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome["result"] = runner._execute_job(
+                    conn=self.conn,
+                    settings=self.settings,
+                    argv=[sys.executable, "-c", script],
+                    prompt="",
+                    cwd=self.home,
+                    env=dict(os.environ),
+                    log_path=self.home / "run_long_tool.log",
+                    transcript_path=transcript,
+                    usage_path=self.home / "usage_long_tool.json",
+                    run_id=run_id,
+                    message=message,
+                    timeout=60,
+                    on_start=None,
+                    result_path=out_dir / "result.json",
+                    budget=ContextBudget(50_000),
+                )
+            except Exception as exc:  # surfaced after join
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        reader = db.connect(self.settings.db_path)
+        try:
+            seen_live = False
+            deadline = time.monotonic() + 1.8
+            while time.monotonic() < deadline and worker.is_alive():
+                row = reader.execute(
+                    "SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND type = 'tool.execution_start'",
+                    (run_id,),
+                ).fetchone()
+                if row["n"]:
+                    seen_live = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(
+                seen_live,
+                "pending batch was not flushed during the long tool call",
+            )
+        finally:
+            reader.close()
+            worker.join(timeout=15)
+        self.assertNotIn("error", outcome, outcome.get("error"))
+        self.assertEqual(outcome["result"].exit_code, 0)
+        rows = self.conn.execute(
+            "SELECT seq, type, payload FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
+        ).fetchall()
+        seqs = [row["seq"] for row in rows]
+        self.assertEqual(len(seqs), len(set(seqs)), f"duplicate seq: {seqs}")
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(rows[-2]["type"], "assistant.message")
+        self.assertEqual(rows[-1]["type"], "result")
+        self.assertEqual(json.loads(rows[-1]["payload"])["exitCode"], 0)
 
     def test_execute_job_tees_stdout_and_stderr_into_log(self) -> None:
         message_id = self.enqueue()
@@ -2005,7 +2380,10 @@ class HandoffTests(OrgTestCase):
         self.assertIn("truncated", logged)
         self.assertIn("stderr evidence", logged)
         self.assertIn("stderr evidence", execution.stderr_tail)
-        self.assertEqual(len(transcript.splitlines()), 200)
+        # 200 emitted events + the runner's synthetic terminal result row.
+        transcript_lines = transcript.splitlines()
+        self.assertEqual(len(transcript_lines), 201)
+        self.assertEqual(json.loads(transcript_lines[-1])["type"], "result")
         self.assertLess(len(logged), len(transcript) // 5)
 
 
@@ -6385,6 +6763,86 @@ class RunLimitTests(OrgTestCase):
         self.assertIn("event cap exceeded", result.error or "")
         self.assertLessEqual(result.exit_code or 0, 0)
 
+    def test_terminate_process_targets_group_after_leader_is_gone(self) -> None:
+        def fake_getpgid(pid):
+            if pid == 123:
+                raise ProcessLookupError
+            return 999
+
+        with mock.patch.object(runner.os, "getpgid", side_effect=fake_getpgid), mock.patch.object(
+            runner.os, "killpg"
+        ) as killpg, mock.patch.object(runner.os, "kill") as kill:
+            runner.terminate_process(123)
+        killpg.assert_called_once_with(123, runner.signal.SIGTERM)
+        kill.assert_not_called()
+
+    def test_execute_job_kills_child_when_post_loop_db_write_fails(self) -> None:
+        message_id = self.enqueue(subject="crash cleanup")
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, started_at) "
+            "VALUES ('run_cleanup', ?, 'main', 'running', ?)",
+            (message_id, db.iso()),
+        )
+        run_dir = self.home / "runtime" / "out" / "run_cleanup"
+        run_dir.mkdir(parents=True)
+        marker = self.home / "child.marker"
+        pgid_file = self.home / "child.pgid"
+        child_code = (
+            "import os, signal, sys, time\n"
+            "def stop(signum, frame):\n"
+            f"    open({str(marker)!r}, 'a').write(' terminated')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            f"open({str(marker)!r}, 'w').write('started')\n"
+            f"open({str(pgid_file)!r}, 'w').write(str(os.getpgrp()))\n"
+            "time.sleep(60)\n"
+        )
+        script = (
+            "import json, os, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', " + repr(child_code) + "],"
+            " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+            " stderr=subprocess.DEVNULL)\n"
+            f"while not os.path.exists({str(pgid_file)!r}): time.sleep(0.01)\n"
+            "print(json.dumps({'type': 'assistant.message', 'data': {'content': 'ok'}}), flush=True)\n"
+        )
+        try:
+            with mock.patch.object(
+                runner, "_flush_events", side_effect=RuntimeError("database is locked")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "database is locked"):
+                    runner._execute_job(
+                        conn=self.conn,
+                        settings=self.settings,
+                        argv=[sys.executable, "-c", script],
+                        prompt="",
+                        cwd=self.home,
+                        env=dict(os.environ),
+                        log_path=run_dir / "run.log",
+                        transcript_path=run_dir / "transcript.jsonl",
+                        usage_path=run_dir / "usage.json",
+                        run_id="run_cleanup",
+                        message={"id": message_id},
+                        timeout=10,
+                        on_start=None,
+                        result_path=run_dir / "result.json",
+                        kill_grace=0.5,
+                    )
+            deadline = time.monotonic() + 3
+            text = ""
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    text = marker.read_text(encoding="utf-8")
+                    if "terminated" in text:
+                        break
+                time.sleep(0.05)
+            self.assertIn("terminated", text)
+        finally:
+            if pgid_file.exists():
+                try:
+                    os.killpg(int(pgid_file.read_text()), 9)
+                except (OSError, ValueError):
+                    pass
+
     def test_terminate_process_prefers_its_own_group(self) -> None:
         with mock.patch.object(runner.os, "getpgid", side_effect=lambda pid: 100 if pid == 123 else 200), mock.patch.object(
             runner.os, "killpg"
@@ -6609,6 +7067,57 @@ class RunLimitTests(OrgTestCase):
                 }
             )
             self.assertIsNone(error)
+
+    def test_loop_guard_allows_distinct_view_slices_of_one_path(self) -> None:
+        """Disjoint view_range slices of one file are progress, not a loop."""
+        guard = runner.LoopGuard(3)
+        path = "system/agentsctl/runner.py"
+        for index in range(9):
+            first = index * 20 + 1
+            hit = guard.observe_hit(
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolName": "view",
+                        "arguments": {
+                            "path": path,
+                            "view_range": [first, first + 19],
+                        },
+                    },
+                }
+            )
+            self.assertIsNone(hit, f"view slice {index} was flagged")
+
+    def test_loop_guard_keeps_identical_view_calls(self) -> None:
+        guard = runner.LoopGuard(3)
+        event = {
+            "type": "tool.execution_start",
+            "data": {
+                "toolName": "view",
+                "arguments": {
+                    "path": "system/agentsctl/runner.py",
+                    "view_range": [1, 20],
+                },
+            },
+        }
+        hits = [guard.observe_hit(event) for _ in range(5)]
+        self.assertIsNone(hits[0])
+        self.assertIsNone(hits[1])
+        self.assertIsNotNone(hits[2])
+        self.assertEqual(hits[2].action, "warn")
+        self.assertIn("repeated tool call loop: view x3", hits[2].message)
+        self.assertIsNotNone(hits[3])
+        self.assertEqual(hits[3].action, "handoff")
+
+    def test_loop_notice_says_similar_arguments_for_similar_hits(self) -> None:
+        similar = runner.LoopHit(
+            "warn", "msg", "view", "view#sha256:x", 6, "similar"
+        )
+        self.assertIn("similar arguments", runner._loop_notice(similar))
+        repeat = runner.LoopHit(
+            "warn", "msg", "bash", "bash#sha256:x", 3, "repeat"
+        )
+        self.assertIn("the same arguments", runner._loop_notice(repeat))
 
     def test_loop_guard_catches_near_identical_long_payload(self) -> None:
         guard = runner.LoopGuard(3)
@@ -6961,6 +7470,89 @@ class RunLimitTests(OrgTestCase):
             "SELECT seq, type FROM events WHERE run_id = 'run_events' ORDER BY seq"
         ).fetchall()
         self.assertEqual([(row["seq"], row["type"]) for row in rows], [(3, "assistant.message")])
+
+    def test_flush_events_inserts_batch_in_seq_order(self) -> None:
+        message_id = self.enqueue(subject="ordered events")
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, started_at) "
+            "VALUES ('run_ordered', ?, 'main', 'running', ?)",
+            (message_id, db.iso()),
+        )
+        # The job/codex loops append higher-seq side events before the main
+        # event; the batch must still land in seq order so a live web._stream
+        # cursor (max seq) cannot skip the lower-seq main event.
+        batch = [
+            (3, {"type": "guard.routed", "data": {}}),
+            (1, {"type": "assistant.message", "data": {"content": "done"}}),
+            (2, {"type": "tool.execution_complete", "data": {}}),
+        ]
+        runner._flush_events(self.conn, "run_ordered", batch)
+        rows = self.conn.execute(
+            "SELECT seq FROM events WHERE run_id = 'run_ordered' ORDER BY id"
+        ).fetchall()
+        self.assertEqual([row["seq"] for row in rows], [1, 2, 3])
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_flush_events_bumps_seqs_that_collide_with_stored_rows(self) -> None:
+        """A phase restarting at seq 1 must not duplicate stored (run_id, seq)."""
+        message_id = self.enqueue(subject="phase restart")
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, started_at) "
+            "VALUES ('run_restart', ?, 'main', 'running', ?)",
+            (message_id, db.iso()),
+        )
+        self.conn.execute(
+            "INSERT INTO events(run_id, seq, ts, type, payload) VALUES"
+            " ('run_restart', 7, ?, 'assistant.message', '{}')",
+            (db.iso(),),
+        )
+        batch = [
+            (1, {"type": "session.start", "data": {}}),
+            (2, {"type": "assistant.message", "data": {"content": "repair"}}),
+            (3, {"type": "result", "exitCode": 0, "usage": {}}),
+        ]
+        runner._flush_events(self.conn, "run_restart", batch)
+        rows = self.conn.execute(
+            "SELECT seq, type FROM events WHERE run_id = 'run_restart' ORDER BY seq"
+        ).fetchall()
+        seqs = [row["seq"] for row in rows]
+        self.assertEqual(len(seqs), len(set(seqs)), f"duplicate seq: {seqs}")
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(seqs, [7, 8, 9, 10])
+        self.assertEqual(
+            [row["type"] for row in rows],
+            ["assistant.message", "session.start", "assistant.message", "result"],
+        )
+
+    def test_flush_events_batch_is_atomic(self) -> None:
+        message_id = self.enqueue(subject="atomic events")
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, started_at) "
+            "VALUES ('run_atomic', ?, 'main', 'running', ?)",
+            (message_id, db.iso()),
+        )
+        self.conn.execute(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON events"
+            " WHEN NEW.seq = 2 BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                runner._flush_events(
+                    self.conn,
+                    "run_atomic",
+                    [
+                        (3, {"type": "guard.routed", "data": {}}),
+                        (1, {"type": "assistant.message", "data": {}}),
+                        (2, {"type": "tool.execution_complete", "data": {}}),
+                    ],
+                )
+        finally:
+            self.conn.execute("DROP TRIGGER fail_second")
+        rows = self.conn.execute(
+            "SELECT seq FROM events WHERE run_id = 'run_atomic'"
+        ).fetchall()
+        self.assertEqual(rows, [])
+        self.assertFalse(self.conn.in_transaction)
 
     def test_oversized_assistant_message_stays_replayable(self) -> None:
         """A big message must keep its content, not replay as an empty event.
@@ -8146,17 +8738,141 @@ class RunFinishTests(OrgTestCase):
         claimed = inbox.claim(self.conn, "main", 600)
         self.assertNotEqual(claimed["id"] if claimed is not None else None, row["id"])
 
-    def test_question_run_lands_in_user_review(self) -> None:
+    def test_question_run_lands_in_user_answer_with_dedicated_answer(self) -> None:
         outcome, row, *_ = self._run(
-            AgentResult(status="done", summary="the answer is 42"), message_type="question"
+            AgentResult(
+                status="done",
+                summary="answered the question",
+                answer={"body": "The answer is 42.", "format": "text"},
+            ),
+            message_type="question",
         )
-        self.assertEqual(outcome.message_state, "user_review")
-        self.assertEqual(row["state"], "user_review")
+        self.assertEqual(outcome.message_state, "user_answer")
+        self.assertEqual(row["state"], "user_answer")
+        self.assertEqual(outcome.result.answer["body"], "The answer is 42.")
+        stored = self.conn.execute(
+            "SELECT result_json FROM runs WHERE message_id = ?", (row["id"],)
+        ).fetchone()
+        self.assertEqual(json.loads(stored["result_json"])["answer"]["body"], "The answer is 42.")
+
+    def test_question_done_without_answer_is_rejected(self) -> None:
+        outcome, _row, *_ = self._run(
+            AgentResult(status="done", summary="answered without a field"),
+            message_type="question",
+        )
+        self.assertEqual(outcome.result.status, "failed")
+        self.assertIn("answer is required", outcome.result.summary)
+
+    def test_task_with_implied_question_answer_lands_in_user_answer(self) -> None:
+        outcome, row, *_ = self._run(
+            AgentResult(
+                status="done",
+                summary="did the task and answered the implied question",
+                answer={"body": "Yes, it is safe to retry."},
+            )
+        )
+        self.assertEqual(outcome.message_state, "user_answer")
+        self.assertEqual(row["state"], "user_answer")
+
+    def test_user_answer_email_is_distinct_and_sent_once(self) -> None:
+        settings = self._email_settings()
+        outcome, row, *_ = self._run(
+            AgentResult(
+                status="done",
+                summary="answered the question",
+                answer={"body": "The answer is 42."},
+            ),
+            settings=settings,
+            message_type="question",
+        )
+        self.assertEqual(row["state"], "user_answer")
+        out = self.conn.execute(
+            "SELECT idempotency_key, subject, body FROM outbox"
+        ).fetchall()
+        self.assertEqual(
+            [item["idempotency_key"] for item in out], [f"notify:{row['id']}:user_answer"]
+        )
+        self.assertTrue(out[0]["subject"].startswith(f"[ANSWER] {row['id']} "))
+        self.assertIn("status: user_answer", out[0]["body"])
+        self.assertIn("The answer is 42.", out[0]["body"])
+        self.assertIn("Mark it read", out[0]["body"])
+        runner._queue_email(
+            self.conn, settings, self.org, self.agent, row,
+            outcome.result, "user_answer", None, "run_b",
+        )
+        keys = [item["idempotency_key"] for item in self.conn.execute("SELECT idempotency_key FROM outbox")]
+        self.assertEqual(keys, [f"notify:{row['id']}:user_answer"])
+        self.assertFalse(any(key.endswith(":done") for key in keys))
 
     def test_task_run_still_lands_in_done(self) -> None:
         outcome, row, *_ = self._run(AgentResult(status="done", summary="ok"))
         self.assertEqual(outcome.message_state, "done")
         self.assertEqual(row["state"], "done")
+
+    def test_refused_action_is_persisted_in_stored_result_and_run_row(self) -> None:
+        message_id = self.enqueue(type="report", **{"from": "reviewer"})
+        inbox.claim(self.conn, "main", 600)
+        message = self.message_row(message_id)
+        result = AgentResult.from_dict(
+            {
+                "status": "done",
+                "summary": "report ready",
+                "next_actions": [
+                    {"to": "main", "type": "task", "subject": "quasar leak", "body": "a"},
+                    {"to": "main", "type": "task", "subject": "zephyr drift", "body": "b"},
+                ],
+            }
+        )
+
+        def fake_execute(**kwargs):
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["usage_path"].parent.joinpath("result.json").write_text(
+                json.dumps(result.to_dict()), encoding="utf-8"
+            )
+            return runner.ExecResult(
+                exit_code=0, last_text="", usage={}, timed_out=False, error=None
+            )
+
+        with mock.patch.object(runner, "_execute_job", side_effect=fake_execute), \
+            mock.patch.object(runner, "_journal"), \
+            mock.patch.object(runner, "_persist_memories"), \
+            mock.patch.object(runner, "_queue_email"), \
+            mock.patch.object(runner, "preflight_cli_binary", return_value="/bin/true"), \
+            mock.patch.object(
+                runner.chain_guard,
+                "policy",
+                return_value={
+                    "enabled": True,
+                    "max_depth": 6,
+                    "max_tasks_from_report": 1,
+                    "exempt_types": ("question",),
+                },
+            ):
+            outcome = runner.run_message(
+                conn=self.conn,
+                settings=self.settings,
+                org=self.org,
+                message=message,
+                mailbox=self.mailbox,
+            )
+        stored_file = json.loads(
+            (self.settings.out_dir / outcome.run_id / "result.json").read_text(encoding="utf-8")
+        )
+        run_row = self.conn.execute(
+            "SELECT result_json FROM runs WHERE id = ?", (outcome.run_id,)
+        ).fetchone()
+        stored_row = json.loads(run_row["result_json"])
+        for stored in (stored_file, stored_row):
+            self.assertIn("FAILED DELEGATIONS", stored["summary"])
+            self.assertEqual(len(stored["delegation_failures"]), 1)
+            self.assertEqual(
+                stored["delegation_failures"][0]["reason"], "report_fanout"
+            )
+            self.assertEqual(
+                stored["delegation_failures"][0]["subject"], "zephyr drift"
+            )
 
     def test_user_review_email_is_distinct_and_sent_once(self) -> None:
         settings = self._email_settings()
@@ -8206,6 +8922,30 @@ class RunFinishTests(OrgTestCase):
         self.assertEqual(
             self.conn.execute(
                 "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.reviewed'"
+            ).fetchone()["n"],
+            1,
+        )
+
+    def test_cli_acknowledge_marks_answer_read_idempotently(self) -> None:
+        answered = self.enqueue(subject="a question", type="question")
+        inbox.set_state(self.conn, answered, "user_answer", mailbox=self.mailbox)
+        finished = "2026-12-24T11:00:00Z"
+        self.conn.execute(
+            "UPDATE messages SET completed_at = ? WHERE id = ?", (finished, answered)
+        )
+        args = argparse.Namespace(home=str(self.home), ids=[answered, answered])
+        self.assertEqual(cli.cmd_acknowledge(args), 0)
+        self.assertEqual(self.message_row(answered)["state"], "done")
+        self.assertEqual(self.message_row(answered)["completed_at"], finished)
+        audit = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.answer_read'"
+        ).fetchone()["n"]
+        self.assertEqual(audit, 1)
+        self.assertEqual(cli.cmd_acknowledge(args), 0)
+        self.assertEqual(self.message_row(answered)["state"], "done")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.answer_read'"
             ).fetchone()["n"],
             1,
         )
@@ -9216,6 +9956,104 @@ class AcpPoolTests(OrgTestCase):
         self.assertEqual(complete["data"]["toolName"], "bash")
         self.assertTrue(complete["data"]["success"])
         self.assertEqual(complete["data"]["result"]["content"], "ok")
+
+    def test_map_update_carries_raw_openai_and_raw_input_payloads(self) -> None:
+        names: dict[str, str] = {}
+        nested = json.dumps({"path": "a.py", "content": "new", "old_text": "old"})
+        start = acp.map_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-openai",
+                "title": "write_file",
+                "rawOpenAI": {"name": "write_file", "arguments": nested},
+            },
+            names,
+        )
+        self.assertEqual(start["type"], "tool.execution_start")
+        self.assertEqual(start["data"]["arguments"]["path"], "a.py")
+        self.assertEqual(start["data"]["arguments"]["content"], "new")
+        self.assertEqual(start["data"]["arguments"]["old_text"], "old")
+
+        merged = acp.map_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-both",
+                "title": "str_replace",
+                "rawInput": {"path": "b.py", "old_str": "a"},
+                "rawOpenAI": {"new_str": "b", "old_text": "ignored"},
+                "diff": "@@ -1 +1 @@\n-a\n+b",
+            },
+            names,
+        )
+        merged_args = merged["data"]["arguments"]
+        self.assertEqual(merged_args["old_str"], "a")
+        self.assertEqual(merged_args["new_str"], "b")
+        self.assertEqual(merged_args["diff"], "@@ -1 +1 @@\n-a\n+b")
+        self.assertEqual(merged_args["old_text"], "ignored")
+
+        top_only = acp.map_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-top",
+                "title": "write_file",
+                "old_text": "before",
+                "diff": "@@ -1 +1 @@\n-before\n+after",
+            },
+            names,
+        )
+        self.assertEqual(top_only["data"]["arguments"]["old_text"], "before")
+        self.assertEqual(top_only["data"]["arguments"]["diff"], "@@ -1 +1 @@\n-before\n+after")
+
+    def test_map_update_completion_carries_raw_payload_and_falls_back(self) -> None:
+        names: dict[str, str] = {}
+        acp.map_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-10",
+                "title": "write_file",
+                "rawInput": {"path": "a.py"},
+            },
+            names,
+        )
+        complete = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-10",
+                "status": "completed",
+                "content": [{"content": {"text": "ok"}}],
+                "rawInput": {"path": "a.py", "content": "new", "old_text": "old"},
+            },
+            names,
+        )
+        self.assertEqual(complete["type"], "tool.execution_complete")
+        self.assertEqual(complete["data"]["arguments"]["old_text"], "old")
+        self.assertEqual(complete["data"]["arguments"]["content"], "new")
+        self.assertEqual(complete["data"]["result"]["content"], "ok")
+        self.assertEqual(complete["data"]["toolName"], "write_file")
+
+        raw_openai = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-10",
+                "status": "failed",
+                "rawOpenAI": json.dumps({"path": "a.py", "old_text": "old", "content": "new"}),
+            },
+            names,
+        )
+        self.assertFalse(raw_openai["data"]["success"])
+        self.assertEqual(raw_openai["data"]["arguments"]["old_text"], "old")
+
+        plain = acp.map_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-11",
+                "status": "completed",
+                "content": [{"content": {"text": "done"}}],
+            },
+            {},
+        )
+        self.assertNotIn("arguments", plain["data"])
+        self.assertEqual(plain["data"]["result"]["content"], "done")
 
     def test_map_update_completion_without_start_uses_own_title_or_kind(self) -> None:
         titled = acp.map_update(
@@ -13098,6 +13936,7 @@ class QueuedRestartRespawnTests(unittest.TestCase):
                 "AGENTS_POLL_SECONDS": "0.2",
                 "AGENTS_GARDEN_SECONDS": "0",
                 "AGENTS_PRUNE_SECONDS": "0",
+                "AGENTS_CANARY_SLOT_NOW": "2026-12-31T19:20:00Z",
             }
         )
         return env
@@ -13827,6 +14666,12 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text(self.SAMPLE, encoding="utf-8")
 
+    def _write_contract(self, tmp: str) -> None:
+        path = Path(tmp) / "docs" / "behaviour-contract.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        headings = "".join(f"## {number}. Section {number}\n\n" for number in range(1, 17))
+        path.write_text("# contract\n\n" + headings, encoding="utf-8")
+
     def test_table_lists_newest_first_with_counts_and_next_ready_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self._write_sample(tmp)
@@ -13905,7 +14750,7 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         with self.assertRaises(backlog.BacklogError):
             backlog.set_status(self.SAMPLE, "SI-999", "done", today="2026-11-18")
         with self.assertRaises(backlog.BacklogError):
-            backlog.set_status(self.SAMPLE, "SI-002", "ready", today="2026-11-18")
+            backlog.set_status(self.SAMPLE, "SI-002", "gated", today="2026-11-18")
         with self.assertRaises(backlog.BacklogError):
             backlog.set_status(self.SAMPLE, "SI-002", "done", note="a | b", today="2026-11-18")
         duplicate = self.SAMPLE.replace("| SI-003 |", "| SI-002 |")
@@ -13918,6 +14763,24 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         )
         with self.assertRaises(backlog.BacklogError):
             backlog.set_status(short_row, "SI-002", "in_progress", today="2026-11-18")
+
+    def test_set_status_ready_restaffs_in_place(self) -> None:
+        updated = backlog.set_status(
+            self.SAMPLE, "SI-002", "ready",
+            note="owner implementer; docs/behaviour-contract.md §6", today="2026-11-18",
+        )
+        before = self.SAMPLE.splitlines()
+        after = updated.splitlines()
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(before[:7], after[:7])
+        self.assertEqual(before[8:], after[8:])
+        self.assertEqual(
+            after[7],
+            "| SI-002 | ui | panel | M | ready | owner implementer; docs/behaviour-contract.md §6 |",
+        )
+        item = backlog.parse(updated)[1]
+        self.assertEqual((item["state"], item["status"]), ("ready", "ready"))
+        self.assertEqual(item["notes"], "owner implementer; docs/behaviour-contract.md §6")
 
     def test_set_status_preserves_crlf_and_spacing(self) -> None:
         source = self.SAMPLE.replace("\n", "\r\n").replace(
@@ -14015,6 +14878,7 @@ class SelfImprovementBacklogTests(unittest.TestCase):
             path = Path(tmp) / "org" / "SELF-IMPROVEMENT.md"
             path.parent.mkdir(parents=True)
             path.write_text(self.SAMPLE, encoding="utf-8")
+            self._write_contract(tmp)
             add_args = argparse.Namespace(
                 home=tmp, file=None, id="SI-009", area="tooling", item="surface failed runs",
                 size="S", gate=None,
@@ -14119,6 +14983,7 @@ class SelfImprovementBacklogTests(unittest.TestCase):
             path = Path(tmp) / "org" / "SELF-IMPROVEMENT.md"
             path.parent.mkdir(parents=True)
             path.write_text(self.DOCTOR_SAMPLE, encoding="utf-8")
+            self._write_contract(tmp)
             states = {12: "MERGED", 13: "OPEN", 14: "MERGED", 15: "OPEN", 16: "MERGED"}
             with mock.patch.object(cli, "_gh_pr_state", side_effect=lambda n, cwd: states.get(n)):
                 buffer = io.StringIO()
@@ -14148,6 +15013,7 @@ class SelfImprovementBacklogTests(unittest.TestCase):
             path = Path(tmp) / "org" / "SELF-IMPROVEMENT.md"
             path.parent.mkdir(parents=True)
             path.write_text(self.DOCTOR_SAMPLE, encoding="utf-8")
+            self._write_contract(tmp)
             with mock.patch.object(cli, "_gh_pr_state", return_value=None):
                 buffer = io.StringIO()
                 with mock.patch("sys.stdout", buffer):
@@ -14160,6 +15026,7 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             custom = Path(tmp) / "custom.md"
             custom.write_text(self.DOCTOR_SAMPLE, encoding="utf-8")
+            self._write_contract(tmp)
             states = {12: "MERGED"}
             with mock.patch.object(cli, "_gh_pr_state", side_effect=lambda n, cwd: states.get(n)):
                 buffer = io.StringIO()
@@ -14190,9 +15057,13 @@ class SelfImprovementBacklogTests(unittest.TestCase):
         self.assertEqual((set_status.id, set_status.state, set_status.note), ("SI-007", "in_progress", "picked up"))
         bare = parser.parse_args(["backlog", "--json"])
         self.assertEqual((bare.func, bare.json), (cli.cmd_backlog, True))
+        styled = parser.parse_args(
+            ["backlog", "set-status", "--id", "SI-007", "--state", "ready", "--note", "owner ops"]
+        )
+        self.assertEqual((styled.state, styled.note), ("ready", "owner ops"))
         with mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit):
-                parser.parse_args(["backlog", "set-status", "--id", "SI-007", "--state", "ready"])
+                parser.parse_args(["backlog", "set-status", "--id", "SI-007", "--state", "gated"])
 
     def test_parser_backlog_options_before_subcommand_are_kept(self) -> None:
         parser = cli.build_parser()
@@ -14247,6 +15118,12 @@ class UpdateTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        patcher = mock.patch.object(
+            canary_slot, "utcnow",
+            return_value=datetime(2026, 12, 31, 19, 20, tzinfo=timezone.utc),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.root = Path(self._tmp.name)
         self.origin = self.root / "origin.git"
         self._run(["git", "init", "--bare", "-b", "main", str(self.origin)])
@@ -14642,6 +15519,24 @@ class DoctorCopilotCheckTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertNotIn("copilot", payload["critical_failures"])
         self.assertTrue(any("copilot" in warning for warning in payload["warnings"]))
+
+    def test_doctor_reports_root_strays_as_a_warning(self) -> None:
+        settings = self._settings()
+        strays = ["artifacts/", "stray.py"]
+        with mock.patch.object(cli.Settings, "load", return_value=settings), mock.patch(
+            "subprocess.run", side_effect=self._missing
+        ), mock.patch.object(
+            cli.checkout_guard, "root_strays", return_value=strays
+        ), mock.patch.dict(os.environ, {"AGENTS_AGENT": "ops"}), mock.patch(
+            "sys.stdout", io.StringIO()
+        ) as out:
+            cli.cmd_doctor(argparse.Namespace(home=str(self.home), json=True))
+        payload = json.loads(out.getvalue().strip().splitlines()[-1])
+        row = next(c for c in payload["checks"] if c["name"] == "root strays")
+        self.assertFalse(row["ok"])
+        self.assertFalse(row["critical"])
+        self.assertIn("artifacts/", row["detail"])
+        self.assertIn("agents/<agent>/artifacts/", row["detail"])
 
 
 class UpdateCheckWarningTests(unittest.TestCase):

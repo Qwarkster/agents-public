@@ -55,6 +55,22 @@ BOOKKEEPING_PREFIXES = (
     "inbox/",
     ".worktrees/",
     "worktrees/",
+    # Root-level QA/output artifacts. Deliverables belong under
+    # ``agents/<agent>/artifacts/`` or ``runtime/artifacts/``, but an agent run on
+    # 2026-12-21 left ``artifacts/towerrpg-a5-step1/qa/*.png`` at the checkout
+    # root; on 2026-12-28 that untracked directory made ``recover()`` refuse and
+    # systemd crash-looped until StartLimitBurst. ``.gitignore`` ignores it too;
+    # this predicate is the safety net for an older checkout or a dirty tree.
+    "artifacts/",
+)
+
+# Known checkout-root output paths that are tolerated by ``recover()`` but are
+# still misplaced deliverables: the health/doctor stray-output probe flags them
+# so agents move outputs under ``agents/<agent>/artifacts/`` or ``runtime/artifacts/``.
+ROOT_OUTPUT_DIRS = ("artifacts",)
+STRAY_OUTPUT_REMEDY = (
+    "move outputs under agents/<agent>/artifacts/ or runtime/artifacts/, "
+    "never the checkout root"
 )
 
 
@@ -249,9 +265,12 @@ def registry_edit_is_redundant(home: Path, *, config_rel: str = REGISTRY_REL) ->
 
     True only when HEAD, the working tree and ``origin/main`` all parse and the
     working tree differs from HEAD solely by extra ``workspace.extra_dirs``
-    entries that ``origin/main`` already lists. Anything else - a grant not yet
-    merged, a project edit, a revoked directory - stays dirty and blocks the
-    move, so no unmerged grant is discarded.
+    entries that ``origin/main`` already lists. Entries are compared by
+    resolved path: ``workspace add`` writes the absolute path while committed
+    grants stay site-neutral (relative to the org root), and both name the
+    same directory. Anything else - a grant not yet merged, a project edit, a
+    revoked directory - stays dirty and blocks the move, so no unmerged grant
+    is discarded.
     """
     work = _read_json(home / config_rel)
     head = _show_json(home, f"HEAD:{config_rel}")
@@ -274,10 +293,25 @@ def registry_edit_is_redundant(home: Path, *, config_rel: str = REGISTRY_REL) ->
     origin_dirs = (origin.get("workspace") or {}).get("extra_dirs") or []
     if not all(isinstance(item, list) for item in (work_dirs, head_dirs, origin_dirs)):
         return False
-    try:
-        return set(head_dirs) <= set(work_dirs) <= set(origin_dirs)
-    except TypeError:
+    work_set = _resolved_extra_dirs(work_dirs, home)
+    head_set = _resolved_extra_dirs(head_dirs, home)
+    origin_set = _resolved_extra_dirs(origin_dirs, home)
+    if work_set is None or head_set is None or origin_set is None:
         return False
+    return head_set <= work_set <= origin_set
+
+
+def _resolved_extra_dirs(entries: list, home: Path) -> set[str] | None:
+    """Resolve ``workspace.extra_dirs`` entries the way runs grant them."""
+    resolved: set[str] = set()
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        path = Path(item).expanduser()
+        if not path.is_absolute():
+            path = home / path
+        resolved.add(str(path.resolve()))
+    return resolved
 
 
 def _unmerged(home: Path) -> list[str]:
@@ -292,17 +326,66 @@ def _blocked_reason(home: Path) -> str | None:
     conflicts = _unmerged(home)
     if conflicts:
         return f"merge conflict in {', '.join(conflicts[:3])}; resolve or abort the merge by hand"
+    porcelain = _porcelain(home)
     code = [
         line[3:].strip()
-        for line in _porcelain(home)
+        for line in porcelain
         if not is_bookkeeping_path(line[3:].strip())
     ]
     if code:
+        untracked = any(
+            line.startswith("??") and not is_bookkeeping_path(line[3:].strip())
+            for line in porcelain
+        )
+        hint = f"; if this is stray output, {STRAY_OUTPUT_REMEDY}" if untracked else ""
         return (
             f"{len(code)} uncommitted code path(s): {', '.join(code[:3])}; "
-            "refusing to move the checkout"
+            f"refusing to move the checkout{hint}"
         )
     return None
+
+
+def root_strays(home: Path) -> list[str] | None:
+    """Untracked checkout-root entries that are not known bookkeeping paths.
+
+    Returns ``None`` when ``home`` is not itself a git checkout root. Reports
+    the paths that would make :func:`recover` refuse, plus known root output
+    directories such as ``artifacts/`` (ignored and tolerated by :func:`recover`
+    but still misplaced agent output the probe should surface). A probe error
+    returns ``[]``.
+    """
+    try:
+        top = _git(home, "rev-parse", "--show-toplevel", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if top.returncode != 0:
+        return None
+    try:
+        if Path(top.stdout.strip()).resolve() != home.resolve():
+            return None
+    except OSError:
+        return None
+    try:
+        listed = _git(
+            home, "ls-files", "--others", "--exclude-standard", "--directory", timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    strays: set[str] = set()
+    if listed.returncode == 0:
+        for line in listed.stdout.splitlines():
+            entry = line.strip()
+            if not entry or is_bookkeeping_path(entry):
+                continue
+            strays.add(entry)
+    for name in ROOT_OUTPUT_DIRS:
+        candidate = home / name
+        if not candidate.is_dir():
+            continue
+        tracked = _git(home, "ls-files", "--error-unmatch", name, timeout=30)
+        if tracked.returncode != 0:
+            strays.add(name + "/")
+    return sorted(strays)
 
 
 def recover(settings: Settings, *, fetch: bool = True) -> dict:

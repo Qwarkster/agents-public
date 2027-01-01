@@ -211,6 +211,31 @@ class GuardRulesParityTests(unittest.TestCase):
             self.assertIs(record["matched"], True)
             self.assertIs(record["legacy_deny"], record["engine_deny"])
 
+    def test_round2_guard_fixes_match_between_legacy_and_engine(self) -> None:
+        cases = (
+            "git push origin +HEAD:refs/heads/agent/x/y",
+            "git push origin HEAD",
+            "git push --force-with-lease origin agent/ops/x",
+            "gh api -X PATCH repos/Qwarkster/agents/pulls/1825 --input /nonexistent/body.json",
+            "gh api --method PUT repos/Qwarkster/agents/branches/main/protection --input /nonexistent/p.json",
+            "gh api --method PUT repos/Qwarkster/agents/pulls/1080/merge --input /nonexistent/m.json",
+            "gh api graphql --input /nonexistent/m.graphql",
+            "gh pr create --title x --body-file /nonexistent/body.md",
+            "cat > /nonexistent/body.md <<'EOF'\ntoken ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA\nEOF\ngh pr create --title x --body-file /nonexistent/body.md",
+            "server & pid=$!; curl -s localhost; kill $pid",
+            "kill $UNKNOWN",
+            "kill $(cat /tmp/srv.pid)",
+        )
+        for command in cases:
+            with self.subTest(command=command):
+                event = self.read_event(command)
+                legacy = self.guard_tool.evaluate(event)
+                engine = guard_rules.evaluate(event)
+                self.assertEqual(
+                    json.dumps(legacy, sort_keys=True),
+                    json.dumps(engine, sort_keys=True),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

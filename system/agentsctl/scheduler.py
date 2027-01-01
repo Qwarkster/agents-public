@@ -7,6 +7,7 @@ scheduled slot, so a restart can never double-fire the same slot.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -20,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import branch_hygiene, corpus_refresh, dead_settle, maintenance, metrics_shadow, panel_shadow, routing, track4_onweek, worktree_lifecycle
+from . import branch_hygiene, corpus_refresh, dead_settle, maintenance, metrics_shadow, panel_hygiene, panel_shadow, routing, track4_onweek, worktree_lifecycle
 from . import db
 from .config import ConfigError, Org, Settings
 from .inbox import Mailbox, enqueue
@@ -421,9 +422,19 @@ def _run_guard(spec: dict, settings: Settings) -> tuple[bool, dict]:
 
 
 #: Zero-LLM jobs run off the supervisor loop and get killed at this deadline.
-#: Kept below the 30m canary cadence so a wedged job cannot erase a slot.
+#: Kept below the shortest 15m canary cadence so a wedged job cannot erase a slot.
 DEFAULT_JOB_TIMEOUT_SECONDS = 600
 JOB_KILL_GRACE_SECONDS = 10.0
+#: Per-job deadline overrides (seconds), used instead of the global default.
+#: The metrics-v2 shadow canary dual-computes two full 7-day snapshots over the
+#: multi-GB runtime DB (~6s idle). During the 2026-12-27T06:15-07:25Z host/DB
+#: contention it took 596-644s, past the 600s default, so the supervisor killed
+#: every slot before it appended its row (06:00:42Z..07:25:17Z gap). 840s covers
+#: that observed slowdown and still expires before the next 15m (900s) slot.
+JOB_TIMEOUTS: dict[str, float] = {
+    metrics_shadow.JOB_NAME: 840.0,
+}
+JOB_ERROR_TAIL_CHARS = 800
 
 
 def run_job(
@@ -439,6 +450,8 @@ def run_job(
         return worktree_lifecycle.run(conn, org, settings, now=now)
     if job == dead_settle.JOB_NAME:
         return dead_settle.run(conn, org, settings, now=now, mailbox=mailbox)
+    if job == panel_hygiene.JOB_NAME:
+        return panel_hygiene.run(conn, org, settings, now=now)
     if job == panel_shadow.JOB_NAME:
         return panel_shadow.run(conn, org, settings, now=now)
     if job == metrics_shadow.JOB_NAME:
@@ -462,9 +475,12 @@ class BackgroundJobs:
     The supervisor loop must never block on a metrics snapshot or a worktree
     purge: each job gets its own process group, SQLite connection and deadline.
     ``submit`` returns as soon as the child is spawned; ``reap`` records its
-    exit and kills anything past ``timeout`` (SIGTERM then SIGKILL after a short
-    grace). Jobs run under their own session so a kill takes their git/gh
-    children too.
+    exit and kills anything past its deadline (SIGTERM then SIGKILL after a
+    short grace). Jobs run under their own session so a kill takes their
+    git/gh children too. A job's combined output is mirrored to
+    ``runtime/logs/scheduler-jobs.log`` and, on a non-zero exit or timeout, the
+    tail is surfaced in ``schedule.error``/``schedule.timeout`` and the
+    supervisor log instead of leaving only an exit code.
     """
 
     def __init__(
@@ -474,17 +490,65 @@ class BackgroundJobs:
         *,
         timeout: float | None = None,
         grace: float | None = None,
+        job_timeouts: dict[str, float] | None = None,
     ) -> None:
         self.settings = settings
         self.location = location
         configured = settings.get_int("AGENTS_SCHED_JOB_TIMEOUT", DEFAULT_JOB_TIMEOUT_SECONDS)
         self.timeout = float(timeout if timeout is not None else max(1, configured))
+        # An explicit timeout= (tests) applies to every job; production uses the
+        # global default plus the per-job overrides (e.g. the metrics canary).
+        self.job_timeouts: dict[str, float] = (
+            {} if timeout is not None else dict(JOB_TIMEOUTS)
+        )
+        if job_timeouts:
+            self.job_timeouts.update({str(k): float(v) for k, v in job_timeouts.items()})
         configured_grace = settings.get_int(
             "AGENTS_SCHED_JOB_KILL_GRACE", int(JOB_KILL_GRACE_SECONDS)
         )
         self.grace = float(grace if grace is not None else max(0, configured_grace))
         self._running: dict[str, dict] = {}
         self._lock = threading.Lock()
+
+    def timeout_for(self, job: str) -> float:
+        """Deadline in seconds for ``job`` (per-job override or global default)."""
+        override = self.job_timeouts.get(job)
+        return float(override) if override is not None else self.timeout
+
+    @staticmethod
+    def _log_token(value: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("._")[:80] or "job"
+
+    def _slot_log_path(self, job: str, schedule_id: str) -> Path:
+        log_dir = Path(self.settings.logs_dir) / "scheduler-jobs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir / f"{self._log_token(schedule_id)}-{self._log_token(job)}.log"
+
+    def _surface_log(self, entry: dict, *, failed: bool) -> str:
+        """Mirror a finished job's new output to scheduler-jobs.log; return tail."""
+        path = entry.get("log_path")
+        offset = int(entry.get("log_offset") or 0)
+        if path is None:
+            return ""
+        try:
+            with Path(path).open("rb") as handle:
+                handle.seek(offset)
+                delta = handle.read(1 << 20)
+        except OSError:
+            delta = b""
+        if delta:
+            shared = Path(self.settings.logs_dir) / "scheduler-jobs.log"
+            try:
+                with shared.open("ab") as handle:
+                    handle.write(delta)
+                    if not delta.endswith(b"\n"):
+                        handle.write(b"\n")
+            except OSError:
+                pass
+        if not failed or not delta:
+            return ""
+        text = delta.decode("utf-8", "replace").strip()
+        return text[-JOB_ERROR_TAIL_CHARS:]
 
     def _command(self, job: str, schedule_id: str, slot: str, now_dt: datetime) -> list[str]:
         return [
@@ -510,6 +574,8 @@ class BackgroundJobs:
         env["PYTHONPATH"] = (
             system_dir + (os.pathsep + existing if existing else "")
         )
+        # Flush partial output before a deadline kill so the error tail is real.
+        env["PYTHONUNBUFFERED"] = "1"
         return env
 
     @staticmethod
@@ -549,8 +615,15 @@ class BackgroundJobs:
         schedule_id: str,
         slot: str,
         now_dt: datetime | None = None,
+        *,
+        requeue: dict | None = None,
     ) -> dict:
-        """Spawn ``job`` unless the same schedule is still running."""
+        """Spawn ``job`` unless the same schedule is still running.
+
+        ``requeue`` carries the schedule row state from before ``fire_due``
+        advanced it, so ``stop()`` can restore the due slot if this job is
+        terminated while still in flight.
+        """
         with self._lock:
             existing = self._running.get(schedule_id)
             if existing is not None:
@@ -563,8 +636,12 @@ class BackgroundJobs:
                     }
                 self._running.pop(schedule_id, None)
         now_dt = now_dt or db.utcnow()
-        log_path = Path(self.settings.logs_dir) / "scheduler-jobs.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        timeout = self.timeout_for(job)
+        log_path = self._slot_log_path(job, schedule_id)
+        try:
+            log_offset = log_path.stat().st_size
+        except OSError:
+            log_offset = 0
         with log_path.open("ab") as handle:
             proc = subprocess.Popen(
                 self._command(job, schedule_id, slot, now_dt),
@@ -582,8 +659,11 @@ class BackgroundJobs:
             "schedule_id": schedule_id,
             "slot": slot,
             "started_at": started,
-            "deadline": started + self.timeout,
-            "timeout": self.timeout,
+            "deadline": started + timeout,
+            "timeout": timeout,
+            "log_path": log_path,
+            "log_offset": log_offset,
+            "requeue": dict(requeue) if requeue else None,
         }
         with self._lock:
             self._running[schedule_id] = entry
@@ -592,7 +672,7 @@ class BackgroundJobs:
             "schedule_id": schedule_id,
             "async": True,
             "pid": proc.pid,
-            "timeout_seconds": self.timeout,
+            "timeout_seconds": timeout,
         }
 
     def reap(self, conn: sqlite3.Connection) -> list[dict]:
@@ -608,13 +688,22 @@ class BackgroundJobs:
             if code is not None:
                 with self._lock:
                     self._running.pop(schedule_id, None)
+                tail = self._surface_log(entry, failed=code != 0)
                 if code != 0:
                     detail = {
                         "job": entry["job"],
                         "exit": code,
                         "elapsed_seconds": elapsed,
                     }
+                    if tail:
+                        detail["error_tail"] = tail
                     db.audit(conn, "scheduler", "schedule.error", schedule_id, detail)
+                    print(
+                        f"[{db.iso()}] scheduler job {entry['job']} ({schedule_id})"
+                        f" exited {code} after {elapsed}s"
+                        + (f": {tail.splitlines()[-1]}" if tail else ""),
+                        file=sys.stderr,
+                    )
                     events.append({"schedule_id": schedule_id, **detail})
                 continue
             if now < entry["deadline"]:
@@ -622,12 +711,21 @@ class BackgroundJobs:
             self._terminate(proc)
             with self._lock:
                 self._running.pop(schedule_id, None)
+            tail = self._surface_log(entry, failed=True)
             detail = {
                 "job": entry["job"],
                 "timeout_seconds": entry["timeout"],
                 "elapsed_seconds": elapsed,
             }
+            if tail:
+                detail["error_tail"] = tail
             db.audit(conn, "scheduler", "schedule.timeout", schedule_id, detail)
+            print(
+                f"[{db.iso()}] scheduler job {entry['job']} ({schedule_id}) timed out"
+                f" after {elapsed}s (deadline {entry['timeout']:.0f}s); killed"
+                + (f": {tail.splitlines()[-1]}" if tail else ""),
+                file=sys.stderr,
+            )
             events.append({"schedule_id": schedule_id, **detail})
         return events
 
@@ -646,15 +744,142 @@ class BackgroundJobs:
             ]
 
     def stop(self) -> None:
-        """Terminate every in-flight job (called when the supervisor stops)."""
+        """Terminate every in-flight job (called when the supervisor stops).
+
+        A job killed mid-run had already had its schedule row advanced past the
+        due slot by ``fire_due``; arm that slot back (next_run, last_run and
+        deferred_json) so the next supervisor boot retries it instead of
+        dropping the row. Completed jobs are left alone.
+        """
         with self._lock:
             items = list(self._running.items())
             self._running.clear()
+        terminated: list[dict] = []
         for _, entry in items:
+            was_running = False
             try:
+                was_running = entry["proc"].poll() is None
                 self._terminate(entry["proc"])
             except Exception:
                 pass
+            try:
+                self._surface_log(entry, failed=False)
+            except Exception:
+                pass
+            if was_running:
+                terminated.append(entry)
+        self._requeue_terminated(terminated)
+
+    def _requeue_terminated(self, entries: list[dict]) -> None:
+        if not entries:
+            return
+        db_path = Path(self.settings.db_path)
+        if not db_path.exists():
+            return
+        try:
+            conn = db.connect(db_path)
+        except Exception:
+            return
+        try:
+            for entry in entries:
+                try:
+                    self._requeue_slot(conn, entry)
+                except Exception:
+                    pass
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _requeue_slot(conn: sqlite3.Connection, entry: dict) -> bool:
+        schedule_id = entry.get("schedule_id")
+        slot = entry.get("slot")
+        if not schedule_id or not slot:
+            return False
+        requeue = entry.get("requeue") or {}
+        row = conn.execute(
+            "SELECT * FROM schedules WHERE id = ?", (schedule_id,)
+        ).fetchone()
+        if row is None or not row["enabled"]:
+            return False
+        if row["last_run"] != slot:
+            return False
+        keys = set(row.keys())
+        has_deferred = "deferred_json" in keys
+        current_deferred = row["deferred_json"] if has_deferred else None
+        if (
+            "advanced_next_run" in requeue
+            and row["next_run"] != requeue["advanced_next_run"]
+        ):
+            return False
+        if (
+            "advanced_deferred_json" in requeue
+            and has_deferred
+            and current_deferred != requeue["advanced_deferred_json"]
+        ):
+            return False
+        previous_last_run = requeue.get("last_run", row["last_run"])
+        previous_deferred = (
+            requeue["deferred_json"] if "deferred_json" in requeue else current_deferred
+        )
+        if has_deferred:
+            cur = conn.execute(
+                "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?, deferred_json = ?"
+                " WHERE id = ? AND enabled = 1 AND last_run = ? AND next_run IS ?"
+                " AND deferred_json IS ?",
+                (
+                    previous_last_run,
+                    slot,
+                    db.iso(),
+                    previous_deferred,
+                    schedule_id,
+                    slot,
+                    row["next_run"],
+                    current_deferred,
+                ),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?"
+                " WHERE id = ? AND enabled = 1 AND last_run = ? AND next_run IS ?",
+                (
+                    previous_last_run,
+                    slot,
+                    db.iso(),
+                    schedule_id,
+                    slot,
+                    row["next_run"],
+                ),
+            )
+        if cur.rowcount <= 0:
+            return False
+        db.audit(
+            conn,
+            "scheduler",
+            "schedule.requeued",
+            schedule_id,
+            {
+                "job": entry.get("job"),
+                "slot": slot,
+                "reason": "supervisor_stop",
+                "previous_next_run": row["next_run"],
+            },
+        )
+        return True
+
+
+def _call_job_runner(job_runner, job, schedule_id, slot, now_dt, requeue):
+    """Call a zero-LLM job runner, passing requeue state when it accepts it."""
+    try:
+        params = inspect.signature(job_runner).parameters.values()
+        accepts = any(
+            param.name == "requeue" or param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in params
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        return job_runner(job, schedule_id, slot, now_dt, requeue=requeue)
+    return job_runner(job, schedule_id, slot, now_dt)
 
 
 def fire_due(
@@ -743,6 +968,10 @@ def fire_due(
         # would then skip/fan out missed slots when the loop unblocks). Anchor on
         # the injected clock (not the wall clock) so a late tick advances from
         # the slot deterministically and tests can control time.
+        previous_last_run = row["last_run"]
+        previous_deferred_json = (
+            row["deferred_json"] if "deferred_json" in row.keys() else None
+        )
         deferral = None
         try:
             next_run = next_slot(spec, db.parse_iso(slot), now_dt, window, location)
@@ -751,11 +980,13 @@ def fire_due(
             db.audit(conn, "scheduler", "schedule.invalid", row["id"], {"error": str(exc)})
             conn.execute("UPDATE schedules SET enabled = 0, updated_at = ? WHERE id = ?", (db.iso(), row["id"]))
             next_run = None
+        advanced_next_run = db.iso(next_run) if next_run else None
+        advanced_deferred_json = db.dumps(deferral) if deferral else None
         conn.execute(
             "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?, deferred_json = ? WHERE id = ?",
             (
-                slot, db.iso(next_run) if next_run else None, db.iso(),
-                db.dumps(deferral) if deferral else None, row["id"],
+                slot, advanced_next_run, db.iso(),
+                advanced_deferred_json, row["id"],
             ),
         )
         if deferral:
@@ -763,9 +994,32 @@ def fire_due(
         if spec.get("job"):
             # Zero-LLM scheduled job: no message, no agent run.
             job = str(spec.get("job") or "")
+            requeue = {
+                "last_run": previous_last_run,
+                "deferred_json": previous_deferred_json,
+                "advanced_next_run": advanced_next_run,
+                "advanced_deferred_json": advanced_deferred_json,
+            }
             try:
                 if job_runner is not None:
-                    detail = job_runner(job, row["id"], slot, now_dt)
+                    detail = _call_job_runner(
+                        job_runner, job, row["id"], slot, now_dt, requeue
+                    )
+                    if (detail or {}).get("busy"):
+                        # Same schedule still running: this due slot was not
+                        # started, so keep it armed for the next loop tick
+                        # instead of consuming it (a late/contended 840s job
+                        # can overlap the next 15m slot and drop its row).
+                        conn.execute(
+                            "UPDATE schedules SET last_run = ?, next_run = ?, updated_at = ?, deferred_json = ? WHERE id = ?",
+                            (
+                                row["last_run"],
+                                slot,
+                                db.iso(),
+                                row["deferred_json"] if "deferred_json" in row.keys() else None,
+                                row["id"],
+                            ),
+                        )
                     db.audit(
                         conn,
                         "scheduler",

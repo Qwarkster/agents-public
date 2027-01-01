@@ -11,7 +11,9 @@ Stages: ``memory_value_ranking`` (SI-247), ``repo_map_relevance`` (SI-237),
 ``prompt_builder_v2`` (Track 3 prompt builder baseline-vs-v2 hashes, no text) and
 ``runner_stages_v2`` (Track 3 runner stage legacy-vs-v2 decision hashes, no values)
 and ``panel_static_v2`` (Track 4 split panel shell/assets equivalence hashes, no HTML) and
-``metrics_v2`` (Track 4 legacy-vs-v2 metrics snapshot digests, no metric values).
+``metrics_v2`` (Track 4 legacy-vs-v2 metrics snapshot digests, no metric values)
+and ``router_fallback`` (Track 4 on-mode v2 exception falling back to legacy;
+see :func:`record_router_fallback`).
 The memory_search keys-only log (``memory_search.jsonl``) feeds later-recall
 scoring alongside shadow rows and memory DB updates.
 """
@@ -34,6 +36,7 @@ STAGE_RUNNER_STAGES_V2 = "runner_stages_v2"
 STAGE_EXPANSION_PROFILE = "expansion_profile"
 STAGE_METRICS_V2 = "metrics_v2"
 STAGE_PANEL_STATIC_V2 = "panel_static_v2"
+STAGE_ROUTER_FALLBACK = "router_fallback"
 KNOWN_STAGES = (
     STAGE_MEMORY_VALUE_RANKING,
     STAGE_REPO_MAP_RELEVANCE,
@@ -45,6 +48,7 @@ KNOWN_STAGES = (
     STAGE_EXPANSION_PROFILE,
     STAGE_METRICS_V2,
     STAGE_PANEL_STATIC_V2,
+    STAGE_ROUTER_FALLBACK,
 )
 # Memory stages whose later recall/re-teach is scored from memory_search and
 # next-session traces (SI-249).
@@ -102,6 +106,47 @@ def write_record(home: Path, stage: str, record: dict) -> bool:
         return True
     except Exception:
         return False
+
+
+_ROUTER_FALLBACK_FIELD_MAX = 96
+
+
+def _bounded_field(value: object, limit: int = _ROUTER_FALLBACK_FIELD_MAX) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def record_router_fallback(
+    home: Path | str | None,
+    *,
+    router: str,
+    shadow_stage: str,
+    error: str,
+    agent: str = "",
+    message_id: str = "",
+    run_id: str = "",
+    op: str = "",
+) -> bool:
+    """Append one bounded on-mode fallback-to-legacy record. Never raises.
+
+    Every router in ``on`` mode still returns the legacy answer when the v2
+    implementation raises; this writes one ``router_fallback`` line with the
+    router name, exception class and short identifiers only - never prompt,
+    event, result or metric payloads. Best effort, like :func:`write_record`.
+    """
+    if home is None:
+        return False
+    record = {
+        "event": "on_fallback",
+        "router": _bounded_field(router),
+        "shadow_stage": _bounded_field(shadow_stage),
+        "error": _bounded_field(error),
+        "agent": _bounded_field(agent),
+        "message_id": _bounded_field(message_id),
+        "run_id": _bounded_field(run_id),
+    }
+    if op:
+        record["op"] = _bounded_field(op)
+    return write_record(Path(home), STAGE_ROUTER_FALLBACK, record)
 
 
 def read_records(home: Path, stage: str) -> list[dict]:

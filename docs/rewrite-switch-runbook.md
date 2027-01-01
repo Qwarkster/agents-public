@@ -9,7 +9,7 @@ with no shadow mode and a zero-LLM canary. Flip to `on` only after the full host
 
 | Flag | Router / replacement | Modes | `copilot.env` | Current | Shadow evidence |
 |---|---|---|---|---|---|
-| `AGENTS_GUARD_ENGINE_V2` | `guard_router.py:27-40`; `guard_rules.py`; `guard-tool.py:2360-2384` | `off/shadow/on` | `:37` | `shadow` | `runtime/usage/shadow/guard_engine_v2.jsonl` |
+| `AGENTS_GUARD_ENGINE_V2` | `guard_router.py:27-40`; `guard_rules.py`; adapter `guard-tool.py:529,553-575` (`ROUTER_FLAG`, `_routed_evaluate`) | `off/shadow/on` | `:37` | `shadow` | `runtime/usage/shadow/guard_engine_v2.jsonl` |
 | `AGENTS_PROMPT_BUILDER_V2` | `prompt_router.py:27-40`; `prompt_builder_v2.py` | `off/shadow/on` | `:38` | `shadow` | `runtime/usage/shadow/prompt_builder_v2.jsonl` |
 | `AGENTS_RUNNER_STAGES_V2` | `runner_router.py:33-48`; `runner_stages_v2.py` | `off/shadow/on` | `:39` | `shadow` | `runtime/usage/shadow/runner_stages_v2.jsonl` |
 | `AGENTS_PANEL_STATIC_V2` | `panel_router.py:24-26`; `web.py:605-623` | `off/on` | absent | `off` | canary `panel_shadow.py:1-20`; `runtime/usage/shadow/panel_static_v2.jsonl` |
@@ -92,7 +92,7 @@ with no shadow mode and a zero-LLM canary. Flip to `on` only after the full host
    curl -s -o /dev/null -w 'panel_asset=%{http_code}\n' http://127.0.0.1:8787/static/panel/panel-core.js  # expect 404
    ```
    `/static/index.html` 200 is the `off`/`shadow` expectation; with `on`, `/` serves the split shell and legacy index 404s (`docs/behaviour-contract.md:757-787`).
-4. On-mode failures fall back to legacy (`prompt_router.py:131-134`, `runner_router.py:117-118`; hook catch `guard-tool.py:2384-2386`).
+4. On-mode failures fall back to legacy (`prompt_router.py:107-158`, fallback `:134-147`; `runner_router.py:97-143`, fallback `:116-130`; adapter catch `guard-tool.py:572-575` with `_record_router_fallback` `:536-550`).
 
 ## 5. Seven-day clock and retirement eligibility
 

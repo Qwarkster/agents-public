@@ -322,6 +322,104 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertIn("other", problems[0])
 
 
+class TowerRpgExceptionTests(unittest.TestCase):
+    """The 2026-12-28 human decision allows Actions for towerrpg only."""
+
+    def test_exempt_set_is_explicit(self) -> None:
+        self.assertEqual(policy.ACTIONS_EXEMPT_PROJECTS, frozenset({"towerrpg"}))
+
+    def test_towerrpg_workflows_are_allowed_locally(self) -> None:
+        text = "on:\n  push:\n  pull_request:\n\njobs: {}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            TriggerTests._write_workflow(Path(tmp), "ci.yml", text)
+            config = {
+                "projects": {
+                    "towerrpg": {"path": tmp},
+                    "demo": {"path": tmp},
+                }
+            }
+            problems = policy.local_violations(config)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("demo/ci.yml", problems[0])
+        self.assertNotIn("towerrpg", problems[0])
+
+    def test_towerrpg_may_opt_into_require_ci(self) -> None:
+        config = {
+            "projects": {
+                "towerrpg": {"merge_policy": {"require_ci": True}},
+                "demo": {"merge_policy": {"require_ci": True}},
+            }
+        }
+        problems = policy.registry_violations(config)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("demo", problems[0])
+        self.assertNotIn("towerrpg", problems[0])
+
+    def test_towerrpg_placeholder_repo_is_exempt_without_gh_calls(self) -> None:
+        config = {"projects": {"towerrpg": {"repo": "example-org/towerrpg"}}}
+        with mock.patch.object(policy, "_gh", side_effect=AssertionError("called")):
+            self.assertEqual(policy.remote_violations(config), [])
+
+    def test_towerrpg_may_enable_actions_and_require_checks(self) -> None:
+        def fake(*args):
+            import json as _json
+
+            path = args[1]
+            if path.endswith("/actions/workflows"):
+                wf = {"id": 1, "name": "CI", "path": ".github/workflows/ci.yml"}
+                return mock.Mock(returncode=0, stdout=_json.dumps({"workflows": [wf]}), stderr="")
+            if "/contents/.github/workflows/ci.yml" in path:
+                import base64
+
+                body = base64.b64encode(b"on:\n  push:\n\njobs: {}\n").decode()
+                return mock.Mock(
+                    returncode=0,
+                    stdout=_json.dumps({"content": body}),
+                    stderr="",
+                )
+            if path.endswith("/actions/permissions"):
+                return mock.Mock(returncode=0, stdout='{"enabled": true}', stderr="")
+            if path.endswith("/protection"):
+                checks = {"strict": True, "contexts": ["ci", "guard/org-tooling-cap"]}
+                return mock.Mock(
+                    returncode=0,
+                    stdout=_json.dumps({"required_status_checks": checks}),
+                    stderr="",
+                )
+            raise AssertionError(args)
+
+        config = {"projects": {"towerrpg": {"repo": "Qwarkster/towerrpg"}}}
+        with mock.patch.object(policy, "_gh", side_effect=fake):
+            self.assertEqual(policy.remote_violations(config), [])
+
+    def test_other_projects_keep_the_ban(self) -> None:
+        def fake(*args):
+            import json as _json
+
+            path = args[1]
+            if path.endswith("/actions/workflows"):
+                return mock.Mock(returncode=0, stdout='{"workflows": []}', stderr="")
+            if path.endswith("/actions/permissions"):
+                return mock.Mock(
+                    returncode=0, stdout=_json.dumps({"enabled": True}), stderr=""
+                )
+            if path.endswith("/protection"):
+                checks = {"strict": True, "contexts": ["ci"]}
+                return mock.Mock(
+                    returncode=0,
+                    stdout=_json.dumps({"required_status_checks": checks}),
+                    stderr="",
+                )
+            raise AssertionError(args)
+
+        config = {"projects": {"other": {"repo": "example-org/other"}}}
+        with mock.patch.object(policy, "_gh", side_effect=fake):
+            problems = policy.remote_violations(config)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any("Actions is enabled" in p for p in problems))
+        self.assertTrue(any("requires status checks" in p for p in problems))
+
+
 class StaleRegistryTests(unittest.TestCase):
     """A listed workflow whose file is gone cannot trigger and is inert."""
 

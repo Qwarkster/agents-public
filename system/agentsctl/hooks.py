@@ -842,12 +842,12 @@ def tool_failure_class(code: str, message: str, data: dict) -> str:
     message/exit-code matcher lives in ``metrics.classify_tool_error`` so stored
     completions are reclassified with exactly the same rules.
     """
-    from . import metrics  # local: keeps the hooks import used by config light
+    from . import metrics_shared  # local: keeps the hooks import used by config light
 
-    return metrics.classify_tool_error(
+    return metrics_shared.classify_tool_error(
         str(message or "")[:ERROR_MESSAGE_LIMIT],
         code=code,
-        exit_code=metrics.tool_exit_code(data),
+        exit_code=metrics_shared.tool_exit_code(data),
     )
 
 
@@ -886,9 +886,9 @@ def tool_fail_payload(
     call_id = data.get("toolCallId") or data.get("tool_call_id")
     tool = (tool_names or {}).get(str(call_id)) if call_id else None
     tool = str(tool or data.get("toolName") or data.get("name") or "tool")
-    from . import metrics  # local: the tool-error extractor lives with the taxonomy
+    from . import metrics_shared  # local: the tool-error extractor lives with the taxonomy
 
-    code, message = metrics.tool_error(data)
+    code, message = metrics_shared.tool_error(data)
     attempt = 1
     if attempts is not None:
         attempt = int(attempts.get(tool, 0)) + 1

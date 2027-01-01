@@ -47,7 +47,7 @@ from math import comb
 from pathlib import Path
 from typing import Any, Callable
 
-from . import dispatch_routing, gates, prompts, result_guard
+from . import dispatch_routing, gates, prompt_blocks, result_guard
 
 SYSTEM_DIR = Path(__file__).resolve().parents[1]
 ORG_ROOT = SYSTEM_DIR.parent
@@ -780,10 +780,10 @@ def _linked_skills(agent_name: str) -> list[str]:
 
 def _fresh_profile_index(root: Path, agent_name: str, linked: list[str]) -> str:
     profile_dir = root / "agents" / agent_name
-    block, _ = prompts._skills_index_block(
+    block, _ = prompt_blocks._skills_index_block(
         profile_dir,
         root,
-        prompts.DEFAULT_SKILLS_BYTES,
+        prompt_blocks.DEFAULT_SKILLS_BYTES,
         linked_skills=linked,
     )
     return block
@@ -794,7 +794,7 @@ def _tokens(text: str) -> set[str]:
 
 
 def _skill_trigger_text(skill: SkillPath) -> str:
-    text = prompts._skill_description(skill.path)
+    text = prompt_blocks._skill_description(skill.path)
     if skill.surface == "shared":
         when = _skill_frontmatter(skill.path).get("when-to-load", "")
         if when:
@@ -832,7 +832,7 @@ def _check_skill_task(
             f"fixture agent {fixture.agent!r} does not match profile owner"
             f" {skill.agent!r}"
         )
-    current_trigger = _squash(prompts._skill_description(skill.path))
+    current_trigger = _squash(prompt_blocks._skill_description(skill.path))
     if current_trigger != fixture.trigger:
         return False, (
             f"trigger changed: fixture expects {fixture.trigger!r}, skill has"
@@ -898,7 +898,9 @@ def skill_task_specs(
     fixtures, fixture_errors = load_skill_task_fixtures(fixtures_dir)
     all_skills = discover_skills(repo_root)
     superseded = {
-        skill.name for skill in all_skills if prompts.skill_superseded_by(skill.path)
+        skill.name
+        for skill in all_skills
+        if prompt_blocks.skill_superseded_by(skill.path)
     }
     active = [skill for skill in all_skills if skill.name not in superseded]
     active_by_name: dict[str, SkillPath] = {}

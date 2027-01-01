@@ -33,7 +33,7 @@ that these verbs implement is [`docs/behaviour-contract.md`](behaviour-contract.
 | metrics | Read-only metrics, spend, budget, context-budget, corpus and tool-recipe queries; no mutations. | rows 5, 7 | `ops` | row 5 tests (`test_metrics.py`, `test_metrics_window.py`, `test_metrics_budget_headroom.py`, `test_cost_per_deliverable.py`, `test_task_stage_costs.py`, `test_segment_cost_ledger.py`); row 7 tests (`test_corpus.py`, `test_replay_history.py`, `test_equivalence.py`, `test_failure_corpus.py`) |
 | backlog | Self-improvement backlog rows and cheap org work checks for schedule guards. | rows 1, 5 | `ops` | row 1 tests (`test_org_json_schema.py`, `test_track0_freeze.py`, `test_core.py`); row 5 test (`test_backlog.py`) |
 | config | Typed org.json loader and audit, schedule store, agent profiles, location and guard pre-action checks. | rows 1, 2, 5 | `ops` | row 1 tests (`test_org_json_schema.py`, `test_config_prompt_keys.py`, `test_track0_freeze.py`, `test_peak_window.py`, `test_offpeak_dispatch.py`); row 2 tests (`test_tool_guard_hook.py`, `test_guard_differential.py`, `test_guard_approval.py`); row 5 test (`test_help.py`) |
-| operator/system | Supervisor loop and restart, deploy/watchdog, web panel serving, retention/disk/backup, project setup and PR policy views. | rows 1, 5, 6, 8 | `ops` (row 6 panel markup/client JS with `frontend`) | row 6 tests (`test_web_state.py`, `test_web_queue.py`, `test_web_prs.py`, `test_static_index.py`, `test_panel_selection.py`, `test_panel_boot.py`, `test_panel_drift.py`); rows 5 and 8 tests as listed above |
+| operator/system | Supervisor loop and restart, deploy/watchdog, web panel serving, retention/disk/backup, project setup, project plans state/API and PR policy views. | rows 1, 5, 6, 8 | `ops` (row 6 panel markup/client JS with `frontend`) | row 6 tests (`test_web_state.py`, `test_web_queue.py`, `test_web_prs.py`, `test_static_index.py`, `test_panel_selection.py`, `test_panel_boot.py`, `test_panel_drift.py`, `test_plans.py`); rows 5 and 8 tests as listed above |
 
 Every row above names its boundary, owner and tests per
 `docs/rewrite-module-map.md`; the module map row is the source when it changes.
@@ -51,7 +51,7 @@ Every row above names its boundary, owner and tests per
 | `inbox` | alias of `ls` (list messages) | — |
 | `show` | show one message with runs and result, or one agent and its profile | — |
 | `result` | print the canonical external payload bytes for one task (poll == callback) | — |
-| `finish` | one-call edit-safe `result.json` writer; validates the done repo-work `verify` rule before writing and can append journal/outbox | `--status`, `--summary`, `--verify` (done repo work), `--artifact type\|url\|description`, `--journal`, `--outbox to\|subject\|body` |
+| `finish` | one-call edit-safe `result.json` writer; use it first (manual `edit` is the fallback): it merge-writes the checkpoint, validates the done repo-work `verify` rule before writing and can append journal/outbox; omitting `--summary` preserves the existing summary | `--status`, `--summary`, `--summary-file`, `--verify` (done repo work), `--verify-cwd`, `--verify-only`, `--artifact type\|url\|description`, `--next-action <json>`, `--next-action-file`, `--from-json`/`--result-file`, `--memory key=value`, `--question`, `--journal`, `--outbox to\|subject\|body` |
 | `status` | agents, queues and costs | — |
 | `ungate` | release a gated queued message by hand (audited) | — |
 | `chain` | plan, apply or show a chain of gated messages (docs/gating.md) | `apply`: create every link in order or none; `plan`: validate a chain file; create nothing; `show`: ordered chain containing one link |
@@ -62,7 +62,7 @@ Every row above names its boundary, owner and tests per
 | `logs` | tail a run transcript | — |
 | `retry` | requeue a failed or dead message | — |
 | `dismiss` | close needs_input/dead messages that need no answer | — |
-| `acknowledge` | close user_review reports/questions (idempotent) | — |
+| `acknowledge` | close user_review reports or mark user_answer answers read (idempotent) | — |
 | `ack` | alias of `acknowledge` | — |
 | `cancel` | cancel a queued or running message | — |
 | `claims` | list live intent claims and the runs they produced (SI-049) | — |
@@ -106,7 +106,7 @@ Every row above names its boundary, owner and tests per
 | Verb | Purpose | Subcommands |
 |---|---|---|
 | `backlog` | show or update the self-improvement backlog | `add`: append one new backlog row (refuses an existing id); `doctor`: report backlog drift (read-only: stale gates, merged PRs behind open rows, duplicate item rows); `list`: list backlog rows; `set-status`: update one existing backlog row in place (never adds rows) |
-| `work` | cheap org work checks for schedule guards | `clean-completed`: dismiss dead/failed messages whose linked run is done or cited PR is MERGED; `coalesce`: cancel queued tasks that repeat the same deploy target; `doctor`: report queued messages whose gate can never release (walks queued blockers recursively; also asks gh about pr:/repo: blockers); `has-work`: exit 0 when queue/blockers need attention; `join`: show a parent's fan-in state and its one roll-up report; `retry-root`: requeue the terminal root of a deadlocked gated chain once (audited) |
+| `work` | cheap org work checks for schedule guards | `clean-completed`: dismiss dead/failed messages whose linked run is done or cited PR is MERGED; `coalesce`: cancel queued tasks that repeat the same deploy target; `doctor`: report queued messages whose gate can never release (walks queued blockers recursively; also asks gh about pr:/repo: blockers); `has-work`: exit 0 when queue/blockers need attention and exit 1 when `work=false` (do not chain in `&&` without handling exit 1); `join`: show a parent's fan-in state and its one roll-up report; `retry-root`: requeue the terminal root of a deadlocked gated chain once (audited) |
 
 ### config
 
@@ -120,6 +120,7 @@ Every row above names its boundary, owner and tests per
 | `location` | show this host's location and peer sites | — |
 | `guard` | pre-action checks for steps that cannot be undone | `approve`: turn one pending guard denial into a one-use approval token (SI-245); `merge`: exit 0 only when a lead may merge the PR now (ready=true, read live) |
 | `skills` | lint the shared on-demand skills catalog against org/SKILLS.md | `lint`: check shared skill files, frontmatter, cap and catalog rows |
+| `track4` | Track 4 lift-day read-only gate checks (zero-LLM, no network or writes) | `onweek`: verify the five v2 flags, post-flip canaries, shadow-log stasis and expansion close-out, and print the additive `lift_gates` G1-G7 `go\|pending\|no_go\|manual` status with overall `GO\|NO-GO\|PENDING` verdict and blocking list |
 
 ### operator/system
 
@@ -140,7 +141,8 @@ Every row above names its boundary, owner and tests per
 | `prune` | delete old finished messages, runs and runtime files | — |
 | `gc` | report or reclaim runtime evidence, never referenced files | — |
 | `disk` | report temp/cache file hotspots or reclaim the trigram cache | `growth`: measure project dirs and flag size/growth anomalies; `prune`: reclaim retired trigram generations and a stale over-cap index; `report`: flag single files at or above the size cap; `space`: report free/total space for configured disk roots |
-| `backup` | create, list and restore durable-state backups | `create`: write a backup archive; `list`: list local backups; `restore`: extract or install a backup |
+| `backup` | create, list, check, prune, put and restore durable-state backups; common area is `runtime/backups/<project>/` (see docs/backup-area.md) | `create`: write a backup archive; `list`: list local backups; `restore`: extract or install a backup; `check`: list latest backup per project and freshness (`--project`, `--max-age-hours`, `--json`, exit 1 if stale/missing); `prune`: keep newest backups per series and drop stale sidecars (dry-run unless `--apply`, `--keep N`, `--project`); `put`: store a backup file/dir in the common area and prune; `migrate`: move scattered legacy backup dirs into the common area (dry-run unless `--apply`) |
 | `project` | bootstrap a new project from a stack template | `backfill`: infer missing message projects from paths, refs, branch and worktree; `doctor`: run each project's configured setup commands (bypasses the stamp); `new`: scaffold, create the repo, register policy and grant |
+| `plan` | discover project plan docs, persist active/inactive state, guard and record the plan tick | `has-work`: exit 0 only when an active plan lacks a covering queued/claimed/running task (schedule guard; `--skip-queued` skips while a plan-tick task is in flight); `ignore`: set a plan's state to `ignored`; `list`: list plan documents and state (`--project <slug>`, `--json`); `record`: record plan-tick run and task-creation evidence (`plan.tick.record` audit + `runtime/usage/plan_tick.jsonl`); `register`: pin an existing markdown doc as a plan; `set`: set a plan `active`, `inactive` or `ignored` (persisted in `runtime/plans.json`; audited) |
 | `test` | test-lane routing (lane='test') | `request`: enqueue a test run and park the parent (frees its slot) |
-| `pr` | inspect pull requests against project policy | `event`: handle a PR submission event (opened/reopened/synchronize/ready_for_review) and enqueue pm triage promptly; `has-work`: exit 0 when open PRs exist (schedule guard); `overlap`: report PRs whose changed paths and title intent overlap (advisory); `status`: list PRs and evaluate merge readiness; `submitted`: alias of `event`; `tests`: show the scoped test command for a PR's changed files |
+| `pr` | inspect pull requests against project policy | `event`: handle a PR submission event (opened/reopened/synchronize/ready_for_review) and enqueue pm triage promptly; `has-work`: exit 0 when open PRs exist, exit 1 otherwise (schedule guard); `overlap`: report PRs whose changed paths and title intent overlap (advisory); `status`: list PRs and evaluate merge readiness; `submitted`: alias of `event`; `tests`: show the scoped test command for a PR's changed files |

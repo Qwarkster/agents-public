@@ -965,6 +965,67 @@ class IngressAttributionTests(unittest.TestCase):
             attribution.SOURCE_INFERRED,
         )
 
+    def test_panel_referenced_messages_preserve_the_attribution_marker(self) -> None:
+        fake = type("FakeHandler", (), {})()
+        fake.settings = self.settings
+        fake.org = self.org
+        fake.headers = {}
+        fake.client_address = ("127.0.0.1", 0)
+        fake._org = lambda: self.org
+        fake._conn = lambda: db.connect(self.settings.db_path)
+        result = web.Handler._create_message(
+            fake,
+            {
+                "to": "main",
+                "subject": "fix projects/upstream-app/x.py",
+                "body": "details",
+                "refs": {
+                    "referenced_messages": ["msg_aaa", "msg_aaa", "msg_bbb"],
+                    attribution.SOURCE_KEY: "explicit",
+                },
+            },
+        )
+        row = self.row(result["id"])
+        refs = db.loads(row["refs_json"], {})
+        self.assertEqual(refs["referenced_messages"], ["msg_aaa", "msg_bbb"])
+        self.assertEqual(refs[attribution.SOURCE_KEY], attribution.SOURCE_INFERRED)
+        # The attached ids are not project evidence on their own.
+        plain = web.Handler._create_message(
+            fake,
+            {
+                "to": "main",
+                "subject": "tidy the porch light",
+                "body": "not tied to any checkout",
+                "refs": {"referenced_messages": ["msg_upstream_app"]},
+            },
+        )
+        plain_row = self.row(plain["id"])
+        self.assertIsNone(plain_row["project"])
+        plain_refs = db.loads(plain_row["refs_json"], {})
+        self.assertEqual(plain_refs["referenced_messages"], ["msg_upstream_app"])
+        self.assertNotIn(attribution.SOURCE_KEY, plain_refs)
+
+    def test_panel_create_message_unassigned_project_has_no_tag(self) -> None:
+        fake = type("FakeHandler", (), {})()
+        fake.settings = self.settings
+        fake.org = self.org
+        fake.headers = {}
+        fake.client_address = ("127.0.0.1", 0)
+        fake._org = lambda: self.org
+        fake._conn = lambda: db.connect(self.settings.db_path)
+        for project, recipient in (("", "main"), (None, "implementer")):
+            result = web.Handler._create_message(
+                fake,
+                {"to": recipient, "project": project,
+                 "subject": "tidy the porch light %s" % (project if project else "blank"),
+                 "body": "not tied to any registered checkout"},
+            )
+            row = self.row(result["id"])
+            self.assertIsNone(row["project"])
+            self.assertNotIn(
+                attribution.SOURCE_KEY, db.loads(row["refs_json"], {})
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

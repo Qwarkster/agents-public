@@ -94,6 +94,36 @@ class CheckoutGuardTestCase(unittest.TestCase):
             self.assertTrue(checkout_guard.is_bookkeeping_path(path), path)
         self.assertFalse(checkout_guard.is_bookkeeping_path("system/agentsctl/watchdog.py"))
 
+    def test_root_artifacts_are_bookkeeping(self) -> None:
+        # 2026-12-28: stray QA PNGs under a root-level artifacts/ directory
+        # blocked recover() and crash-looped the supervisor.
+        self.assertTrue(
+            checkout_guard.is_bookkeeping_path(
+                "artifacts/towerrpg-a5-step1/qa/hero_fighter-lod-side-by-side.png"
+            )
+        )
+        self.assertTrue(checkout_guard.is_bookkeeping_path("artifacts/"))
+        self.assertFalse(checkout_guard.is_bookkeeping_path("artifacts_notes.py"))
+
+    def test_root_strays_reports_unexpected_root_output(self) -> None:
+        self._repo()
+        (self.home / "artifacts" / "qa").mkdir(parents=True)
+        (self.home / "artifacts" / "qa" / "shot.png").write_text("x", encoding="utf-8")
+        (self.home / "screenshots").mkdir()
+        (self.home / "screenshots" / "shot.png").write_text("x", encoding="utf-8")
+        (self.home / "stray.py").write_text("x", encoding="utf-8")
+        (self.home / "runtime" / "logs").mkdir(parents=True)
+        (self.home / "runtime" / "logs" / "x.log").write_text("x", encoding="utf-8")
+        (self.home / "replay_pid5.log").write_text("", encoding="utf-8")
+
+        self.assertEqual(
+            checkout_guard.root_strays(self.home),
+            ["artifacts/", "screenshots/", "stray.py"],
+        )
+        other = self.root / "not-a-repo"
+        other.mkdir()
+        self.assertIsNone(checkout_guard.root_strays(other))
+
     def test_bookkeeping_dirt_does_not_block_recovery(self) -> None:
         self._repo()
         (self.home / "agents" / "ops" / "memory").mkdir(parents=True)
@@ -170,6 +200,70 @@ class CheckoutGuardTestCase(unittest.TestCase):
         self.assertTrue(result["recovered"], result)
         self.assertEqual(self._branch(), "main")
         self.assertTrue((self.home / "replay_pid20.log").exists())
+
+    def test_stray_root_artifacts_do_not_block_fast_forward(self) -> None:
+        # 2026-12-28: untracked artifacts/towerrpg-a5-step1/qa/*.png at the
+        # checkout root made recover() refuse to fast-forward, so systemd
+        # restarted the supervisor until StartLimitBurst and the watchdog
+        # escalated without healing.
+        origin = self.root / "origin.git"
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(origin)],
+            check=True, capture_output=True,
+        )
+        self._repo()
+        (self.home / ".gitignore").write_text("/artifacts/\n", encoding="utf-8")
+        self._git("add", ".gitignore")
+        self._commit(".gitignore")
+        self._git("remote", "add", "origin", str(origin))
+        self._git("push", "-u", "origin", "main")
+        qa = self.home / "artifacts" / "towerrpg-a5-step1" / "qa"
+        qa.mkdir(parents=True)
+        png = qa / "hero_fighter-lod-side-by-side.png"
+        png.write_text("png", encoding="utf-8")
+
+        other = self.root / "other"
+        subprocess.run(["git", "clone", str(origin), str(other)], check=True, capture_output=True)
+        (other / "new.txt").write_text("y", encoding="utf-8")
+        self._git("add", "new.txt", cwd=other)
+        self._git("-c", "user.email=t@t", "-c", "user.name=T", "commit", "-m", "upstream", cwd=other)
+        self._git("push", "origin", "main", cwd=other)
+
+        result = checkout_guard.recover(self.settings)
+
+        self.assertTrue(result["recovered"], result)
+        self.assertEqual(
+            self._git("rev-parse", "HEAD").stdout, self._git("rev-parse", "origin/main").stdout
+        )
+        self.assertTrue(png.exists())
+
+    def test_untracked_root_code_path_still_blocks_fast_forward(self) -> None:
+        origin = self.root / "origin.git"
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(origin)],
+            check=True, capture_output=True,
+        )
+        self._repo()
+        self._git("remote", "add", "origin", str(origin))
+        self._git("push", "-u", "origin", "main")
+        (self.home / "new_script.py").write_text("print('x')\n", encoding="utf-8")
+
+        other = self.root / "other"
+        subprocess.run(["git", "clone", str(origin), str(other)], check=True, capture_output=True)
+        (other / "new.txt").write_text("y", encoding="utf-8")
+        self._git("add", "new.txt", cwd=other)
+        self._git("-c", "user.email=t@t", "-c", "user.name=T", "commit", "-m", "upstream", cwd=other)
+        self._git("push", "origin", "main", cwd=other)
+
+        result = checkout_guard.recover(self.settings)
+
+        self.assertFalse(result["recovered"])
+        self.assertIn("uncommitted code", result["reason"])
+        self.assertIn("new_script.py", result["reason"])
+        self.assertNotEqual(
+            self._git("rev-parse", "HEAD").stdout, self._git("rev-parse", "origin/main").stdout
+        )
+        self.assertTrue((self.home / "new_script.py").exists())
 
     def test_merge_conflict_blocks_recovery(self) -> None:
         self._repo()
@@ -265,6 +359,28 @@ class CheckoutGuardTestCase(unittest.TestCase):
         )
         self.assertEqual(json.loads(registry.read_text(encoding="utf-8")), upstream)
         self.assertIn("redundant", " ".join(report["actions"]))
+        self.assertEqual(self._git("status", "--porcelain").stdout.strip(), "")
+
+    def test_relative_upstream_grant_matches_absolute_workspace_add(self) -> None:
+        # ``workspace add`` writes the resolved absolute path; committed grants
+        # are site-neutral relative entries. Both name the same directory, so
+        # the dirty edit holds no work and must not block the fast-forward.
+        relative = "../outside-grant"
+        absolute = str((self.home / relative).resolve())
+        registry, upstream = self._registry_checkout(
+            upstream_extra=["/projects", relative],
+            upstream_projects={},
+        )
+        local = {
+            "projects": {"agents": {}},
+            "workspace": {"extra_dirs": ["/projects", absolute]},
+        }
+        registry.write_text(json.dumps(local), encoding="utf-8")
+
+        report = checkout_guard.recover(self.settings)
+
+        self.assertTrue(report["recovered"], report)
+        self.assertEqual(json.loads(registry.read_text(encoding="utf-8")), upstream)
         self.assertEqual(self._git("status", "--porcelain").stdout.strip(), "")
 
     def test_unmerged_workspace_grant_still_blocks_fast_forward(self) -> None:

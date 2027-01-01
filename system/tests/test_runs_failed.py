@@ -131,6 +131,23 @@ class RunsFailedTests(unittest.TestCase):
         self.assertIn("run_bad", output)
         self.assertNotIn("run_ok", output)
 
+    def test_restarted_runs_are_not_failures(self) -> None:
+        self.add_run(
+            "run_restart",
+            status="restarted",
+            exit_code=143,
+            error="supervisor stopped run for restart: external_sigterm",
+        )
+        self.add_run("run_bad", error="kaput")
+        code, output = self.runs()
+        self.assertEqual(code, 0)
+        self.assertIn("run_bad", output)
+        self.assertNotIn("run_restart", output)
+        code, output = self.runs(failed=False)
+        self.assertEqual(code, 0)
+        self.assertIn("run_restart", output)
+        self.assertIn("restarted", output)
+
     def test_json_shape_and_newest_first(self) -> None:
         self.add_run("run_old", error="old failure", started_at="2026-11-18T10:00:00Z")
         self.add_run("run_new", error="new failure", started_at="2026-11-19T10:00:00Z")

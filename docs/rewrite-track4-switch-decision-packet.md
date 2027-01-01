@@ -17,17 +17,17 @@ is touched.
 
 | Flag | Phase / PR | Current state (`copilot.env`) | Gating verdict (UTC) | Contract citation |
 |---|---|---|---|---|
-| `AGENTS_GUARD_ENGINE_V2` | Track 3 phase 2, PR #1574; `guard_router.py` | `shadow` at `copilot.env:37` | `sched_track4_soak_verify` 2026-12-25T09:17Z, window Tfix=2026-12-24T09:04:48Z..2026-12-25T09:04:48Z | `docs/behaviour-contract.md:184-256` (sec 3 guard rules/hooks), `:829-830` (guard engine v2 caps) |
-| `AGENTS_PROMPT_BUILDER_V2` | Track 3 phase 3, PR #1576; `prompt_router.py` | `shadow` at `copilot.env:38` | same 2026-12-25T09:17Z soak verdict | `docs/behaviour-contract.md:374-389` (sec 5 prompt builder v2) |
-| `AGENTS_RUNNER_STAGES_V2` | Track 3 phase 4, PR #1577; `runner_router.py` | `shadow` at `copilot.env:39` | same 2026-12-25T09:17Z soak verdict | `docs/behaviour-contract.md:390-405` (sec 5 runner stages v2) |
-| `AGENTS_PANEL_STATIC_V2` | Track 3 phase 6 switch prep, PR #1588 `cd8c77a`; `panel_router.py` | absent, default `off` (no `copilot.env` line) | `sched_panel_static_soak_verify` 2026-12-25T01:30Z, host-day 2026-12-24T01:16:24Z..2026-12-25T01:16:24Z | `docs/behaviour-contract.md:757-790` (sec 13 split panel) |
-| `AGENTS_METRICS_V2` | Track 3 phase 5, PR #1578 `ae4f102`; `metrics_router.py` | unset/off (no `copilot.env` line) | `sched_metrics_v2_soak_verify` 2026-12-25T11:15Z, window 2026-12-24T10:45:35Z..2026-12-25T10:45:35Z | `docs/behaviour-contract.md:568-595`, `:749-756` (sec 13 panel metrics) |
+| `AGENTS_GUARD_ENGINE_V2` | Track 3 phase 2, PR #1574; `guard_router.py` | `shadow` at `copilot.env:37` | `sched_track4_soak_verify` 2026-12-25T09:17Z, window Tfix=2026-12-24T09:04:48Z..2026-12-25T09:04:48Z | `docs/behaviour-contract.md:200-285` (sec 3 guard rules/hooks), `:948-952` (guard engine v2 caps) |
+| `AGENTS_PROMPT_BUILDER_V2` | Track 3 phase 3, PR #1576; `prompt_router.py` | `shadow` at `copilot.env:38` | same 2026-12-25T09:17Z soak verdict | `docs/behaviour-contract.md:411-428` (sec 5 prompt builder v2) |
+| `AGENTS_RUNNER_STAGES_V2` | Track 3 phase 4, PR #1577; `runner_router.py` | `shadow` at `copilot.env:39` | same 2026-12-25T09:17Z soak verdict | `docs/behaviour-contract.md:429-444` (sec 5 runner stages v2) |
+| `AGENTS_PANEL_STATIC_V2` | Track 3 phase 6 switch prep, PR #1588 `cd8c77a`; `panel_router.py` | absent, default `off` (no `copilot.env` line) | `sched_panel_static_soak_verify` 2026-12-25T01:30Z, host-day 2026-12-24T01:16:24Z..2026-12-25T01:16:24Z | `docs/behaviour-contract.md:848-895` (sec 13 split panel) |
+| `AGENTS_METRICS_V2` | Track 3 phase 5, PR #1578 `ae4f102`; `metrics_router.py` | unset/off (no `copilot.env` line) | `sched_metrics_v2_soak_verify` 2026-12-25T11:15Z, window 2026-12-24T10:45:35Z..2026-12-25T10:45:35Z | `docs/behaviour-contract.md:645-681`, `:840-847` (CLI/metrics v2, sec 13 panel metrics) |
 
-Verdict schedule specs are `system/config/schedules.json:81-124`; schedule
-semantics are `docs/behaviour-contract.md:407-489` (sec 6). The phase 6
+Verdict schedule specs are `system/config/schedules.json:92-136`; schedule
+semantics are `docs/behaviour-contract.md:446-566` (sec 6). The phase 6
 expansion close-out (`sched_expansion_week_verify`, 2026-12-31T03:30Z) is a
 trial cap profile, not a retirement router, and is outside this decision
-(`docs/rewrite-retirement-audit.md:44`).
+(`docs/rewrite-retirement-audit.md:54`).
 
 ## 2. Exact decision requested from the human
 
@@ -37,8 +37,8 @@ per verdict, `AGENTS_PANEL_STATIC_V2` and `AGENTS_METRICS_V2` to `on`, then
 restarting the supervisor to start the seven-day `on` clock?
 
 Only a host operator (not an agent run) may edit `copilot.env`
-(`docs/rewrite-switch-runbook.md:96-105`, `org/WORKFLOWS.md:200-202`; guard rule
-`docs/behaviour-contract.md:221`). The exact edit to `/home/user/projects/agents/copilot.env`
+(`docs/rewrite-switch-runbook.md:43-45`, `org/WORKFLOWS.md:200-202`; guard rule
+`docs/behaviour-contract.md:241-243`). The exact edit to `/home/user/projects/agents/copilot.env`
 (host-local, `chmod 600`, never committed) is:
 
 - Change lines 37-39 from `shadow` to `on`:
@@ -48,12 +48,12 @@ Only a host operator (not an agent run) may edit `copilot.env`
   39 AGENTS_RUNNER_STAGES_V2=on
   ```
 - Optional, only if the 2026-12-25T01:30Z panel verdict is green: add after
-  line 39 (switch runbook sec 3.1, `docs/rewrite-switch-runbook.md:107-117`):
+  line 39 (switch runbook sec 3.1, `docs/rewrite-switch-runbook.md:49-50`):
   ```text
   AGENTS_PANEL_STATIC_V2=on
   ```
 - Optional, only if the 2026-12-25T11:15Z metrics verdict is green: append
-  (metrics runbook sec 3.1, `docs/rewrite-switch-metrics-v2-runbook.md:65-69`):
+  (metrics runbook sec 3.1, `docs/rewrite-switch-metrics-v2-runbook.md:73-76`):
   ```text
   AGENTS_METRICS_V2=on
   ```
@@ -63,7 +63,7 @@ Only a host operator (not an agent run) may edit `copilot.env`
 Cited from the runbooks; no command here was executed by this slice.
 
 1. **Restart request/pending** after the operator edit (switch runbook sec 3.2,
-   `docs/rewrite-switch-runbook.md:118-133`; `README.md:168-170`):
+   `docs/rewrite-switch-runbook.md:51-58`; `README.md:168-170`):
    ```bash
    ./agentsctl restart request --reason "Track 4 flags on" --by ops
    ./agentsctl restart pending
@@ -73,7 +73,7 @@ Cited from the runbooks; no command here was executed by this slice.
    a new `supervisor started: pid=..., build=<sha>` in
    `runtime/logs/supervisor.log` and `./agentsctl restart status` exits 0.
 2. **Live-env / unit check** (switch runbook sec 3.3,
-   `docs/rewrite-switch-runbook.md:134-142`):
+   `docs/rewrite-switch-runbook.md:60-70`):
    ```bash
    grep -nE '^AGENTS_(GUARD_ENGINE_V2|PROMPT_BUILDER_V2|RUNNER_STAGES_V2|PANEL_STATIC_V2|METRICS_V2)=' copilot.env
    for u in agentsctl.service agentsctl-web.service; do
@@ -83,8 +83,8 @@ Cited from the runbooks; no command here was executed by this slice.
    done
    ```
 3. **Per-flag behaviour checks** (switch runbook sec 3.3,
-   `docs/rewrite-switch-runbook.md:143-151`; metrics runbook sec 3.3-3.5,
-   `docs/rewrite-switch-metrics-v2-runbook.md:81-103`):
+   `docs/rewrite-switch-runbook.md:71-77`; metrics runbook sec 3.3-3.5,
+   `docs/rewrite-switch-metrics-v2-runbook.md:87-108`):
    - Guard: live env `on`; `guard_engine_v2.jsonl` unchanged after tool calls;
      `python3 -m unittest system.tests.test_guard_engine_v2 -v`.
    - Prompt: live env `on`; `prompt_builder_v2.jsonl` unchanged after the next
@@ -96,16 +96,17 @@ Cited from the runbooks; no command here was executed by this slice.
    - Metrics: live env `on`; `./agentsctl metrics --format json > /dev/null`,
      `curl -fsS http://127.0.0.1:8787/api/metrics > /dev/null`,
      `curl -fsS http://127.0.0.1:8787/metrics | head -3`; `test_metrics_v2`.
-4. **Rollback** (switch runbook sec 4, `docs/rewrite-switch-runbook.md:156-170`;
-   metrics runbook sec 4, `docs/rewrite-switch-metrics-v2-runbook.md:104-120`):
+4. **Rollback** (switch runbook sec 4, `docs/rewrite-switch-runbook.md:83-95`;
+   metrics runbook sec 4, `docs/rewrite-switch-metrics-v2-runbook.md:110-125`):
    set lines 37-39 back to `shadow`, remove or set `off` the
    `AGENTS_PANEL_STATIC_V2` line, set `AGENTS_METRICS_V2` to `off`/`shadow`/remove,
    then run the same restart. Verify live env shows `shadow`/`off`, the three
    shadow logs resume, the panel serves the legacy shell, and metrics returns
    the legacy payload. On-mode failures already fall back to legacy; no code
    revert or flag removal is needed.
-5. **Record the start** (switch runbook sec 5,
-   `docs/rewrite-switch-runbook.md:172-186`): flip timestamp per flag, new
+5. **Record the start** (switch runbook sec 3.4,
+   `docs/rewrite-switch-runbook.md:78-81`; seven-day clock sec 5 `:99-101`):
+   flip timestamp per flag, new
    pid/build and verification output; the seven-day clock starts when the
    restarted process is observed with the flag live, not when the file is
    edited.
@@ -114,10 +115,10 @@ Cited from the runbooks; no command here was executed by this slice.
 
 - No retirement deletion and no flag removal: earliest 2027-01-01 only after a
   full week `on` with green differential and host-day shadow done, in a separate
-  retirement PR (`docs/rewrite-retirement-audit.md:91-108`,
-  `docs/rewrite-module-map.md:33-35`).
+  retirement PR (`docs/rewrite-retirement-audit.md:99-116`,
+  `docs/rewrite-module-map.md:41-43`).
 - No `rewrite.freeze` lift: it stays `active=true; mode=rewrite-slices;
-  resume=Track 4` (`docs/rewrite-si-loop-readiness-audit.md:18-73`).
+  resume=Track 4` (`docs/rewrite-si-loop-readiness-audit.md:18-93`).
 - No `system/config/org.json`, `schedules.json` or SI-row edits; no flag key in
   `org.json`; no code changes; no `AGENTS_EXPANSION_PROFILE` change.
 - No agent edits `copilot.env` or restarts the supervisor; only a host operator

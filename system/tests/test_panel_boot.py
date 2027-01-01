@@ -44,7 +44,8 @@ class PanelBootTests(unittest.TestCase):
             "boxes": ["box1"],
             "boxPlacement": {"box1": "w1"},
             "boxParent": {"projects": "box1", "project-dash:agents": "box1"},
-            "hiddenWs": {"w1": {}, "w2": {}, "w3": {}, "w4": {}},
+            "hidden": {"projects": True},
+            "hiddenWs": {"w1": {"projects": True}, "w2": {}, "w3": {}, "w4": {}},
         })
         proc = subprocess.run(
             [node, str(HARNESS), str(INDEX), seed],

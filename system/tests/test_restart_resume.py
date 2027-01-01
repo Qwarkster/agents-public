@@ -8,11 +8,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _ambient in [key for key in os.environ if key.startswith("AGENTS_")]:
     del os.environ[_ambient]
 
-from agentsctl import db, inbox, restart, restart_resume, runner, stop_policy, supervisor  # noqa: E402
+from agentsctl import canary_slot, db, inbox, pause, restart, restart_resume, runner, stop_policy, supervisor  # noqa: E402
 from agentsctl.config import AgentConfig, Org, Settings  # noqa: E402
 from agentsctl.models import Envelope  # noqa: E402
 from agentsctl.supervisor import Supervisor  # noqa: E402
@@ -33,6 +35,12 @@ class RestartResumeBase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name)
+        patcher = mock.patch.object(
+            canary_slot, "utcnow",
+            return_value=datetime(2026, 12, 31, 19, 20, tzinfo=timezone.utc),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.launcher = self.home / "bin" / "copilot"
         self.launcher.parent.mkdir(parents=True)
         self.launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -330,7 +338,21 @@ class SuspendAndResumeTests(RestartResumeBase):
             )
 
         outcome = self._run(message_id, first_execute)
+        self.assertEqual(outcome.status, "restarted")
         self.assertEqual(outcome.message_state, "queued")
+        run = self.conn.execute(
+            "SELECT * FROM runs WHERE id = ?", (observed["run_id"],)
+        ).fetchone()
+        self.assertEqual(run["status"], "restarted")
+        self.assertEqual(run["stop_cause"], stop_policy.RESTART)
+        result = json.loads(
+            (self.settings.out_dir / observed["run_id"] / "result.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(result["status"], "restarted")
+        self.assertEqual(result["stop_cause"], stop_policy.RESTART)
+        self.assertTrue(runner.result_is_checkpoint(result))
         row = self.message_row(message_id)
         self.assertEqual(row["state"], "queued")
         self.assertEqual(row["attempts"], 0, "interrupted attempt must not burn an attempt")
@@ -592,8 +614,54 @@ class BoundedRestartTests(RestartResumeBase):
         self.assertEqual(intent["state"], "requeued")
         self.assertIn("agent result not a checkpoint", intent["checkpoint_json"])
         run = self.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-        self.assertEqual(run["status"], "failed")
-        self.assertEqual(run["stop_cause"], stop_policy.EXTERNAL_SIGTERM)
+        self.assertEqual(run["status"], "restarted")
+        self.assertEqual(run["stop_cause"], stop_policy.RESTART)
+        # An agent-written result.json is never clobbered by the restart marker.
+        result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "done")
+
+    def test_forced_stop_writes_restart_checkpoint_result(self) -> None:
+        message_id = self.enqueue()
+        inbox.claim(self.conn, "main", 600)
+        run_id = db.new_id("run")
+        pid = 4343
+        self.conn.execute(
+            "UPDATE messages SET state = 'running', session_id = ?, attempts = 1 WHERE id = ?",
+            (SESSION, message_id),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, mode, session_id, status, pid, started_at)"
+            " VALUES (?, ?, 'main', 'acp', ?, 'running', ?, ?)",
+            (run_id, message_id, SESSION, pid, db.iso()),
+        )
+        out_dir = self.settings.out_dir / run_id
+        runner._checkpoint_result(
+            out_dir / "result.json", cause="incomplete_run", summary="half done"
+        )
+        restart.request(self.settings, "deploy activate", by="deploy")
+        pending = restart.pending(self.settings)
+        restart_resume.ensure_live_intents(self.conn, self.settings, pending)
+        with mock.patch.object(runner, "live_checkpoint_text", return_value="half done"):
+            closed = supervisor.finalize_stopped_runs(
+                self.settings,
+                {pid: stop_policy.EXTERNAL_SIGKILL},
+                restart=True,
+            )
+        self.assertEqual(closed, 1)
+        run = self.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(run["status"], "restarted")
+        self.assertEqual(run["stop_cause"], stop_policy.RESTART)
+        self.assertEqual(json.loads(run["result_json"])["status"], "restarted")
+        result = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "restarted")
+        self.assertEqual(result["stop_cause"], stop_policy.RESTART)
+        self.assertTrue(runner.result_is_checkpoint(result))
+        row = self.message_row(message_id)
+        self.assertEqual(row["state"], "queued")
+        self.assertEqual(row["attempts"], 0)
+        self.assertEqual(row["session_id"], SESSION)
+        intent = restart_resume.get_intent(self.conn, message_id)
+        self.assertEqual(intent["state"], "requeued")
 
     def test_fallback_checkpoint_when_agent_ignored_the_notice(self) -> None:
         message_id = self.enqueue()
@@ -683,6 +751,11 @@ class BoundedRestartTests(RestartResumeBase):
             row = self.message_row(message_id)
             self.assertEqual(row["state"], "queued")
             self.assertEqual(row["session_id"], SESSION)
+            run = self.conn.execute(
+                "SELECT status, stop_cause FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            self.assertEqual(run["status"], "restarted")
+            self.assertEqual(run["stop_cause"], stop_policy.RESTART)
             intent = restart_resume.get_intent(self.conn, message_id)
             self.assertEqual(intent["state"], "requeued")
             checkpoint = json.loads(intent["checkpoint_json"])
@@ -767,6 +840,316 @@ class BoundedRestartTests(RestartResumeBase):
                 "SELECT 1 FROM audit WHERE action = 'restart.resume_ready'"
             ).fetchone()
         )
+
+
+class PauseResumeTests(RestartResumeBase):
+    def _claim(self, message_id: str) -> str:
+        self.conn.execute(
+            "UPDATE messages SET not_before = NULL, session_id = ? WHERE id = ?",
+            (SESSION, message_id),
+        )
+        inbox.claim(self.conn, "main", 600)
+        return message_id
+
+    def _run(self, message_id: str, fake_execute):
+        message = self.message_row(message_id)
+        with mock.patch.object(
+            runner, "_execute_job", side_effect=fake_execute
+        ), mock.patch.object(runner, "_journal"), mock.patch.object(
+            runner, "_persist_memories"
+        ), mock.patch.object(runner, "_enqueue_actions"):
+            return runner.run_message(
+                conn=self.conn,
+                settings=self.settings,
+                org=self.org,
+                message=message,
+                mailbox=self.mailbox,
+            )
+
+    def _seed_running(self, *, session_id: str = SESSION, run_id: str = "run_running"):
+        message_id = self.enqueue()
+        self.conn.execute("UPDATE messages SET not_before = NULL, session_id = ? WHERE id = ?",
+                          (session_id, message_id))
+        inbox.claim(self.conn, "main", 600)
+        self.conn.execute(
+            "UPDATE messages SET state = 'running', session_id = ? WHERE id = ?",
+            (session_id, message_id),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, mode, session_id, status, started_at)"
+            " VALUES (?, ?, 'main', 'acp', ?, 'running', ?)",
+            (run_id, message_id, session_id, db.iso()),
+        )
+        self.conn.commit()
+        return message_id, run_id
+
+    def _park_via_runner(self, message_id: str):
+        def execute(**kwargs):
+            run_id = kwargs["result_path"].parent.name
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            (kwargs["result_path"].parent / "checkpoint.json").write_text(
+                json.dumps(
+                    {
+                        "state": "in_progress",
+                        "summary": "half done on pause",
+                        "done": ["design"],
+                        "in_progress": "runner pause",
+                        "next_steps": ["resume", "finish"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            request = pause.request(self.conn, run_id=run_id, reason="operator pause")
+            execute.observed = {"run_id": run_id, "request": request}
+            return runner.ExecResult(
+                exit_code=143,
+                last_text="half way",
+                usage={},
+                timed_out=False,
+                error=None,
+                stop_cause=stop_policy.EXTERNAL_SIGTERM,
+            )
+
+        outcome = self._run(message_id, execute)
+        return outcome, execute.observed
+
+    def test_pause_parks_run_and_resume_continues_same_session_with_checkpoint(self) -> None:
+        message_id = self.enqueue()
+        self._claim(message_id)
+        outcome, observed = self._park_via_runner(message_id)
+        run_id = observed["run_id"]
+        self.assertEqual(observed["request"]["state"], "pausing")
+        self.assertEqual(outcome.status, "paused")
+        self.assertEqual(outcome.message_state, "paused")
+        row = self.message_row(message_id)
+        self.assertEqual(row["state"], "paused")
+        self.assertEqual(row["attempts"], 0, "paused attempt must not burn an attempt")
+        self.assertEqual(row["session_id"], SESSION)
+        self.assertIsNone(row["lease_until"])
+        self.assertIsNone(row["completed_at"])
+        run = self.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        self.assertEqual(run["status"], "paused")
+        self.assertIsNotNone(run["paused_at"])
+        self.assertIsNone(run["error"])
+        self.assertIsNone(run["stop_cause"])
+        intent = restart_resume.get_intent(self.conn, message_id)
+        self.assertEqual(intent["kind"], "pause")
+        self.assertEqual(intent["state"], "requeued")
+        checkpoint = json.loads(intent["checkpoint_json"])
+        self.assertEqual(checkpoint["summary"], "half done on pause")
+        self.assertTrue(Path(intent["checkpoint_path"]).is_file())
+        self.assertTrue(
+            self.conn.execute(
+                "SELECT 1 FROM audit WHERE action = 'run.paused' AND target = ?",
+                (run_id,),
+            ).fetchone()
+        )
+        # A paused message is not reaped by the lease reaper and is not claimed.
+        self.conn.execute(
+            "UPDATE messages SET lease_until = '2000-01-01T00:00:00Z' WHERE id = ?",
+            (message_id,),
+        )
+        self.assertEqual(
+            inbox.reap_expired(self.conn, mailbox=self.mailbox, lease_seconds=600), []
+        )
+        self.assertIsNone(inbox.claim(self.conn, "main", 600))
+
+        # Pause is idempotent while parked.
+        again = pause.request(self.conn, run_id=run_id)
+        self.assertEqual(again["state"], "paused")
+        self.assertTrue(again["paused"])
+        self.assertTrue(again["already"])
+
+        # Resume returns the message to the queue, same session and checkpoint.
+        resumed = pause.resume(self.conn, self.settings, run_id=run_id)
+        self.assertEqual(resumed["state"], "queued")
+        self.assertEqual(resumed["message_state"], "queued")
+        self.assertTrue(resumed["resumed"])
+        self.assertFalse(resumed["already"])
+        row = self.message_row(message_id)
+        self.assertEqual(row["state"], "queued")
+        self.assertEqual(row["session_id"], SESSION)
+        self.assertEqual(row["attempts"], 0)
+        repeat = pause.resume(self.conn, self.settings, run_id=run_id)
+        self.assertTrue(repeat["already"])
+        self.assertEqual(repeat["state"], "queued")
+
+        prompts: list[str] = []
+
+        def second_execute(**kwargs):
+            prompts.append(kwargs["prompt"])
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["result_path"].write_text(
+                json.dumps({"status": "done", "summary": "finished after resume"}),
+                encoding="utf-8",
+            )
+            return runner.ExecResult(
+                exit_code=0,
+                last_text="finished after resume",
+                usage={},
+                timed_out=False,
+                error=None,
+            )
+
+        self.assertIsNotNone(inbox.claim(self.conn, "main", 600))
+        self.assertEqual(self.message_row(message_id)["attempts"], 1)
+        resumed_outcome = self._run(message_id, second_execute)
+        self.assertEqual(resumed_outcome.message_state, "done")
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("# Paused task checkpoint", prompts[0])
+        self.assertIn("half done on pause", prompts[0])
+        self.assertEqual(self.message_row(message_id)["session_id"], SESSION)
+        self.assertEqual(self.message_row(message_id)["attempts"], 1)
+        intent = restart_resume.get_intent(self.conn, message_id)
+        self.assertEqual(intent["state"], "resumed")
+        self.assertTrue(
+            self.conn.execute(
+                "SELECT 1 FROM audit WHERE action = 'run.resumed' AND target = ?",
+                (resumed_outcome.run_id,),
+            ).fetchone()
+        )
+
+    def test_pause_races_and_rejections(self) -> None:
+        message_id, run_id = self._seed_running(run_id="run_race")
+        first = pause.request(self.conn, run_id=run_id)
+        self.assertEqual(first["state"], "pausing")
+        self.assertTrue(first["pausing"])
+        self.assertFalse(first["already"])
+        # Repeated pause request while still running is idempotent.
+        second = pause.request(self.conn, run_id=run_id)
+        self.assertTrue(second["already"])
+        self.assertEqual(second["state"], "pausing")
+        # Resume before the runner parks cancels the pending pause request.
+        cancelled = pause.resume(self.conn, self.settings, run_id=run_id)
+        self.assertEqual(cancelled["state"], "running")
+        self.assertTrue(cancelled["pause_cancelled"])
+        self.assertIsNone(pause.requested_intent(self.conn, message_id))
+        # Resume again on a running run without a pending pause is idempotent.
+        already = pause.resume(self.conn, self.settings, run_id=run_id)
+        self.assertEqual(already["state"], "running")
+        self.assertTrue(already["already"])
+        # A finished run cannot be paused: clear 409-style error.
+        self.conn.execute("UPDATE runs SET status = 'completed' WHERE id = ?", (run_id,))
+        self.conn.execute("UPDATE messages SET state = 'done' WHERE id = ?", (message_id,))
+        with self.assertRaises(RuntimeError) as caught:
+            pause.request(self.conn, run_id=run_id)
+        self.assertIn("completed", str(caught.exception))
+        with self.assertRaises(RuntimeError) as caught:
+            pause.resume(self.conn, self.settings, run_id=run_id)
+        self.assertIn("not paused", str(caught.exception))
+        with self.assertRaises(LookupError):
+            pause.request(self.conn, run_id="run_missing")
+
+    def test_run_finishing_cleanly_before_pause_completes_and_supersedes(self) -> None:
+        message_id = self.enqueue()
+        self._claim(message_id)
+        observed = {}
+
+        def execute(**kwargs):
+            run_id = kwargs["result_path"].parent.name
+            observed["run_id"] = run_id
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["result_path"].write_text(
+                json.dumps({"status": "done", "summary": "already finished"}),
+                encoding="utf-8",
+            )
+            pause.request(self.conn, run_id=run_id)
+            return runner.ExecResult(
+                exit_code=0,
+                last_text="already finished",
+                usage={},
+                timed_out=False,
+                error=None,
+            )
+
+        outcome = self._run(message_id, execute)
+        self.assertEqual(outcome.message_state, "done")
+        self.assertEqual(self.message_row(message_id)["state"], "done")
+        run = self.conn.execute("SELECT status FROM runs WHERE id = ?", (observed["run_id"],)).fetchone()
+        self.assertEqual(run["status"], "completed")
+        intent = restart_resume.get_intent(self.conn, message_id)
+        self.assertEqual(intent["state"], "resumed")
+        self.assertTrue(
+            self.conn.execute(
+                "SELECT 1 FROM audit WHERE action = 'pause.superseded' AND target = ?",
+                (observed["run_id"],),
+            ).fetchone()
+        )
+
+    def test_paused_state_survives_restart_and_pending_pause_reconciles(self) -> None:
+        message_id = self.enqueue()
+        self._claim(message_id)
+        outcome, observed = self._park_via_runner(message_id)
+        run_id = observed["run_id"]
+        self.assertEqual(outcome.message_state, "paused")
+        # A new supervisor boot reaps pre-boot running runs, never paused ones.
+        self.assertEqual(
+            runner.reap_pre_boot_runs(self.conn, db.iso_shift(60)), 0
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()["status"],
+            "paused",
+        )
+        self.assertEqual(restart_resume.reconcile_on_boot(self.conn, self.settings), [])
+        self.assertEqual(self.message_row(message_id)["state"], "paused")
+        intent = restart_resume.get_intent(self.conn, message_id)
+        self.assertEqual(intent["state"], "requeued")
+        self.assertTrue(intent["checkpoint_json"])
+        self.assertIsNone(inbox.claim(self.conn, "main", 600))
+
+        # A pause request interrupted before the runner parked is completed on
+        # boot: message paused, run paused, session and checkpoint kept.
+        pending_id, pending_run = self._seed_running(run_id="run_pending_pause")
+        pause.request(self.conn, run_id=pending_run, reason="operator pause")
+        runner.reap_pre_boot_runs(self.conn, db.iso_shift(60))
+        self.conn.execute(
+            "UPDATE runs SET status = 'failed', error = 'abandoned: started before supervisor boot'"
+            " WHERE id = ?",
+            (pending_run,),
+        )
+        self.conn.commit()
+        self.assertEqual(restart_resume.reconcile_on_boot(self.conn, self.settings), [])
+        row = self.message_row(pending_id)
+        self.assertEqual(row["state"], "paused")
+        self.assertEqual(row["attempts"], 0)
+        self.assertEqual(row["session_id"], SESSION)
+        self.assertEqual(
+            self.conn.execute("SELECT status FROM runs WHERE id = ?", (pending_run,)).fetchone()["status"],
+            "paused",
+        )
+        pending_intent = restart_resume.get_intent(self.conn, pending_id)
+        self.assertEqual(pending_intent["kind"], "pause")
+        self.assertEqual(pending_intent["state"], "requeued")
+        self.assertTrue(pending_intent["checkpoint_json"])
+
+    def test_pause_watcher_stops_running_child_process(self) -> None:
+        message_id, run_id = self._seed_running(run_id="run_watch")
+        pause.request(self.conn, run_id=run_id)
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        stop = threading.Event()
+        watcher = threading.Thread(
+            target=runner._pause_watch_loop,
+            args=(self.settings, run_id, message_id, {"proc": proc}, stop, 1.0),
+            daemon=True,
+        )
+        watcher.start()
+        try:
+            deadline = time.monotonic() + 6
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIsNotNone(proc.poll(), "pause watcher must stop the running child")
+        finally:
+            stop.set()
+            watcher.join(timeout=2)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

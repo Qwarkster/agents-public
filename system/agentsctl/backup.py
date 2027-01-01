@@ -20,7 +20,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, restart
+from . import backup_area, db, restart
 from .config import Settings
 
 FORMAT_VERSION = 1
@@ -71,9 +71,13 @@ def _db_snapshot(settings: Settings, destination: Path) -> dict:
 
 
 def create(settings: Settings, *, destination: Path | None = None) -> dict:
-    """Write a backup archive and return a manifest-style result."""
+    """Write a backup archive into the common area and return a manifest-style result."""
     settings.ensure_dirs()
-    destination = Path(destination) if destination else settings.runtime_dir / "backups" / _archive_name()
+    destination = (
+        Path(destination)
+        if destination
+        else backup_area.project_dir(settings, "agents") / _archive_name()
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=settings.runtime_dir) as temp_dir:
@@ -192,11 +196,19 @@ def restore_in_place(settings: Settings, archive_path: Path, *, force: bool = Fa
 
 
 def list_backups(settings: Settings) -> list[dict]:
-    directory = settings.runtime_dir / "backups"
-    if not directory.is_dir():
-        return []
+    directories = [
+        backup_area.project_dir(settings, "agents"),
+        settings.runtime_dir / "backups",
+    ]
+    found: dict[Path, Path] = {}
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.tar.gz"):
+            if path.is_file() and not path.is_symlink():
+                found[path.resolve()] = path
     items = []
-    for path in sorted(directory.glob("*.tar.gz"), reverse=True):
+    for path in sorted(found.values(), key=lambda item: item.stat().st_mtime, reverse=True):
         stat = path.stat()
         items.append(
             {

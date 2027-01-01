@@ -35,6 +35,7 @@ try:
 except ImportError:  # pragma: no cover - Python 3.10
     tomllib = None  # type: ignore[assignment]
 
+from . import canary_slot
 from . import deploy as deploy_mod
 from . import restart as restart_mod
 from .checkout_guard import (
@@ -54,6 +55,10 @@ CHECK_COMMANDS = (
     ("metrics", ["metrics", "--days", "1"]),
 )
 RESTART_HINT = "systemctl --user show agentsctl.service -p ActiveEnterTimestamp"
+#: Gate-day canary slot guard: an update must not start when it could cross a
+#: guarded quarter-hour window (fast-forward + release build/activate + restart
+#: queue). 120s is the observed apply envelope with headroom.
+GATE_UPDATE_SPAN_SECONDS = 120.0
 
 # Copilot CLI release watch (ops): the pinned CLI is the request builder for the
 # provider 400s we cannot fix in-repo, so a newer stable is the only real fix.
@@ -361,6 +366,8 @@ def update(
     strict: bool = False,
     restart: bool = True,
     emit=None,
+    now=None,
+    gate_slot_guard: bool = True,
 ) -> dict:
     """Bring ``settings.home`` to ``origin/main`` and return the report dict.
 
@@ -381,6 +388,29 @@ def update(
     branch = _git(home, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if branch != "main":
         raise UpdateError(f"refusing to update {branch!r}: switch to main first")
+    if gate_slot_guard:
+        overlap = canary_slot.operation_overlap(now, span_seconds=GATE_UPDATE_SPAN_SECONDS)
+        if overlap is not None:
+            head = _sha(home, "HEAD")
+            warning = (
+                "guard: gate-day canary slot guard deferred this update"
+                f" (window {canary_slot.iso(overlap[0])}..{canary_slot.iso(overlap[1])},"
+                f" gate pre-close until {canary_slot.CANARY_WINDOW_END});"
+                " no fetch, release activation or restart queued"
+            )
+            say(warning)
+            return {
+                "from": head,
+                "to": head,
+                "changed": 0,
+                "deps": False,
+                "restart": "deferred:canary-slot",
+                "web": "deferred:canary-slot",
+                "release": {"state": "deferred:canary-slot", "head": head},
+                "warnings": [warning],
+                "deferred": "canary-slot",
+                "steps": steps,
+            }
     # Only real operation state blocks an update. Rebase state that git itself
     # reports is a directory; merge/cherry-pick/revert leave a marker *and*
     # unmerged index entries. A bare REBASE_HEAD survives an aborted rebase

@@ -418,6 +418,13 @@ setTimeout(function () {
     out.composeTabs = Array.prototype.map.call(
       document.querySelectorAll("#compose-tabs [data-compose-tab]"),
       function (el) { return el.dataset.composeTab; });
+    // Resting state: nothing waiting, so only New is offered in the header.
+    out.restingTabs = Array.prototype.filter.call(
+      document.querySelectorAll("#compose-tabs [data-compose-tab]"),
+      function (el) { return !el.hidden; }).map(function (el) {
+        return el.dataset.composeTab;
+      });
+    out.restingRespondHidden = !!document.querySelector("#compose-tab-respond").hidden;
     out.respondEmptyServed = !!document.querySelector("#respond-empty");
     var msg = { id: "msg_probe", state: "needs_input", subject: "Probe task",
                 body: "Long body text with background and links.", attempts: 1,
@@ -430,6 +437,7 @@ setTimeout(function () {
       result: { status: "blocked", summary: "Why it is blocked.",
                 explanation: "More explanation text.",
                 questions: ["Short ask? Detail after.", "Second question?"] } });
+    setComposeTab("respond");
     renderRespond();
     var tab = document.querySelector("#compose-tab-respond");
     var badge = document.querySelector("#respond-badge");
@@ -453,6 +461,23 @@ setTimeout(function () {
     hidePanel("compose");
     showPanel("compose");
     out.restoredCue = !!(add && add.classList.contains("needs"));
+    // Answering the last waiting item hides the tab at once and falls back
+    // to New, matching a fresh zero-waiting load (no lingering sent entry).
+    answeredMessages.set(msg.id, { text: "Answered.", attempts: 1 });
+    state.overview.messages = [];
+    renderRespond();
+    out.answeredTabHidden = tab.hidden;
+    out.answeredEntry = !!document.querySelector("#d-answer .answer-box.answered");
+    out.answeredActiveTab = composeTab;
+    out.answeredSendPaneShown = !document.querySelector("#compose-pane-send").hidden;
+    out.answeredRespondPaneHidden = document.querySelector("#compose-pane-respond").hidden;
+    answeredMessages.clear();
+    respondSelectedId = "";
+    respondSelectedMessage = null;
+    renderRespond();
+    out.droppedTabHidden = tab.hidden;
+    out.droppedActiveTab = composeTab;
+    out.droppedSendPaneShown = !document.querySelector("#compose-pane-send").hidden;
   } catch (e) { out.error = String(e && e.stack || e); }
   var pre = document.createElement("pre");
   pre.id = "scenario";
@@ -929,6 +954,8 @@ def check_result_reveal(tag, data, desktop, failures):
         ("orphanBoxDropped", True, "container that held only Result survives"),
         ("resultNotInOrder", True, "retired result id survives in dock.order"),
         ("composeTabs", ["send", "respond"], "Send work tabs missing"),
+        ("restingTabs", ["send"], "resting Interact header shows an empty tab"),
+        ("restingRespondHidden", True, "Respond tab is shown with nothing waiting"),
         ("respondEmptyServed", True, "Respond empty state is not served"),
         ("tabNeeds", True, "Respond tab does not demand attention"),
         ("tabCurrent", "true", "Respond tab lacks aria-current"),
@@ -940,6 +967,14 @@ def check_result_reveal(tag, data, desktop, failures):
         ("hasAnswerForm", True, "answer textarea missing"),
         ("hiddenCue", True, "header cue missing when Send work is hidden"),
         ("restoredCue", False, "header cue stuck after Send work is shown"),
+        ("answeredTabHidden", True, "Respond tab stayed after the last answer"),
+        ("answeredEntry", False, "Answer sent entry survived the hidden tab"),
+        ("answeredActiveTab", "send", "panel did not fall back to New after the last answer"),
+        ("answeredSendPaneShown", True, "New pane stayed hidden after the last answer"),
+        ("answeredRespondPaneHidden", True, "Respond pane stayed on screen after the last answer"),
+        ("droppedTabHidden", True, "Respond tab stayed after the sent entry"),
+        ("droppedActiveTab", "send", "panel did not fall back to New"),
+        ("droppedSendPaneShown", True, "New pane stayed hidden after fallback"),
     )
     for key, want, why in expect:
         got = data.get(key)
@@ -955,12 +990,14 @@ def check_result_reveal(tag, data, desktop, failures):
     cue = data.get("cue") or ""
     if "1 waiting" not in cue:
         failures.append("%s respond: cue text is %r" % (tag, cue))
-    return ("retired result gone=%s orphanDropped=%s tabs=%r ask=%r "
-            "detailsOpen=%s hiddenCue=%s restoredCue=%s"
+    return ("retired result gone=%s orphanDropped=%s tabs=%r resting=%r "
+            "answeredTabHidden=%s fallback=%r ask=%r detailsOpen=%s "
+            "hiddenCue=%s restoredCue=%s"
             % (data.get("resultPanelGone"), data.get("orphanBoxDropped"),
-               data.get("composeTabs"), data.get("ask"),
-               data.get("detailsOpen"), data.get("hiddenCue"),
-               data.get("restoredCue")))
+               data.get("composeTabs"), data.get("restingTabs"),
+               data.get("answeredTabHidden"), data.get("droppedActiveTab"),
+               data.get("ask"), data.get("detailsOpen"),
+               data.get("hiddenCue"), data.get("restoredCue")))
 
 
 def find_chromium():

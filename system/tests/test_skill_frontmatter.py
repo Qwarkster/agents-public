@@ -70,7 +70,7 @@ class SkillFrontmatterTests(unittest.TestCase):
 
     def test_live_skills_pass(self) -> None:
         files = sorted(REPO_ROOT.glob("agents/*/.github/skills/*/SKILL.md"))
-        self.assertEqual(8, len(files))
+        self.assertEqual(9, len(files))
         self.assertEqual([], skill_frontmatter_issues(files))
 
 

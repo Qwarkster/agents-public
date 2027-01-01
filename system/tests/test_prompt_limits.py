@@ -104,6 +104,23 @@ class PromptsLimitsTests(unittest.TestCase):
             flat,
         )
 
+    def test_file_tool_names_are_stated(self) -> None:
+        prompt = self.build(self.settings())
+        flat = " ".join(prompt.split())
+        self.assertIn(
+            "File tools are `view(path, view_range)` and `create(path, file_text)`",
+            flat,
+        )
+        self.assertIn("there is no `read` or `write` tool", flat)
+
+    def test_question_contract_states_dedicated_answer(self) -> None:
+        prompt = self.build(self.settings())
+        flat = " ".join(prompt.split())
+        self.assertIn('"answer": { "body": "dedicated response for a question message', flat)
+        self.assertIn("when the inbox message `type` is `question`", flat)
+        self.assertIn("a `done` result MUST carry a dedicated `answer`", flat)
+        self.assertIn("implied question", flat)
+
     def test_turn_budget_and_repeat_rule_are_stated(self) -> None:
         settings = self.settings(turn_budget=80)
         prompt = self.build(settings)
@@ -144,8 +161,10 @@ class PromptsLimitsTests(unittest.TestCase):
         self.assertIn("result.json", section)
         self.assertIn("already exists", section)
         self.assertIn("checkpoint", section)
+        self.assertIn("`./agentsctl finish` first", section)
         self.assertIn("`edit`", section)
         self.assertIn("not `create`", section)
+        self.assertIn("omitting `--summary` preserves the existing summary", section)
 
     def test_limits_stay_below_the_cache_breakpoint(self) -> None:
         prompt = self.build(self.settings(turn_budget=80))

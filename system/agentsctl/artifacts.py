@@ -277,6 +277,7 @@ def add(
         "files": files,
         "file": files[0],
         "thumbnail": thumbnail_name,
+        "source_dir": str(source_path.resolve().parent),
     }
 
     temp = Path(tempfile.mkdtemp(prefix=f".{ident}-", dir=str(base)))
@@ -475,6 +476,7 @@ def _item_json(meta: dict) -> dict:
         "download_url": f"/api/artifacts/{ident}/download",
         "retained_until": meta.get("expires_at"),
         "archived": bool(meta.get("archived")),
+        "base": str(meta.get("source_dir") or ""),
     }
 
 
@@ -484,6 +486,7 @@ def detail(home: Path, artifact_id: str) -> dict:
         raise ArtifactError(f"unknown artifact: {artifact_id}")
     payload = dict(meta)
     payload.pop("_dir", None)
+    payload["base"] = str(meta.get("source_dir") or "")
     return payload
 
 
@@ -587,7 +590,7 @@ def deliver(
     }
 
 
-_OPEN_STATES = ("queued", "claimed", "running", "user_review", "needs_input")
+_OPEN_STATES = ("queued", "claimed", "running", "user_review", "user_answer", "needs_input")
 
 
 def _referenced(conn, artifact_id: str) -> bool:

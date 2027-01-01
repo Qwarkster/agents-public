@@ -403,6 +403,31 @@ class TurnBudgetTelemetryTests(unittest.TestCase):
         self.assertEqual(telemetry["subagent_turns"], 3)
         self.assertEqual(telemetry["turn_id"], "2")
 
+    def _write_turn_budget(self, value: int) -> None:
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "org.json").write_text(
+            json.dumps({"stop_policy": {"turn_budget": value}}), encoding="utf-8"
+        )
+
+    def test_for_run_reports_configured_turn_limit(self) -> None:
+        self._write_turn_budget(120)
+        telemetry = run_telemetry.for_run(
+            self.conn,
+            self.settings,
+            {"id": "run_sub", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["turn_limit"], 120)
+
+    def test_for_run_reports_zero_when_budget_disabled(self) -> None:
+        self._write_turn_budget(0)
+        telemetry = run_telemetry.for_run(
+            self.conn,
+            self.settings,
+            {"id": "run_sub", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["turn_limit"], 0)
+
 
 class TurnBudgetJobStopTests(unittest.TestCase):
     """A turn_budget stop closes active subagents and in-flight tools."""
@@ -552,6 +577,332 @@ class TurnBudgetJobStopTests(unittest.TestCase):
             [(None, "3"), ("agent-a", "1")], key=str
         ))
         self.assertIsNone(runner.transcript_truncation(self.home / "stop.jsonl"))
+
+
+
+class TurnBudgetSeedTests(unittest.TestCase):
+    """A seeded TurnBudget continues the cumulative count of a resumed task."""
+
+    def test_seeded_count_continues_and_stops_at_limit(self) -> None:
+        budget = stop_policy.TurnBudget(5, seed=3)
+        self.assertEqual(budget.count, 3)
+        self.assertEqual(budget.observe(_main_turn(3)), "warn")
+        self.assertIn("4 of 5", budget.wrap_up_text())
+        self.assertEqual(budget.observe(_main_turn(4)), "stop")
+        self.assertEqual(budget.count, 5)
+        self.assertEqual(budget.detail()["turns"], 5)
+
+    def test_seeded_count_keeps_assistant_message_fallback(self) -> None:
+        budget = stop_policy.TurnBudget(3, seed=2)
+        self.assertEqual(
+            budget.observe({"type": "assistant.message", "data": {"turnId": "0"}}),
+            "stop",
+        )
+
+    def test_seeded_subagent_turns_are_reported_but_never_charge_the_limit(self) -> None:
+        budget = stop_policy.TurnBudget(
+            4,
+            seed=2,
+            seed_subagent_turns=1,
+            seed_subagent_turns_by_agent={"agent-a": 1},
+        )
+        self.assertIsNone(budget.observe(_subagent_turn("agent-a", "call_a", 0)))
+        self.assertIsNone(budget.observe(_subagent_turn("agent-b", "call_b", 0)))
+        self.assertEqual(budget.count, 2)
+        self.assertEqual(budget.observe(_main_turn(1)), "warn")
+        self.assertEqual(budget.observe(_main_turn(2)), "stop")
+        detail = budget.detail()
+        self.assertEqual(detail["turns"], 4)
+        self.assertEqual(detail["subagent_turns"], 3)
+        self.assertEqual(
+            detail["subagent_turns_by_agent"], {"agent-a": 2, "agent-b": 1}
+        )
+
+
+class ResumedTurnSeedBase(unittest.TestCase):
+    """Fixture with a configured turn_budget=4 and one queued task message."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True)
+        (config / "org.json").write_text(
+            json.dumps({"stop_policy": {"turn_budget": 4}}), encoding="utf-8"
+        )
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+        self.mailbox = inbox.Mailbox(self.settings.mail_dir)
+        self.message_id = self.enqueue_message("resumed turns")
+
+    def enqueue_message(self, subject: str) -> str:
+        return inbox.enqueue(
+            self.conn,
+            Envelope.from_dict(
+                {
+                    "to": "ops",
+                    "from": "main",
+                    "type": "task",
+                    "subject": subject,
+                    "body": "run",
+                }
+            ),
+            self.mailbox,
+            ["ops"],
+        )
+
+    def add_run(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        message_id: str | None = None,
+        stop_cause: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status,"
+            " stop_cause, transcript_path, started_at)"
+            " VALUES (?, ?, 'ops', NULL, 'job', ?, ?, ?, ?)",
+            (
+                run_id,
+                message_id or self.message_id,
+                status,
+                stop_cause,
+                str(self.home / f"{run_id}.jsonl"),
+                db.iso(),
+            ),
+        )
+
+    def add_event(self, run_id: str, seq: int, event: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO events(run_id, seq, ts, type, agent_id, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                seq,
+                db.iso(),
+                event["type"],
+                stop_policy.event_agent_id(event),
+                json.dumps(event),
+            ),
+        )
+
+    def add_turns(
+        self, run_id: str, main: int, *, subagent: int = 0, start_seq: int = 1
+    ) -> int:
+        seq = start_seq - 1
+        for turn_id in range(main):
+            seq += 1
+            self.add_event(run_id, seq, _main_turn(turn_id))
+        for turn_id in range(subagent):
+            seq += 1
+            self.add_event(
+                run_id, seq, _subagent_turn("agent-a", "call_a", turn_id)
+            )
+        return seq
+
+
+class PriorResumedTurnsTests(ResumedTurnSeedBase):
+    """Durable seeding from prior restarted/paused runs of the same message."""
+
+    def test_restarted_run_seeds_main_turns_and_keeps_subagents_apart(self) -> None:
+        self.add_run("run_prev", "restarted", stop_cause="restart")
+        self.add_turns("run_prev", 3, subagent=2)
+        seed = stop_policy.prior_resumed_turns(
+            self.conn, self.message_id, excluding_run_id="run_cur"
+        )
+        self.assertEqual(seed["turns"], 3)
+        self.assertEqual(seed["subagent_turns"], 2)
+        self.assertEqual(seed["subagent_turns_by_agent"], {"agent-a": 2})
+
+    def test_paused_run_seeds_too(self) -> None:
+        self.add_run("run_paused", "paused")
+        self.add_turns("run_paused", 2)
+        seed = stop_policy.prior_resumed_turns(self.conn, self.message_id)
+        self.assertEqual(seed["turns"], 2)
+
+    def test_assistant_message_fallback_counts_prior_run_without_turn_boundaries(self) -> None:
+        self.add_run("run_msgs", "restarted", stop_cause="restart")
+        for seq, turn_id in enumerate((0, 1), start=1):
+            self.add_event(
+                "run_msgs",
+                seq,
+                {"type": "assistant.message", "data": {"turnId": str(turn_id)}},
+            )
+        seed = stop_policy.prior_resumed_turns(self.conn, self.message_id)
+        self.assertEqual(seed["turns"], 2)
+
+    def test_no_restart_is_a_no_op(self) -> None:
+        self.add_run("run_done", "completed")
+        self.add_turns("run_done", 4)
+        self.add_run("run_failed", "failed")
+        self.add_turns("run_failed", 2)
+        other = self.enqueue_message("another task")
+        self.add_run("run_other", "restarted", message_id=other, stop_cause="restart")
+        self.add_turns("run_other", 3)
+        seed = stop_policy.prior_resumed_turns(
+            self.conn, self.message_id, excluding_run_id="run_cur"
+        )
+        self.assertEqual(seed, {"turns": 0, "subagent_turns": 0, "subagent_turns_by_agent": {}})
+
+    def test_current_run_id_is_excluded(self) -> None:
+        self.add_run("run_cur", "restarted", stop_cause="restart")
+        self.add_turns("run_cur", 3)
+        seed = stop_policy.prior_resumed_turns(
+            self.conn, self.message_id, excluding_run_id="run_cur"
+        )
+        self.assertEqual(seed["turns"], 0)
+
+
+class ResumedTurnRunnerTests(ResumedTurnSeedBase):
+    """The runner seeds the TurnBudget from prior restarted/paused runs."""
+
+    def _run_script(self, run_id: str, turns: int) -> runner.ExecResult:
+        out_dir = self.settings.out_dir / run_id
+        out_dir.mkdir(parents=True)
+        self.add_run(run_id, "running")
+        script = self.home / f"{run_id}.py"
+        script.write_text(
+            "import json, time\n"
+            f"for i in range({turns}):\n"
+            "    print(json.dumps({'type': 'assistant.turn_start',"
+            " 'data': {'turnId': str(i)}}), flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        log = self.home / f"{run_id}.log"
+        log.write_text("", encoding="utf-8")
+        return runner._execute_job(
+            conn=self.conn,
+            settings=self.settings,
+            argv=[sys.executable, str(script)],
+            prompt="",
+            cwd=self.home,
+            env={"PATH": "/usr/bin:/bin"},
+            log_path=log,
+            transcript_path=self.home / f"{run_id}.jsonl",
+            usage_path=self.home / f"{run_id}-usage.json",
+            run_id=run_id,
+            message={"id": self.message_id},
+            timeout=10,
+            on_start=None,
+            result_path=out_dir / "result.json",
+            kill_grace=0.3,
+        )
+
+    def _turn_budget_warnings(self, run_id: str) -> list[dict]:
+        warnings = []
+        for row in self.conn.execute(
+            "SELECT payload FROM events WHERE run_id = ?"
+            " AND type = 'session.warning' ORDER BY seq",
+            (run_id,),
+        ):
+            data = json.loads(row["payload"]).get("data") or {}
+            if "turn_budget" in data:
+                warnings.append(data["turn_budget"])
+        return warnings
+
+    def test_turn_budget_for_run_seeds_from_prior_restarted_run(self) -> None:
+        self.add_run("run_prev", "restarted", stop_cause="restart")
+        self.add_turns("run_prev", 3, subagent=2)
+        budget = runner._turn_budget_for_run(
+            self.conn, self.settings, {"id": self.message_id}, "run_cur"
+        )
+        self.assertEqual(budget.limit, 4)
+        self.assertEqual(budget.count, 3)
+        self.assertEqual(budget.subagent_turns, 2)
+
+    def test_turn_budget_for_run_no_restart_starts_at_zero(self) -> None:
+        self.add_run("run_done", "completed")
+        self.add_turns("run_done", 3)
+        budget = runner._turn_budget_for_run(
+            self.conn, self.settings, {"id": self.message_id}, "run_cur"
+        )
+        self.assertEqual(budget.count, 0)
+        self.assertEqual(budget.subagent_turns, 0)
+
+    def test_resumed_job_run_starts_at_prior_turn_count_and_stops(self) -> None:
+        self.add_run("run_prev", "restarted", stop_cause="restart")
+        self.add_turns("run_prev", 2, subagent=4)
+        result = self._run_script("run_resumed", 6)
+        self.assertEqual(result.stop_cause, "turn_budget")
+        self.assertEqual(result.turns, 4)
+        self.assertEqual(result.turn_budget["turns"], 4)
+        self.assertEqual(result.turn_budget["limit"], 4)
+        self.assertEqual(result.turn_budget["subagent_turns"], 4)
+        # seed 2: the first emitted turn is count 3 (warn) and the second is 4 (stop)
+        self.assertEqual(
+            [item["turns"] for item in self._turn_budget_warnings("run_resumed")], [3]
+        )
+        audit = self.conn.execute(
+            "SELECT detail_json FROM audit WHERE target = 'run_resumed'"
+            " AND action = 'run.turn_budget'"
+        ).fetchone()
+        detail = json.loads(audit["detail_json"])
+        self.assertEqual(detail["turns"], 4)
+        self.assertEqual(detail["limit"], 4)
+
+    def test_normal_job_run_keeps_fresh_budget(self) -> None:
+        self.add_run("run_done", "completed")
+        self.add_turns("run_done", 2)
+        result = self._run_script("run_normal", 5)
+        self.assertEqual(result.stop_cause, "turn_budget")
+        self.assertEqual(result.turns, 4)
+        self.assertEqual(
+            [item["turns"] for item in self._turn_budget_warnings("run_normal")],
+            [2, 3],
+        )
+
+
+class ResumedTurnTelemetryTests(ResumedTurnSeedBase):
+    """Telemetry reports the cumulative resumed turn count, not a reset."""
+
+    def test_live_telemetry_adds_prior_restarted_turns(self) -> None:
+        self.add_run("run_prev", "restarted", stop_cause="restart")
+        self.add_turns("run_prev", 3, subagent=2)
+        self.add_run("run_cur", "running")
+        self.add_event("run_cur", 1, _main_turn(0))
+        telemetry = run_telemetry.for_run(
+            self.conn,
+            self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["turns"], 4)
+        self.assertEqual(telemetry["turn_seed"], 3)
+        self.assertEqual(telemetry["subagent_turns"], 2)
+        self.assertEqual(telemetry["turn_limit"], 4)
+
+    def test_no_restart_telemetry_is_unchanged(self) -> None:
+        self.add_run("run_done", "completed")
+        self.add_turns("run_done", 3)
+        self.add_run("run_cur", "running")
+        self.add_event("run_cur", 1, _main_turn(0))
+        telemetry = run_telemetry.for_run(
+            self.conn,
+            self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["turns"], 1)
+        self.assertEqual(telemetry["turn_seed"], 0)
+        self.assertEqual(telemetry["subagent_turns"], 0)
+
+    def test_non_live_telemetry_reports_the_resumed_seed(self) -> None:
+        self.add_run("run_prev", "restarted", stop_cause="restart")
+        self.add_turns("run_prev", 3, subagent=2)
+        self.add_run("run_cur", "completed")
+        self.add_event("run_cur", 1, _main_turn(0))
+        telemetry = run_telemetry.for_run(
+            self.conn,
+            self.settings,
+            {"id": "run_cur", "status": "completed", "mode": "job"},
+        )
+        self.assertEqual(telemetry["turns"], 4)
+        self.assertEqual(telemetry["turn_seed"], 3)
+        self.assertEqual(telemetry["subagent_turns"], 2)
 
 
 if __name__ == "__main__":
