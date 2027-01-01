@@ -576,6 +576,11 @@ def cancel(conn, item_id: str) -> bool:
     return True
 
 
+def get_item(conn, outbox_id: str) -> OutboxItem | None:
+    row = conn.execute("SELECT * FROM outbox WHERE id = ?", (outbox_id,)).fetchone()
+    return _row_to_item(row) if row is not None else None
+
+
 def list_items(
     conn, *, status: str | None = None, transport: str | None = None, limit: int = 50
 ) -> list[OutboxItem]:

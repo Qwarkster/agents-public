@@ -105,6 +105,45 @@ def depth(conn, reply_to: str | None) -> int:
     return hops
 
 
+def thread_root(conn, message) -> str | None:
+    """Return the thread root id for a message row, walking ``reply_to`` if needed.
+
+    A caller that sets only ``reply_to`` (or a legacy row whose ``root_id`` points
+    at itself) still has a real thread root; the re-root recovery relies on it.
+    """
+    def _field(key):
+        try:
+            return message[key]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            return None
+
+    root_id = _field("root_id")
+    message_id = _field("id")
+    if root_id and root_id != message_id:
+        return root_id
+    current = _field("reply_to")
+    seen: set[str] = set()
+    fallback = root_id
+    while current and current not in seen and len(seen) < 128:
+        seen.add(current)
+        row = conn.execute(
+            "SELECT id, root_id, reply_to FROM messages WHERE id = ?", (current,)
+        ).fetchone()
+        if row is None:
+            break
+        keys = row.keys() if hasattr(row, "keys") else ()
+        row_root = row["root_id"] if "root_id" in keys else None
+        row_reply = row["reply_to"] if "reply_to" in keys else None
+        if row_root and row_root != row["id"]:
+            return row_root
+        if not row_reply:
+            return row["id"]
+        if not fallback:
+            fallback = row["id"]
+        current = row_reply
+    return root_id or fallback
+
+
 def verdict(
     conn,
     *,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -14,6 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentsctl import context_budget, metrics  # noqa: E402
 from agentsctl.context_budget import ContextBudget  # noqa: E402
+
+
+def _short_tmp():
+    """A temp dir with a short path, independent of the host's TMPDIR."""
+    base = "/tmp" if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK) else None
+    return tempfile.TemporaryDirectory(dir=base, prefix="tb-")
 
 
 def _event(call_id: str, content: str, tool: str = "bash") -> dict:
@@ -29,7 +36,7 @@ def _start(call_id: str, tool: str = "bash") -> dict:
 
 class RunBudgetEvictionTests(unittest.TestCase):
     def test_newest_result_is_kept_and_the_oldest_is_spilled(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _short_tmp() as tmp:
             budget = ContextBudget(600, spill_dir=tmp, evict_oldest=True)
             names: dict[str, str] = {}
             first = _event("c1", "a" * 400)
@@ -62,7 +69,7 @@ class RunBudgetEvictionTests(unittest.TestCase):
             self.assertEqual(b"b" * 400, second_spill.read_bytes())
 
     def test_an_oversized_newest_result_still_truncates_only_itself(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _short_tmp() as tmp:
             budget = ContextBudget(150, spill_dir=tmp, evict_oldest=True)
             names = {"c1": "bash", "c2": "bash"}
             first = _event("c1", "x" * 100)

@@ -105,7 +105,8 @@ class ProjectServicesMarkupTests(unittest.TestCase):
     def test_css_has_mobile_and_light_dark_tokens(self) -> None:
         css = _block(self.html, "/* ---- Project services:", "/* ---- History:")
         for needle in (".ps-body {", ".ps-project {", ".ps-pill {", ".ps-actions {",
-                       ".ps-confirm {", ".ps-error {", "@media (max-width: 600px)",
+                       ".ps-confirm {", ".ps-error {", ".ps-port {", ".ps-sr-only {",
+                       "@media (max-width: 600px)",
                        "overflow-wrap: anywhere;", "min-width: 0;"):
             self.assertIn(needle, css)
 
@@ -211,10 +212,11 @@ class ProjectServicesPureTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.pure = _block(_html(), PURE_START, PURE_END)
 
-    def _run(self, body: str) -> dict:
+    def _run(self, body: str, pure: str | None = None) -> dict:
         if not NODE:
             self.skipTest("node is required for the project services block")
-        code = NODE_PRELUDE + "\n" + self.pure + "\n(async () => {\n" + body + "\n})();\n"
+        block = self.pure if pure is None else pure
+        code = NODE_PRELUDE + "\n" + block + "\n(async () => {\n" + body + "\n})();\n"
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False,
                                          encoding="utf-8") as fh:
             fh.write(code)
@@ -542,6 +544,76 @@ class ProjectServicesPureTests(unittest.TestCase):
         self.assertEqual(report["projects"], 0)
         self.assertTrue(report["empty"])
         self.assertFalse(report["configured"])
+
+    PORT_PAYLOAD = (
+        "const payload = { site: 'home', projects: {\n"
+        "  labyrinth: { project: 'labyrinth', controllable: true, services: [\n"
+        "    { id: 'labyrinth-web', label: 'Labyrinth web', unit: 'labyrinth-web.service',\n"
+        "      status: 'active', detail: 'active (running)', port: 8788, controllable: true },\n"
+        "    { id: 'workers', label: 'Worker', unit: 'labyrinth-worker.service',\n"
+        "      status: 'inactive', detail: null, controllable: true },\n"
+        "    { id: 'bad-port', label: 'Bad port', unit: 'bad.service',\n"
+        "      status: 'unknown', detail: null, port: 70000, controllable: true },\n"
+        "    { id: 'inj-port', label: 'Injected', unit: 'inj.service',\n"
+        "      status: 'active', detail: null, port: '8<8790>', controllable: true },\n"
+        "    { id: 'str-port', label: 'Str port', unit: 'str.service',\n"
+        "      status: 'active', detail: null, port: '8790', controllable: true } ] } } };\n"
+    )
+
+    ROWS_SCRIPT = (
+        "nextResponse = payload;\n"
+        "await loadProjectServices();\n"
+        "const html = box.innerHTML;\n"
+        "const rows = {};\n"
+        "html.split('<div class=\"ps-service\"').slice(1).forEach((chunk) => {\n"
+        "  const at = chunk.indexOf('data-service=\"') + 14;\n"
+        "  const id = chunk.slice(at, chunk.indexOf('\"', at));\n"
+        "  rows[id] = { ports: (chunk.match(/class=\"ps-port\"/g) || []).length,\n"
+        "    titles: chunk.match(/Listening port \\d+/g) || [],\n"
+        "    sr: chunk.indexOf('<span aria-hidden=\"true\">:</span>"
+        "<span class=\"ps-sr-only\">port </span>') >= 0 };\n"
+        "});\n"
+        "console.log(JSON.stringify({ rows, html }));\n"
+    )
+
+    def test_port_is_shown_when_present_and_omitted_otherwise(self) -> None:
+        report = self._run(self.PORT_PAYLOAD + self.ROWS_SCRIPT)
+        rows = report["rows"]
+        # A numeric port renders a muted badge with accessible context.
+        self.assertEqual(rows["labyrinth/labyrinth-web"]["ports"], 1)
+        self.assertEqual(rows["labyrinth/labyrinth-web"]["titles"],
+                         ["Listening port 8788"])
+        self.assertTrue(rows["labyrinth/labyrinth-web"]["sr"])
+        self.assertIn(
+            '<span class="ps-port" title="Listening port 8788">'
+            '<span aria-hidden="true">:</span>'
+            '<span class="ps-sr-only">port </span>8788</span>',
+            report["html"])
+        # Numeric strings degrade to the same integer badge.
+        self.assertEqual(rows["labyrinth/str-port"]["ports"], 1)
+        self.assertEqual(rows["labyrinth/str-port"]["titles"],
+                         ["Listening port 8790"])
+        # Missing and malformed ports add nothing to the row (and inject no HTML).
+        self.assertEqual(rows["labyrinth/workers"]["ports"], 0)
+        self.assertEqual(rows["labyrinth/bad-port"]["ports"], 0)
+        self.assertEqual(rows["labyrinth/inj-port"]["ports"], 0)
+        self.assertNotIn("8<8790>", report["html"])
+        self.assertNotIn("Listening port 70000", report["html"])
+        # Port badges do not disturb rows, pills or action counts.
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(
+            len(re.findall(r'data-ps-action="(?:start|stop|restart)"', report["html"])),
+            15)
+
+    def test_port_renders_from_both_index_and_panel_views_blocks(self) -> None:
+        views = (INDEX.parent / "panel" / "panel-views.js").read_text(encoding="utf-8")
+        split_pure = _block(views, PURE_START, PURE_END)
+        legacy = self._run(self.PORT_PAYLOAD + self.ROWS_SCRIPT)
+        split = self._run(self.PORT_PAYLOAD + self.ROWS_SCRIPT, pure=split_pure)
+        self.assertEqual(legacy, split)
+        self.assertEqual(split["rows"]["labyrinth/labyrinth-web"]["titles"],
+                         ["Listening port 8788"])
+        self.assertEqual(split["rows"]["labyrinth/workers"]["ports"], 0)
 
     def test_split_panel_views_mirrors_the_pure_block(self) -> None:
         views = (INDEX.parent / "panel" / "panel-views.js").read_text(encoding="utf-8")

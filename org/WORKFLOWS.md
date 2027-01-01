@@ -149,13 +149,13 @@ If the request is not recognized, it goes to `clerk` for classification.
 Subject: [PROJECT] investigate /home/user/projects/new-app
 ```
 
-The intake is validated by `ops`, which then enqueues an investigation: repo/remote/tests,
+The intake is validated by `generalist`, which then enqueues an investigation: repo/remote/tests,
 risks and secrets, project notes, and a proposed `org.json` entry. It does **not**
 register or modify the checkout; a human approves the proposal.
 
 Every proposed registry entry names its owning site as `projects.<slug>.site` (`home` or
 `office`) and its `scope` (`deliverable`, or `maintenance` for a local upkeep-only
-checkout). The intake is only valid on the site that owns deliverable work for it: `ops`
+checkout). The intake is only valid on the site that owns deliverable work for it: `generalist`
 validates the path and `gh repo list` on the owning site, and a request raised at the other
 site is redirected there with a one-line note instead of being investigated or registered
 locally. A new project therefore also needs its owning site's checkout to exist — a missing
@@ -182,7 +182,7 @@ M-item that discovers the repo absent is a policy defect, not a worker failure.
 
 Steps and owners:
 
-1. **Intake (`ops`)** — validate the slug, check `gh repo list` for a collision, confirm
+1. **Intake (`generalist`)** — validate the slug, check `gh repo list` for a collision, confirm
    `/home/user/projects/<slug>`, write `projects/<slug>/notes/INTAKE.md`. No side effects.
 2. **GitHub remote (`generalist`)** — create the empty remote first:
    `gh repo create example-org/<slug> --private` (public only on explicit request), then set
@@ -191,10 +191,11 @@ Steps and owners:
 3. **Scaffold (`generalist`)** — branch `agent/generalist/new-<slug>`: `mkdir -p`, `git init
    -b main`, attach the existing remote (`git remote add origin …`), seed `README.md`,
    `.gitignore`, `AGENTS.md`, `.env.example`, `notes/INTAKE.md`, and the stack template
-   with a test command (no `.github/workflows/` — the org bans GitHub Actions), commit,
+   with a test command (no `.github/workflows/` — the org bans GitHub Actions, except the
+   towerrpg-only exception below), commit,
    `git push -u origin main`,
    then apply branch protection on `main`.
-4. **Permissions (`ops`)** — add the project to `system/config/org.json`: `repo`, `path`,
+4. **Permissions (`generalist`)** — add the project's registry entry to `system/config/org.json` as a single-entry PR validated by `Org.load` and `check_registry_canary.py` (`ops` keeps every other `org.json` key; decision 2026-12-28, `msg_1798418991032961baa`): `repo`, `path`,
    `lead: pm`, `contributors`, `merge_policy` (`require_ci: false`,
    `require_lead_approval: false`), `allow: ["all"]`,
    `deny: ["write(copilot.env)"]`. That rule covers the agent write tool only; a
@@ -206,7 +207,14 @@ Steps and owners:
    **No GitHub Actions at all** (human directive 2026-12-02): no workflow file may
    exist in any project, and `actions/permissions` is disabled per repo. `require_ci`
    stays in the policy shape but is `false`, and no branch requires a GitHub Actions
-   check for normal work. Protection (`allow_force_pushes: false`, `allow_deletions: false`)
+   check for normal work. **towerrpg-only exception** (human decision 2026-12-28,
+   `msg_17984219134962cfa3c`; scope amendment
+   `agents/pm/artifacts/towerrpg/towerrpg-phase1-scope-amendment-2026-12-28.md`):
+   public home-site `Qwarkster/towerrpg` may use GitHub Actions as required —
+   workflow files, `actions/permissions` enabled, and later `require_ci: true` or
+   required status checks if the project opts in. Every other project stays under
+   the 2026-12-02 ban; local test evidence remains towerrpg's merge gate unless it
+   later chooses `require_ci: true`. Protection (`allow_force_pushes: false`, `allow_deletions: false`)
    covers `Qwarkster/agents`, `creators`,
    `circuits`, `snake`, `showcase`, `breakout` and `lunar-lander`; per-repo
    check names are listed under "Branch protection" in `README.md`.
@@ -215,7 +223,7 @@ Steps and owners:
 6. **Verify (`generalist`)** — `./agentsctl pr status --project <slug> --json` resolves with
    `checks_source` set and 0 open PRs; `./agentsctl worktree ensure --project <slug>` creates
    the first task worktree/branch.
-7. **Report (`ops`)** — one email: repo URL, path, policy, advisory CI status, first suggested task.
+7. **Report (`generalist`)** — one email: repo URL, path, policy, advisory CI status, first suggested task.
 
 `main` only routes the request; it does not run any of these steps.
 
@@ -338,12 +346,24 @@ died 2/2; history in `agents#952`); when ops reports lanes healthy, the next nor
 independent run retires the fallback and `resources` records it in `org/ROLES.md`.
 
 **CI is not a fallback.** GitHub Actions is banned outright (human directive
-2026-12-02): every repository has Actions disabled and no workflow file may exist, so
-a PR is never validated by Actions. `agentsctl pr status` checks the local test
+2026-12-02), except for the towerrpg-only exception below: every other repository has
+Actions disabled and no workflow file may exist, so a PR there is never validated by
+Actions. `agentsctl pr status` checks the local test
 evidence in the PR body instead of CI results, and `system/tools/check_actions_policy.py`
-fails on any workflow file or any repo with Actions enabled. A shell-only change may paste its
-shell suite (`bash -n`, `shellcheck`, `bats`, a script's own `--check`) with its result
-line; the parser accepts those commands too.
+fails on any workflow file or any repo with Actions enabled outside the exception. A
+shell-only change may paste its shell suite (`bash -n`, `shellcheck`, `bats`, a
+script's own `--check`) with its result line; the parser accepts those commands too.
+
+**towerrpg-only Actions exception (2026-12-28).** The human decision
+`msg_17984219134962cfa3c` (scope amendment
+`agents/pm/artifacts/towerrpg/towerrpg-phase1-scope-amendment-2026-12-28.md`)
+permits the public home-site repository `Qwarkster/towerrpg` to use GitHub Actions
+as required. Every other project remains under the 2026-12-02 no-Actions ban.
+`system/tools/check_actions_policy.py` exempts the slug `towerrpg` explicitly
+(`ACTIONS_EXEMPT_PROJECTS`) from the workflow-file, Actions-enabled, `require_ci`
+and required-status-check checks and keeps auditing every other project; local test
+evidence remains towerrpg's merge gate unless the project later sets
+`merge_policy.require_ci: true`.
 
 **A project with no `merge_policy` block uses the documented default.**
 `agentsctl pr status` evaluates such a project under `DEFAULT_MERGE_POLICY`
@@ -965,8 +985,8 @@ reuses the original root id so history stays on one thread.
 | Bounded repository question (reconnaissance) | caller → `scout` | one question + project/path/ref scope → digest of `path:line` findings | digest within 100 lines / 1200 bytes answers the question, or `needs_input` with one question |
 | Small fix, docs, config, glue | `generalist` | generalist → PR; lead merges under policy | PR merged or explicit handoff |
 | Feature or substantial bug | `implementer` | implementer → tests/PR → reviewer → lead merge | PR merged, tests green, policy satisfied |
-| Project investigation/registration | `ops` → `generalist` | inspect path → project notes → proposed `org.json` entry → human approval | project registered or rejected |
-| New project from scratch (`[PROJECT] new`) | `ops` → `generalist` | intake → GitHub remote → scaffold → `org.json` → grant → verify → report | repo live first, local tests green, policy registered, report sent |
+| Project investigation/registration | `generalist` | inspect path → project notes → proposed `org.json` entry → human approval → single-entry registry PR (`Org.load` + `check_registry_canary.py`) → `pm` merge | project registered or rejected |
+| New project from scratch (`[PROJECT] new`) | `generalist` (step 5 sandbox grant stays `ops`) | intake → GitHub remote → scaffold → registry PR → grant → verify → report | repo live first, local tests green, policy registered, report sent |
 | Sandbox grant request | any agent | `workspace add` → `workspace list` → continue same run | grant confirmed and reported |
 | PR review | `reviewer` | reviewer verdict → author fixes or lead merges | verdict posted; blocking issues fixed |
 | Unexpected run outcome (deviation) | supervisor guard → `reviewer` (fallback `generalist`) | guard flags D1–D6 → `[DEVIATION]` item → verdict → fix by `ops`/owner → re-verify → close | verdict recorded and deviation cleared; defect fixed or false positive sent to `resources` |
@@ -1480,15 +1500,19 @@ every agent; `resources` owns them.
      docs. A report about a task does not manufacture another task: it may spawn at most
      one follow-up, and that follow-up names the product artifact it converges on.
      *Enforcement:* `policies.chain_guard` in `system/config/org.json`
-     (`max_depth`, `max_tasks_from_report`); `runner._enqueue_actions` refuses an action
-     whose reply chain is past the cap (`action.rejected_chain`, reason `chain_depth`) and
-     a second `task` from a `report`-type message (reason `report_fanout`), and
-     `agentsctl send` refuses past the cap unless `--force`. Replying to the **thread
-     root** resets the depth to one hop, which is the convergence move: fold the update
-     into the artifact and reply to the original ask. Human senders, scheduled ticks and
-     `question`-type messages are exempt. The measured case: msg_179618377177958fed5 (a
-     local-model question) became #1100, then #1097/#1101/#1102 status tasks, 14 queued
-     meta-tasks at 2026-12-02T04:11Z, 12 of them cancelled.
+     (`max_depth`, `max_tasks_from_report`); `runner._enqueue_actions` auto-re-roots an
+     action whose reply chain is past the cap to the **thread root** (depth 1,
+     `action.chain_rerooted`), refusing only when that cannot reset it
+     (`action.rejected_chain`, reason `chain_depth`); a second `task` from a
+     `report`-type message is refused (reason `report_fanout`), and `agentsctl send`
+     refuses past the cap unless `--force`. Refusals are persisted in the stored result
+     (`delegation_failures` plus the `FAILED DELEGATIONS` summary note) and shown by
+     `agentsctl show`. Replying to the **thread root** resets the depth to one hop,
+     which is the convergence move: fold the update into the artifact and reply to the
+     original ask. Human senders, scheduled ticks and `question`-type messages are
+     exempt. The measured case: msg_179618377177958fed5 (a local-model question) became
+     #1100, then #1097/#1101/#1102 status tasks, 14 queued meta-tasks at
+     2026-12-02T04:11Z, 12 of them cancelled.
 12. **Leave your private worktree clean (2026-12-23).** After commit, push and PR, a run
      leaves `agents/<agent>/worktrees/<task>` with no uncommitted edits — revert pure
      tracked deletions — or queues its removal with `./agentsctl worktree remove
@@ -1854,6 +1878,11 @@ Cheap guards available:
   scan. `sched_pr_triage` uses it so at most one triage task is in flight; the next slot
   after `pm` drains runs the backstop. Opt-in and requires `--lead`: without
   `--skip-queued`, `pr has-work --lead` keeps its old exit codes.
+- `./agentsctl plan has-work --lead pm --skip-queued` — 0 only when an active
+  project plan owned by this site lacks a covering queued (including deferred or
+  gated with a future `not_before`), claimed or running task; skips the slot
+  (JSON `skipped: "in-flight-plan-tick"`) while a plan-tick task is already in
+  flight. Inactive and ignored plans are ignored. See "Project plans" below.
 - `./agentsctl work has-work` — 0 when queued, needs_input, dead or failed work exists.
 - `./agentsctl acknowledge <id>` — close a `user_review` report/question to `done`
   (idempotent; also the panel Done button via `POST /api/messages/{id}/review`).
@@ -1940,6 +1969,74 @@ run the full test suite, or take over a dead/failed request.
 Email polling already wakes no agent when the inbox is empty, and deterministic
 `[INFO]` requests are answered by the info desk. A proper no-op is better than a run
 whose only output is “nothing to do”.
+
+## Project plans (active/inactive state and the plan tick)
+
+A project plan is a markdown plan document in a registered project checkout.
+Discovery is deterministic: `PLAN.md`, `PLANS.md` or `ROADMAP.md`
+(case-insensitive) at the project root or directly under `docs/`; any markdown
+file directly under `docs/plans/` or `plans/`; and any markdown file at the
+project root or directly under `docs/` whose filename carries a
+`plan`/`plans`/`roadmap` token (for example `docs/public-sync-plan-2026-12-23.md`).
+Symlinks and dotfiles are skipped and discovery never leaves the checkout. Pin
+a doc that does not match with
+`./agentsctl plan register --project <slug> --path <rel> [--state active|inactive]`;
+ignore a discovered plan with `./agentsctl plan set <plan-id> --state ignored`
+(or the `./agentsctl plan ignore <plan-id>` shorthand). A plan id is
+`<project>:<checkout-relative-path>`, for example `delve:docs/PLAN.md`.
+
+State is durable and site-local in `runtime/plans.json` (written atomically with
+a temp file + `os.replace`; never hand-edited into `org.json`). Discovered plans
+default to `inactive` until a human activates them. CLI verbs:
+`./agentsctl plan list [--project <slug>] [--json]`,
+`./agentsctl plan set <plan-id> --state active|inactive|ignored [--json]`,
+`plan register`, `plan ignore`, `plan has-work --lead pm --skip-queued` and
+`plan record`. State changes and evaluations write audit rows (`plan.state.set`,
+`plan.register`, `plan.has_work`, `plan.tick.record`); `plan record` also appends
+a metrics line to `runtime/usage/plan_tick.jsonl`.
+
+Panel API (owned by `ops`; `frontend` owns the dashboard Plans UI):
+
+- `GET /api/projects/plans[?project=<slug>]` — panel auth. Returns
+  `{"updated_at": "...", "project": "<slug>" (when filtered), "plans": [{"id",
+  "project", "path", "title", "state", "active", "discovered", "registered",
+  "exists", "site", "updated_at", "updated_by"}], "counts": {"active": N,
+  "inactive": N, "ignored": N}}`. Unknown project is `404` (`code:
+  "unknown_project"`). The list is read-only and never changes state.
+- `POST /api/projects/plans/state` — panel auth and same-origin enforced (same
+  `Origin` check as `POST /api/projects/services/action`). Request body is JSON
+  `{"plan": "<project>:<path>", "state": "active" | "inactive" | "ignored"}`
+  (`ignored` is the explicit ignore state; it is never ticked); extra fields are
+  rejected (`400`, `code: "invalid_request"`). Success is `200`:
+  `{"ok": true, "plan": {...}, "previous_state": "inactive", "updated_at":
+  "..."}`. Invalid/missing fields or state is `400` (`invalid_request` /
+  `invalid_state` / `invalid_plan_id`); unknown project or plan id is `404`
+  (`unknown_project` / `unknown_plan`); cross-origin is `403`; missing LAN
+  panel token is `401`. Each write records an audit row `plan.state.set`
+  (actor `web`, target plan id, detail `plan`/`project`/`path`/`state`/
+  `previous_state`/`updated_by`).
+
+The scheduled `pm` **Plan tick** (`sched_plan_tick` in
+`system/config/schedules.json`, every 20m) inspects every active plan across the
+registered projects this site owns and ensures each has a covering task: any
+queued (including deferred or gated tasks with a future `not_before`), claimed
+or running task tagged with the plan's project, or a task whose refs name the
+plan id (`plan`/`plan_id`/`plans`). Inactive and ignored plans are ignored. When
+an active plan has no covering task, `pm` creates or revives the next task to
+advance that plan against the plan's project (`next_actions` with `project`
+set, or `./agentsctl send --from pm --to <owner> --project <slug> ...`), reviving
+a dead or failed task with `./agentsctl retry <id>` instead of duplicating and
+never changing plan state in the tick. Plan-tick tasks never count as covering
+tasks for a plan. The guard `./agentsctl plan has-work --lead pm --skip-queued`
+exits `0` only when some active plan lacks a covering task and exits `1` while a
+plan-tick task is already queued/claimed/running (JSON `skipped:
+"in-flight-plan-tick"`). For every plan handled, `pm` runs
+`./agentsctl plan record --tick <this message id> --plan <plan-id> --status
+covered|created|revived|skipped [--created <msg id>]`, which writes the
+`plan.tick.record` audit row and the `runtime/usage/plan_tick.jsonl` metrics
+line. A covered-only tick finishes `done` with the checked no-work assertion
+`No work: 0 uncovered active plans, verified via ./agentsctl plan has-work --json`
+and cites its journal entry.
 
 ## Worktrees and commits
 

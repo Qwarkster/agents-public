@@ -32,7 +32,14 @@
       "../../.local/state",
       "../../.config/agents",
       "../delve.worktrees/msg-17982088997852ed1dd",
-      "../ot-python-postgres"
+      "../ot-python-postgres",
+      "../../towerrpg",
+      "../../.config/towerrpg",
+      "../../.local/share/towerrpg",
+      "../../.local/share/towerrpg-backups",
+      "../../towerrpg-backups-mirror",
+      "../../.local/share/lantern",
+      "../../.config/lantern"
     ]
   },
   "disk": {
@@ -90,7 +97,7 @@
     "read_cap_bytes": 4000,
     "hints": {
       "deny_create_existing_path": "use edit for an existing file; create is for a new path",
-      "deny_kill_non_numeric_pid": "resolve the PID (pgrep -f ...) and pass the number"
+      "deny_kill_non_numeric_pid": "capture the numeric PID in a separate call (pgrep -f ... or write/read a pidfile), then kill <pid>; in one script pid=$! or pid=$(cat <file>) is allowed"
     },
     "lead_agents": [
       "main",
@@ -107,7 +114,7 @@
   },
   "limits": {
     "context_max_bytes_per_tool": 20000,
-    "context_max_bytes_per_turn": 8000,
+    "context_max_bytes_per_turn": 24000,
     "context_max_bytes_by_verb": {
       "sed -n": 4000,
       "sed": 4000,
@@ -311,6 +318,7 @@
         "ascii-architecture-diagram",
         "config-file-edit",
         "pdf-report-publish",
+        "visual-a11y-qa-run",
         "worktree-pr-loop"
       ]
     },
@@ -336,6 +344,7 @@
         "shell(gh pr merge)"
       ],
       "skills": [
+        "creators-glb-pipeline",
         "python-test-slice"
       ]
     },
@@ -500,6 +509,10 @@
       "deny": [
         "write(copilot.env)",
         "shell(gh pr merge)"
+      ],
+      "skills": [
+        "creators-glb-pipeline",
+        "visual-a11y-qa-run"
       ]
     }
   },
@@ -523,12 +536,14 @@
         {
           "id": "minecraft",
           "label": "Minecraft server",
-          "unit": "minecraft.service"
+          "unit": "minecraft.service",
+          "port": 25565
         },
         {
           "id": "minecraft-webui",
           "label": "Minecraft web UI",
-          "unit": "minecraft-webui.service"
+          "unit": "minecraft-webui.service",
+          "port": 8789
         },
         {
           "id": "minecraft-backup",
@@ -665,7 +680,8 @@
         {
           "id": "showcase",
           "label": "Showcase site",
-          "unit": "showcase.service"
+          "unit": "showcase.service",
+          "port": 8790
         },
         {
           "id": "showcase-sync",
@@ -882,7 +898,8 @@
         {
           "id": "labyrinth-web",
           "label": "Labyrinth web",
-          "unit": "labyrinth-web.service"
+          "unit": "labyrinth-web.service",
+          "port": 8788
         },
         {
           "id": "labyrinth-worker",
@@ -925,7 +942,20 @@
           "DELVE_BIN": "~/.cache/delve-target/debug/delve-server",
           "LIBRARY_PATH": "~/.cache/delve-sysroot/usr/lib/x86_64-linux-gnu"
         }
-      }
+      },
+      "services": [
+        {
+          "id": "delve",
+          "label": "Delve tabletop service",
+          "unit": "delve.service",
+          "port": 8090
+        },
+        {
+          "id": "delve-backup",
+          "label": "delve daily SQLite backup",
+          "unit": "delve-backup.service"
+        }
+      ]
     },
     "raspberry": {
       "repo": "example-org/raspberry",
@@ -947,6 +977,157 @@
       ],
       "deny": [
         "write(copilot.env)"
+      ]
+    },
+    "towerrpg": {
+      "repo": "example-org/towerrpg",
+      "path": "../towerrpg",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "reviewer",
+        "generalist",
+        "frontend",
+        "ops",
+        "researcher"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "towerrpg",
+          "label": "TowerRPG game service",
+          "unit": "towerrpg.service",
+          "port": 8792
+        },
+        {
+          "id": "towerrpg-health",
+          "label": "TowerRPG /healthz probe",
+          "unit": "towerrpg-health.service"
+        },
+        {
+          "id": "towerrpg-backup",
+          "label": "TowerRPG nightly encrypted backup",
+          "unit": "towerrpg-backup.service"
+        }
+      ]
+    },
+    "chess-trainer": {
+      "repo": "example-org/chess-trainer",
+      "path": "../chess-trainer",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "frontend",
+        "generalist",
+        "reviewer",
+        "researcher",
+        "ops"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "chess-trainer",
+          "label": "Tempo chess trainer (LAN)",
+          "unit": "chess-trainer.service",
+          "port": 8791
+        },
+        {
+          "id": "chess-trainer-backup",
+          "label": "Tempo daily SQLite backup",
+          "unit": "chess-trainer-backup.service"
+        }
+      ]
+    },
+    "keel": {
+      "repo": "example-org/keel",
+      "path": "../keel",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "frontend",
+        "generalist",
+        "reviewer",
+        "researcher",
+        "ops"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "keel-web",
+          "label": "Keel M4 web build (LAN)",
+          "unit": "keel-web.service",
+          "port": 8794
+        }
+      ]
+    },
+    "lantern": {
+      "repo": "example-org/lantern",
+      "path": "../lantern",
+      "site": "home",
+      "lead": "pm",
+      "contributors": [
+        "main",
+        "implementer",
+        "frontend",
+        "generalist",
+        "reviewer",
+        "researcher",
+        "ops",
+        "clerk",
+        "scout",
+        "triage",
+        "resources"
+      ],
+      "merge_policy": {
+        "require_ci": false,
+        "require_lead_approval": false
+      },
+      "allow": [
+        "all"
+      ],
+      "deny": [
+        "write(copilot.env)"
+      ],
+      "services": [
+        {
+          "id": "lantern-web",
+          "label": "Lantern LAN web",
+          "unit": "lantern-web.service",
+          "port": 8795
+        }
       ]
     }
   },
@@ -974,6 +1155,7 @@
   "prompt": {
     "journal_limit": 3,
     "memory_values": 2,
+    "preflight_bytes": 1200,
     "project_notes_bytes": 2000,
     "repo_map_bytes": 1500,
     "skills_bytes": 2000

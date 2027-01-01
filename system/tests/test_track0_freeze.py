@@ -128,6 +128,12 @@ class FreezeTests(unittest.TestCase):
         (home / "org" / "SELF-IMPROVEMENT.md").write_text(
             HEADER + "| SI-001 | tooling | x | S | ready | |\n", encoding="utf-8"
         )
+        (home / "docs").mkdir()
+        (home / "docs" / "behaviour-contract.md").write_text(
+            "# contract\n\n"
+            + "".join(f"## {number}. Section {number}\n\n" for number in range(1, 17)),
+            encoding="utf-8",
+        )
         return home
 
     def test_active_reads_the_recorded_decision(self) -> None:
@@ -246,6 +252,147 @@ class FreezeTests(unittest.TestCase):
             self.assertEqual(payload["rewrite_freeze_source"], "state")
             self.assertNotIn("rewrite_freeze_next", payload)
 
+    def test_lift_appended_after_existing_state_line_wins_everywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self._append_state(home, "true")
+            self._append_state(home, "false")
+
+            info = freeze.read(home)
+            self.assertFalse(info["active"])
+            self.assertEqual(info["source"], "state")
+
+            code, payload, err = self._has_work(home)
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertTrue(payload["work"])
+            self.assertFalse(payload["rewrite_freeze"])
+            self.assertEqual(payload["rewrite_freeze_source"], "state")
+            self.assertEqual(payload["backlog_ready"], 1)
+            self.assertFalse(payload["backlog_ready_floor_ok"])
+            self.assertFalse(payload["backlog_ready_floor_waived"])
+            self.assertIn(
+                "below the 25-ready floor", payload["backlog_ready_floor_warning"]
+            )
+            self.assertNotIn("rewrite_freeze_next", payload)
+
+            add_args = argparse.Namespace(
+                home=str(home), file=None, json=True, format="json",
+                id="SI-900", area="tooling", item="new row", size="S",
+                gate=None, note="docs/behaviour-contract.md §6",
+                allow_during_freeze=False,
+            )
+            with redirect_stdout(io.StringIO()):
+                add_code = cli.cmd_backlog_add(add_args)
+            self.assertEqual(add_code, 0)
+            self.assertIn(
+                "SI-900",
+                (home / "org" / "SELF-IMPROVEMENT.md").read_text(encoding="utf-8"),
+            )
+
+            page_code, page_out, page_err = self._page_state(home)
+            self.assertEqual(page_code, 0, page_err)
+            self.assertTrue(page_out.strip().startswith("active=false;"))
+
+            garden_code, garden_out, garden_err = self._memory_cmd(
+                home, memory_command="garden", min_agents=2,
+                dry_run=False, json=True,
+            )
+            self.assertEqual(garden_code, 0, garden_err)
+            self.assertGreaterEqual(json.loads(garden_out)["compacted"], 1)
+            facts = (home / "shared" / "memory" / "facts.md").read_text(encoding="utf-8")
+            self.assertEqual(facts.count("rewrite.freeze —"), 1)
+            self.assertIn("active=false;", facts)
+            self.assertFalse(freeze.read(home)["active"])
+
+    def test_memory_write_lift_then_rollback_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self._append_state(home, "true")
+
+            code, out, err = self._write_state(home, "false")
+            self.assertEqual(code, 0, err)
+            self.assertIn("wrote shared memory: rewrite.freeze", out)
+            facts = (home / "shared" / "memory" / "facts.md").read_text(encoding="utf-8")
+            self.assertEqual(facts.count("rewrite.freeze —"), 2)
+            self.assertFalse(freeze.read(home)["active"])
+            self.assertEqual(freeze.read(home)["source"], "state")
+            page_code, page_out, _ = self._page_state(home)
+            self.assertEqual(page_code, 0)
+            self.assertTrue(page_out.strip().startswith("active=false;"))
+
+            # Rollback re-records the older active=true value after active=false.
+            code, out, err = self._write_state(home, "true")
+            self.assertEqual(code, 0, err)
+            self.assertIn("wrote shared memory: rewrite.freeze", out)
+            facts = (home / "shared" / "memory" / "facts.md").read_text(encoding="utf-8")
+            self.assertEqual(facts.count("rewrite.freeze —"), 3)
+            self.assertTrue(freeze.read(home)["active"])
+            self.assertEqual(freeze.read(home)["source"], "state")
+            page_code, page_out, _ = self._page_state(home)
+            self.assertEqual(page_code, 0)
+            self.assertTrue(page_out.strip().startswith("active=true;"))
+
+            code, payload, err = self._has_work(home)
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertTrue(payload["rewrite_freeze"])
+            self.assertEqual(payload["rewrite_freeze_source"], "state")
+            self.assertTrue(payload["backlog_ready_floor_waived"])
+            self.assertNotIn("backlog_ready_floor_warning", payload)
+            self.assertIn("rewrite slice", payload["rewrite_freeze_next"])
+
+            add_args = argparse.Namespace(
+                home=str(home), file=None, json=True, format="json",
+                id="SI-901", area="tooling", item="new row", size="S",
+                gate=None, note="docs/behaviour-contract.md §6",
+                allow_during_freeze=False,
+            )
+            add_err = io.StringIO()
+            with redirect_stderr(add_err):
+                add_code = cli.cmd_backlog_add(add_args)
+            self.assertEqual(add_code, 1)
+            self.assertIn("rewrite-phase freeze", add_err.getvalue())
+
+            # Repeating the current value still does not append a duplicate line.
+            code, _, err = self._write_state(home, "true")
+            self.assertEqual(code, 0, err)
+            facts = (home / "shared" / "memory" / "facts.md").read_text(encoding="utf-8")
+            self.assertEqual(facts.count("rewrite.freeze —"), 3)
+            self.assertTrue(freeze.read(home)["active"])
+
+    def test_single_state_line_and_malformed_state_paths_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self._append_state(home, "true")
+            info = freeze.read(home)
+            self.assertTrue(info["active"])
+            self.assertEqual(info["source"], "state")
+            code, payload, _ = self._has_work(home)
+            self.assertEqual(code, 0)
+            self.assertTrue(payload["rewrite_freeze"])
+            self.assertEqual(payload["rewrite_freeze_source"], "state")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self._append_state(home, "false")
+            self._append_state(home, "true")
+            facts = home / "shared" / "memory" / "facts.md"
+            facts.write_text(
+                facts.read_text(encoding="utf-8")
+                + "- [2026-12-22] rewrite.freeze — paused for the rewrite "
+                "(from msg_17979008016207e7298)\n",
+                encoding="utf-8",
+            )
+            code, payload, err = self._has_work(home)
+            self.assertEqual(code, 2)
+            self.assertFalse(payload["work"])
+            self.assertIn("rewrite.freeze", payload["freeze_error"])
+            self.assertIn("error: freeze:", err)
+            self.assertNotIn("backlog_idle", payload)
+            with self.assertRaises(freeze.FreezeError):
+                freeze.active(home)
+
     def test_malformed_freeze_state_fails_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = self._home(tmp)
@@ -275,6 +422,52 @@ class FreezeTests(unittest.TestCase):
         schedule.update(fields)
         (home / "system" / "config" / "schedules.json").write_text(
             json.dumps([schedule]), encoding="utf-8"
+        )
+
+    STATE_VALUES = {
+        "true": (
+            "active=true; decision=rewrite.option-c-scope-and-freeze-2026-12-22; "
+            "since=2026-12-22; mode=rewrite-slices; resume=Track 4"
+        ),
+        "false": (
+            "active=false; decision=rewrite.option-c-scope-and-freeze-2026-12-22; "
+            "since=2026-12-22; mode=rewrite-slices; resume=Track 4"
+        ),
+    }
+
+    def _append_state(self, home: Path, active: str, *, source: str = "cli") -> None:
+        facts = home / "shared" / "memory" / "facts.md"
+        facts.write_text(
+            facts.read_text(encoding="utf-8")
+            + f"- [2026-12-22] rewrite.freeze — {self.STATE_VALUES[active]} "
+            f"(from {source})\n",
+            encoding="utf-8",
+        )
+
+    def _memory_cmd(self, home: Path, **fields) -> tuple[int, str, str]:
+        values = {"home": str(home), "agent": "main", "json": False}
+        values.update(fields)
+        args = argparse.Namespace(**values)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.cmd_memory(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def _write_state(self, home: Path, active: str) -> tuple[int, str, str]:
+        return self._memory_cmd(
+            home,
+            memory_command="write",
+            key="rewrite.freeze",
+            value=self.STATE_VALUES[active],
+            scope="shared",
+            confidence=0.7,
+            expires_at=None,
+            ttl_days=None,
+        )
+
+    def _page_state(self, home: Path) -> tuple[int, str, str]:
+        return self._memory_cmd(
+            home, memory_command="page", key="rewrite.freeze", max_chars=300
         )
 
     def _lift_freeze(self, home: Path) -> None:

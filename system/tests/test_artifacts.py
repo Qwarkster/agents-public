@@ -313,6 +313,7 @@ class ArtifactTests(unittest.TestCase):
             {
                 "id", "title", "type", "mime", "size", "created_at", "requester", "tool",
                 "sha256", "thumbnail_url", "download_url", "retained_until", "archived",
+                "base",
             },
         )
         self.assertEqual(item["download_url"], f"/api/artifacts/{meta['id']}/download")

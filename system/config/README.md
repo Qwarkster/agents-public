@@ -1,5 +1,20 @@
 # Org config keys
 
+## `prompt.preflight_bytes`
+
+Non-negative integer byte budget, default `1200` when the key is absent (shipped
+`1200`). Caps the volatile `# Preflight context` prompt block, which carries the
+message's project checkout/worktree paths, the queue counts for
+`needs_input,dead,queued`, a cached open/ready PR count for the message's
+project (from `runtime/pr-status.json`, written by `agentsctl pr status`;
+omitted when absent), and a `<=10`-line CLI recipe cheat-sheet read from
+`system/agentsctl/tool_recipes.json`. No GitHub call runs during prompt
+assembly. Over-budget content is truncated deterministically at a UTF-8
+boundary with a `… (truncated)` marker; `0` omits the block. The same budget is
+passed to the prompt builder v2 composer so `AGENTS_PROMPT_BUILDER_V2` off/on
+stay byte-identical. The `prompt.assembled` trace/meta records
+`preflight_bytes` and `preflight_cap`.
+
 ## `memory.journal_digest_days`
 
 Integer, default `0` (off; unset behaves like `0`).
@@ -87,8 +102,11 @@ host-local map instead:
   repos. The tracked `org.json` stays scrubbed and site-neutral.
 - Only a blank or `example-org/<slug>` placeholder repo is replaced: a real
   repo already named in the tracked registry stays, so the map never silently
-  retargets a project the registry registers explicitly. An unknown slug or a
-  value that is not `owner/name` fails `Org.load` loudly.
+  retargets a project the registry registers explicitly. An unknown slug is
+  ignored with a warning, so a host map that gained a project before its
+  tracked registry entry deployed cannot fail `Org.load` (and a scheduler
+  job); a malformed file or a value that is not `owner/name` still fails
+  `Org.load` loudly.
 - Missing file means no override; the tracked registry stays authoritative.
 
 ## Site-owned projects: `path` and `workspace.extra_dirs`
@@ -297,6 +315,29 @@ growing by `growth_ratio` (with at least `growth_min_gib` delta) or
 `growth_delta_gib` since the previous sample. Alerts go through
 `notifier.alert_once` and include the top offenders; keys stay stable while the
 severity and offender set are unchanged so steady state does not re-alert.
+
+## `sched_plan_tick` and project plans
+
+Project plans are plan markdown documents in registered project checkouts whose
+active/inactive/ignored state lives in the site-local `runtime/plans.json`
+store (atomic temp-file + `os.replace`; discovered plans default to `inactive`).
+Discovery: `PLAN.md`/`PLANS.md`/`ROADMAP.md` at the project root or under
+`docs/`; any markdown directly under `docs/plans/` or `plans/`; and root or
+`docs/` markdown whose filename carries a `plan`/`plans`/`roadmap` token.
+Humans pin/ignore plans with `./agentsctl plan register` and
+`./agentsctl plan set <plan-id> --state active|inactive|ignored` (or `plan
+ignore`). The dashboard reads/writes them through `GET /api/projects/plans`
+and same-origin `POST /api/projects/plans/state` with body
+`{"plan": "<project>:<path>", "state": "active"|"inactive"|"ignored"}`.
+
+`sched_plan_tick` (`system/config/schedules.json`) is the 20m `pm` `Plan tick`
+(guard `./agentsctl plan has-work --lead pm --skip-queued`) that ensures every
+active plan has a covering queued/claimed/running task (deferred/gated queued
+tasks count) or creates/revives the next task to advance it; inactive and
+ignored plans are ignored. The guard exits 0 only when an active plan is
+uncovered and skips while a plan-tick task is in flight; every evaluation audits
+`plan.has_work`, and `./agentsctl plan record` writes `plan.tick.record` plus a
+`runtime/usage/plan_tick.jsonl` metrics line for each handled plan.
 
 ## `pr_events` (event-driven PR triage)
 

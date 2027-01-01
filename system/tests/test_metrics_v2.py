@@ -199,6 +199,56 @@ class MetricsV2SnapshotTests(unittest.TestCase):
         self.assertEqual(row["message_project"], "demo")
         self.assertEqual(row["message_subject"], "fixture task")
 
+    def _queue_row(self, message_id: str, created_at: datetime, not_before) -> None:
+        self.conn.execute(
+            "INSERT INTO messages (id, root_id, sender, recipient, type, project,"
+            " state, subject, body, created_at, updated_at, not_before)"
+            " VALUES (?, ?, 'human', 'main', 'task', 'demo', 'queued', ?,"
+            " 'details', ?, ?, ?)",
+            (
+                message_id,
+                message_id,
+                message_id,
+                db.iso(created_at),
+                db.iso(created_at),
+                db.iso(not_before) if not_before is not None else None,
+            ),
+        )
+        self.conn.commit()
+
+    def test_deferred_queued_rows_do_not_age_the_queue_in_v2(self) -> None:
+        self._queue_row(
+            "msg_held", FIXED_NOW - timedelta(days=12), FIXED_NOW + timedelta(hours=3)
+        )
+        self._queue_row("msg_ready", FIXED_NOW - timedelta(days=2), FIXED_NOW)
+        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+            legacy = metrics.snapshot(self.conn, days=7, home=self.home)
+            candidate = metrics_v2.snapshot(self.conn, days=7, home=self.home)
+            oldest = metrics_views.oldest_queued(self.conn)
+        self.assertEqual(legacy["queued"], 3)
+        self.assertEqual(legacy["oldest_queued_seconds"], 2 * 86400)
+        self.assertEqual(candidate["oldest_queued_seconds"], 2 * 86400)
+        self.assertEqual(candidate, legacy)
+        self.assertEqual(oldest["created_at"], db.iso(FIXED_NOW - timedelta(days=2)))
+
+    def test_all_queued_deferred_reports_null_oldest_in_v2(self) -> None:
+        self.conn.execute(
+            "UPDATE messages SET not_before = ? WHERE id = 'msg_q'",
+            (db.iso(FIXED_NOW + timedelta(hours=1)),),
+        )
+        self._queue_row(
+            "msg_held", FIXED_NOW - timedelta(days=12), FIXED_NOW + timedelta(hours=3)
+        )
+        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+            legacy = metrics.snapshot(self.conn, days=7, home=self.home)
+            candidate = metrics_v2.snapshot(self.conn, days=7, home=self.home)
+            oldest = metrics_views.oldest_queued(self.conn)
+        self.assertEqual(candidate["queued"], 2)
+        self.assertIsNone(legacy["oldest_queued_seconds"])
+        self.assertIsNone(candidate["oldest_queued_seconds"])
+        self.assertIsNone(oldest)
+        self.assertEqual(candidate, legacy)
+
     def test_missing_messages_table_still_reports_zero(self) -> None:
         conn = db.connect(":memory:")
         conn.row_factory = __import__("sqlite3").Row
@@ -269,6 +319,39 @@ class MetricsRouterTests(unittest.TestCase):
         self.assertEqual(fallback["tokens"]["input"], 1000)
 
 
+    def test_on_fallback_records_bounded_signal(self) -> None:
+        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+            result = metrics_router.snapshot(
+                self.conn,
+                home=self.home,
+                env={"AGENTS_METRICS_V2": "on"},
+                days=7,
+            )
+        self.assertIn("tokens", result)
+        self.assertEqual(
+            shadow.read_records(self.home, shadow.STAGE_ROUTER_FALLBACK), []
+        )
+        with mock.patch.object(
+            metrics_v2, "snapshot", side_effect=RuntimeError("boom")
+        ):
+            with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+                fallback = metrics_router.snapshot(
+                    self.conn,
+                    home=self.home,
+                    env={"AGENTS_METRICS_V2": "on"},
+                    days=7,
+                )
+        self.assertEqual(fallback["tokens"]["input"], 1000)
+        records = shadow.read_records(self.home, shadow.STAGE_ROUTER_FALLBACK)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record["event"], "on_fallback")
+        self.assertEqual(record["router"], "metrics")
+        self.assertEqual(record["shadow_stage"], shadow.STAGE_METRICS_V2)
+        self.assertEqual(record["error"], "RuntimeError")
+        self.assertIn(shadow.STAGE_ROUTER_FALLBACK, shadow.KNOWN_STAGES)
+
+
 class MetricsShadowTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -279,8 +362,10 @@ class MetricsShadowTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
 
     def test_run_logs_keys_only_matched_row_and_audit(self) -> None:
-        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
-            detail = metrics_shadow.run(self.conn, self.org, self.settings)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTS_METRICS_V2", None)
+            with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+                detail = metrics_shadow.run(self.conn, self.org, self.settings)
         self.assertTrue(detail["matched"], detail)
         self.assertEqual(detail["stage"], shadow.STAGE_METRICS_V2)
         self.assertEqual(detail["flag"], "off")
@@ -372,18 +457,20 @@ class MetricsShadowTests(unittest.TestCase):
         self.assertEqual(row["legacy_sha256"], row["v2_sha256"])
 
     def test_flag_stays_off_and_router_response_is_unchanged(self) -> None:
-        self.assertNotIn("AGENTS_METRICS_V2", os.environ)
-        self.assertEqual(metrics_router.flag_mode(), "off")
-        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
-            legacy = metrics.snapshot(self.conn, days=7, home=self.home)
-            routed = metrics_router.snapshot(
-                self.conn, home=self.home, env={}, days=7
-            )
-            detail = metrics_shadow.run(self.conn, self.org, self.settings)
-        self.assertTrue(detail["matched"])
-        self.assertEqual(routed, legacy)
-        self.assertEqual(metrics_router.flag_mode(), "off")
-        self.assertNotIn("AGENTS_METRICS_V2", os.environ)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTS_METRICS_V2", None)
+            self.assertNotIn("AGENTS_METRICS_V2", os.environ)
+            self.assertEqual(metrics_router.flag_mode(), "off")
+            with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+                legacy = metrics.snapshot(self.conn, days=7, home=self.home)
+                routed = metrics_router.snapshot(
+                    self.conn, home=self.home, env={}, days=7
+                )
+                detail = metrics_shadow.run(self.conn, self.org, self.settings)
+            self.assertTrue(detail["matched"])
+            self.assertEqual(routed, legacy)
+            self.assertEqual(metrics_router.flag_mode(), "off")
+            self.assertNotIn("AGENTS_METRICS_V2", os.environ)
 
     def test_scheduler_dispatches_metrics_shadow_job(self) -> None:
         org = Org(

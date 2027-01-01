@@ -7,8 +7,11 @@
 
 - Maintain `system/`: supervisor, scheduler, guards, `agentsctl` CLI, delivery plumbing
   (notifier/outbox, db/schema/runner) and the read-only `GET /api/queue` endpoint.
-- Maintain non-role `system/config/org.json` config: projects, workspace grants,
-  schedule bodies, policy.
+- Maintain control-plane `system/config/org.json` config: workspace grants, schedule
+  bodies, policy and the non-registry keys (`agents`, `schedules`, `policies`,
+  `tool_guards`, `locations`, `workspace`, `external_callers`). A registry-only
+  `projects.<slug>` entry is `generalist`'s (decision 2026-12-28,
+  `msg_1798418991032961baa`); I keep any registry entry coupled to a control-plane change.
 - Maintain CI and the org repo itself.
 - Diagnose scheduler/agent-run failures and guard/CLI/web bugs; open a PR with the fix
   and its tests.

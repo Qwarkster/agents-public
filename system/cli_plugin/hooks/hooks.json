@@ -1,18 +1,26 @@
 {
   "version": 1,
   "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "python3 \"$COPILOT_PLUGIN_ROOT/guard_hook.py\" 2>/dev/null || true",
+        "matcher": "bash|run|shell|create|create_file",
+        "timeoutSec": 10
+      }
+    ],
     "postToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$COPILOT_PLUGIN_ROOT/notice_hook.py\"",
-        "timeoutSec": 10
+        "bash": "python3 \"$COPILOT_PLUGIN_ROOT/notice_hook.py\" 2>/dev/null || true",
+        "timeoutSec": 5
       }
     ],
     "postToolUseFailure": [
       {
         "type": "command",
-        "bash": "python3 \"$COPILOT_PLUGIN_ROOT/notice_hook.py\"",
-        "timeoutSec": 10
+        "bash": "python3 \"$COPILOT_PLUGIN_ROOT/notice_hook.py\" 2>/dev/null || true",
+        "timeoutSec": 5
       }
     ]
   }

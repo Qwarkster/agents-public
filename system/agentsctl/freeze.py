@@ -46,12 +46,20 @@ def facts_path(home: Path) -> Path:
 
 
 def _fact_value(text: str, key: str) -> str | None:
+    """Return the newest (last) value recorded for ``key``.
+
+    ``memory write`` appends a new fact line instead of replacing the old one
+    and ``memory garden`` compaction keeps the newest line per key, so a
+    duplicate key resolves last-wins here too. First-match would keep the
+    stale ``active=true`` line after a lift appends ``active=false``.
+    """
+    value: str | None = None
     for line in text.splitlines():
         match = _FACT_LINE_RE.match(line.strip())
         if not match or match.group(1).strip() != key:
             continue
-        return _FROM_RE.sub("", match.group(2)).strip()
-    return None
+        value = _FROM_RE.sub("", match.group(2)).strip()
+    return value
 
 
 def parse_state(value: str) -> dict:

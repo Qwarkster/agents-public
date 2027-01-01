@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _ambient in [key for key in os.environ if key.startswith("AGENTS_")]:
     del os.environ[_ambient]
 
-from agentsctl import cli, db, inbox, project_setup, runner, trace  # noqa: E402
+from agentsctl import cli, db, inbox, project, project_setup, runner, trace  # noqa: E402
 from agentsctl.config import AgentConfig, Org, ProjectConfig, Settings  # noqa: E402
 from agentsctl.inbox import Mailbox  # noqa: E402
 from agentsctl.models import Envelope  # noqa: E402
@@ -427,6 +428,92 @@ class SetupExplainTests(unittest.TestCase):
         self.assertEqual((second["tool"], second["status"]), ("sh -c 'exit 3'", "failed"))
         self.assertIn("exit=3", second["detail"])
         self.assertEqual(second["duration_ms"], 7.5)
+
+
+class ProjectGitIdentityTests(unittest.TestCase):
+    """WI-4c: project bootstrap sets a repo-local git identity when unset."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.projects = self.home / "projects"
+        self.projects.mkdir()
+        config_dir = self.home / "system" / "config"
+        config_dir.mkdir(parents=True)
+        self.org_path = config_dir / "org.json"
+        self.org_path.write_text(
+            json.dumps({
+                "agents": {"main": {}, "pm": {}, "implementer": {}, "reviewer": {}, "generalist": {}},
+                "projects": {},
+                "workspace": {"extra_dirs": [str(self.projects)]},
+            }),
+            encoding="utf-8",
+        )
+        templates = Path(__file__).resolve().parents[2] / "shared" / "templates" / "project"
+        self.settings = Settings(
+            home=self.home,
+            file_env={"AGENTS_TEMPLATES_DIR": str(templates)},
+            env={},
+        )
+        self.org = Org.load(self.org_path)
+        # Parent CLI environments can inject a global identity through
+        # GIT_CONFIG_*; clear it so this test proves the repo-local default.
+        injected = {
+            key: os.environ.pop(key)
+            for key in list(os.environ)
+            if key.startswith(("GIT_CONFIG_", "GIT_AUTHOR_", "GIT_COMMITTER_"))
+        }
+        self.addCleanup(os.environ.update, injected)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _fake_gh(self, args, cwd=None, input_text=None):
+        if args[:2] == ["repo", "view"]:
+            return subprocess.CompletedProcess(args, 1, "", "")
+        if args[:2] == ["repo", "create"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "api":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 1, "", "unexpected")
+
+    def test_project_new_sets_repo_local_git_identity(self) -> None:
+        plan = project.build_plan(
+            self.settings,
+            self.org,
+            slug="demo-id",
+            projects_dir=self.projects,
+            template="static",
+            purpose="Demo",
+        )
+        real_git = project._git
+
+        def fake_git(path, args):
+            if args[:1] == ["push"]:
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+            return real_git(path, args)
+
+        with mock.patch.object(project, "_gh", side_effect=self._fake_gh), mock.patch.object(
+            project, "gh_available", return_value=True
+        ), mock.patch.object(project, "_git", side_effect=fake_git):
+            project.apply_plan(self.settings, self.org, plan)
+        checkout = self.projects / "demo-id"
+        values = {}
+        for key in ("user.name", "user.email"):
+            values[key] = subprocess.run(
+                ["git", "-C", str(checkout), "config", "--local", "--get", key],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        self.assertEqual("agentsctl", values["user.name"])
+        self.assertEqual("agentsctl@localhost", values["user.email"])
+        # The bootstrap commit still exists and the new identity is usable.
+        committed = subprocess.run(
+            ["git", "-C", str(checkout), "rev-list", "--count", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual("1", committed.stdout.strip())
 
 
 if __name__ == "__main__":

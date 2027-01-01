@@ -3,7 +3,7 @@
 Replays the recorded prompt-composition corpus (``runtime/corpus/prompt.jsonl``)
 through the current prompt builder :func:`agentsctl.prompts.build_prompt` with
 a deterministic replay home, records a byte-identical baseline per case split
-at :data:`agentsctl.prompts.CACHE_BREAKPOINT`, and compares a new builder
+at :data:`agentsctl.prompt_blocks.CACHE_BREAKPOINT`, and compares a new builder
 against that baseline. Every difference is classified against a named rule in
 ``docs/behaviour-contract.md`` sec 5 (Memory injection / prompt composition).
 
@@ -25,7 +25,7 @@ import socket
 import sqlite3
 from pathlib import Path
 
-from . import prompts
+from . import prompt_blocks, prompts
 from .config import AgentConfig, Org, Settings
 
 PROMPT_FILE = "prompt.jsonl"
@@ -275,7 +275,7 @@ def canonicalize_prompt(
 
 def split_prompt(prompt: str) -> dict:
     """Per-case split at CACHE_BREAKPOINT with byte sizes and sha256 values."""
-    head, sep, tail = prompt.partition(prompts.CACHE_BREAKPOINT)
+    head, sep, tail = prompt.partition(prompt_blocks.CACHE_BREAKPOINT)
     return {
         "prompt_sha256": _sha256_text(prompt),
         "prompt_bytes": len(prompt.encode("utf-8")),
@@ -593,7 +593,7 @@ def _strip_section(text: str, start: str, end: str | None = None) -> str:
 
 def split_sections(prompt: str) -> dict[str, str]:
     """Split one prompt into the named composition sections."""
-    head, _sep, tail = prompt.partition(prompts.CACHE_BREAKPOINT)
+    head, _sep, tail = prompt.partition(prompt_blocks.CACHE_BREAKPOINT)
     run = _strip_section(tail, _RUN_HEADING, _INBOX_HEADING)
     inbox = _strip_section(tail, _INBOX_HEADING, _MEMORY_HEADING)
     memory = _strip_section(tail, _MEMORY_HEADING, _OUTPUT_HEADING)

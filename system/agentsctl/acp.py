@@ -9,7 +9,9 @@ and richer live views possible.
 from __future__ import annotations
 
 import json
+import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -39,6 +41,80 @@ def _remember_tool_name(tool_names: dict[str, str], call_id, name: str) -> None:
         tool_names.pop(next(iter(tool_names)), None)
 
 
+ACP_TOOL_OLD_KEYS = (
+    "patch", "diff", "old_text", "oldText", "old_str", "old_string",
+    "old_content", "before", "old",
+)
+
+
+def _parse_raw_payload(value):
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "["):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return value
+    return value
+
+
+def _flatten_raw_payload(value):
+    if not isinstance(value, dict):
+        return value
+    payload = dict(value)
+    nested = payload.get("arguments")
+    if isinstance(nested, str):
+        text = nested.strip()
+        if text[:1] in ("{", "["):
+            try:
+                nested = json.loads(text)
+            except json.JSONDecodeError:
+                nested = None
+        else:
+            nested = None
+    if isinstance(nested, dict):
+        payload.pop("arguments", None)
+        merged = dict(nested)
+        for key, item in payload.items():
+            merged.setdefault(key, item)
+        return merged
+    return payload
+
+
+def _tool_arguments(update: dict):
+    """Carry rawInput/rawOpenAI and any top-level diff/old-text fields."""
+    values: list[tuple[str, object]] = []
+    for key in ("rawInput", "rawOpenAI"):
+        raw = _parse_raw_payload(update.get(key))
+        if raw in (None, "", {}, []):
+            continue
+        values.append((key, _flatten_raw_payload(raw)))
+    if not values:
+        return {
+            key: update[key]
+            for key in ACP_TOOL_OLD_KEYS
+            if update.get(key) is not None
+        }
+    primary_key, primary = values[0]
+    result = primary if len(values) == 1 else None
+    if result is None:
+        if isinstance(primary, dict):
+            result = dict(primary)
+        else:
+            result = {primary_key: primary}
+        for key, value in values[1:]:
+            if isinstance(value, dict):
+                for item_key, item_value in value.items():
+                    result.setdefault(item_key, item_value)
+            else:
+                result.setdefault(key, value)
+    if isinstance(result, dict):
+        for key in ACP_TOOL_OLD_KEYS:
+            if update.get(key) is not None:
+                result.setdefault(key, update[key])
+    return result
+
+
 def map_update(update: dict, tool_names: dict[str, str] | None = None) -> dict | None:
     """Normalize an ACP session/update into our event vocabulary.
 
@@ -65,7 +141,7 @@ def map_update(update: dict, tool_names: dict[str, str] | None = None) -> dict |
             "type": "tool.execution_start",
             "data": {
                 "toolName": name,
-                "arguments": update.get("rawInput") or {},
+                "arguments": _tool_arguments(update),
                 "toolCallId": call_id,
             },
         }
@@ -91,6 +167,9 @@ def map_update(update: dict, tool_names: dict[str, str] | None = None) -> dict |
             "result": {"content": text[:8000]},
             "toolCallId": call_id,
         }
+        arguments = _tool_arguments(update)
+        if arguments:
+            data["arguments"] = arguments
         if name:
             data["toolName"] = str(name)
         return {"type": "tool.execution_complete", "data": data}
@@ -131,6 +210,52 @@ class ThoughtAggregator:
 
     def clear(self) -> None:
         self._parts.clear()
+
+
+def _process_group_alive(pid: int) -> bool:
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        return False
+    if pid is None or int(pid) == own:
+        return False
+    try:
+        os.killpg(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _signal_tree(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        own = None
+    if pgid is not None and pgid != own:
+        try:
+            os.killpg(pgid, sig)
+            return
+        except OSError:
+            pass
+    elif pgid is None and proc.pid != own:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
 
 
 class AcpSession:
@@ -184,6 +309,7 @@ class AcpSession:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
         self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True, name="acp-stderr")
         self._stderr_reader.start()
@@ -240,14 +366,17 @@ class AcpSession:
             return
         self._closed = True
         proc = self.proc
-        if proc is not None and proc.poll() is None:
+        if proc is not None and (proc.poll() is None or _process_group_alive(proc.pid)):
+            _signal_tree(proc, signal.SIGTERM)
             try:
-                proc.terminate()
                 proc.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None or _process_group_alive(proc.pid):
+                _signal_tree(proc, signal.SIGKILL)
                 try:
-                    proc.kill()
-                except OSError:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
         if self._stderr_reader is not None:
             self._stderr_reader.join(timeout=5)
@@ -460,15 +589,20 @@ class AcpSession:
 class EventSink:
     """Ordered, thread-safe bridge from the ACP reader thread to DB + transcript."""
 
-    def __init__(self, db_path, run_id: str, transcript_path: Path):
+    def __init__(self, db_path, run_id: str, transcript_path: Path, result_gate=None):
         self.conn = db.connect(db_path)
         self.run_id = run_id
         self.transcript_path = Path(transcript_path)
+        # When set, per-attempt ``result`` events go to the transcript and the
+        # gate instead of the live event stream (flush result event gate).
+        self.result_gate = result_gate
         self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
         self._file = self.transcript_path.open("a", encoding="utf-8")
         self._queue: queue.Queue = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True, name="acp-sink")
-        self._seq = 0
+        # Another phase of the same run (repair, fallback, verify) may already
+        # have written events: continue the run's seq instead of restarting.
+        self._seq = db.next_event_seq(self.conn, run_id) - 1
         self._thread.start()
 
     def push(self, event: dict) -> None:
@@ -490,11 +624,14 @@ class EventSink:
                 if batch:
                     self._flush(batch)
                 return
-            self._seq += 1
             event = dict(item)
             event.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             self._file.write(json.dumps(event, ensure_ascii=False) + "\n")
             self._file.flush()
+            if self.result_gate is not None and event.get("type") == "result":
+                self.result_gate.hold(event)
+                continue
+            self._seq += 1
             batch.append((self._seq, event))
             if len(batch) >= 10:
                 self._flush(batch)
@@ -502,26 +639,40 @@ class EventSink:
                 last_flush = time.monotonic()
 
     def _flush(self, batch: list[tuple[int, dict]]) -> None:
-        rows = []
-        for seq, event in batch:
-            if db.is_ephemeral_event(event):
-                continue
-            payload = db.event_payload(event)
-            rows.append(
-                (
-                    self.run_id,
-                    seq,
-                    str(event.get("ts") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
-                    str(event.get("type") or "unknown"),
-                    stop_policy.event_agent_id(event),
-                    payload,
-                )
-            )
+        items = [
+            (seq, event)
+            for seq, event in sorted(batch, key=lambda item: item[0])
+            if not db.is_ephemeral_event(event)
+        ]
+        if not items:
+            return
         try:
-            self.conn.executemany(
-                "INSERT INTO events(run_id, seq, ts, type, agent_id, payload) VALUES (?, ?, ?, ?, ?, ?)",
-                rows,
-            )
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
+                (str(self.run_id),),
+            ).fetchone()
+            floor = int(row["max_seq"] or 0)
+            rows = []
+            for seq, event in items:
+                if seq <= floor:
+                    seq = floor + 1
+                floor = seq
+                payload = db.event_payload(event)
+                rows.append(
+                    (
+                        self.run_id,
+                        seq,
+                        str(event.get("ts") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+                        str(event.get("type") or "unknown"),
+                        stop_policy.event_agent_id(event),
+                        payload,
+                    )
+                )
+            with db.transaction(self.conn):
+                self.conn.executemany(
+                    "INSERT INTO events(run_id, seq, ts, type, agent_id, payload) VALUES (?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
         except Exception:
             pass
 

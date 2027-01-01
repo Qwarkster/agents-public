@@ -35,7 +35,7 @@ _CONTRACT_CITATION = re.compile(
     r"(?:docs/)?behaviour-contract\.md\s*\(?\s*(?:§\s*|section\s+|sec\.?\s*|#\s*)(\d+(?:\.\d+)*)",
     re.IGNORECASE,
 )
-WRITABLE_STATES = ("pending", "in_progress", "done", "blocked")
+WRITABLE_STATES = ("ready", "pending", "in_progress", "done", "blocked")
 SECTION = "## Backlog"
 _SEPARATOR = re.compile(r"^\|[\s:|-]+\|$")
 
@@ -218,6 +218,9 @@ def next_ready(items: list[dict]) -> dict | None:
     return None
 
 
+_CONTRACT_HEADING = re.compile(r"^#{1,6}\s+(\d+(?:\.\d+)*)\.\s+\S")
+
+
 def contract_citation(item: dict) -> str | None:
     """The ``docs/behaviour-contract.md`` section an SI row cites, if any.
 
@@ -230,6 +233,60 @@ def contract_citation(item: dict) -> str | None:
         if match:
             return f"{CONTRACT_DOC} §{match.group(1)}"
     return None
+
+
+def contract_citations(item: dict) -> list[str]:
+    """Every ``docs/behaviour-contract.md`` section number the row cites."""
+    found: list[str] = []
+    for key in ("item", "notes"):
+        for match in _CONTRACT_CITATION.finditer(str(item.get(key) or "")):
+            found.append(match.group(1))
+    return found
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def contract_sections(home: Path | str | None = None) -> set[str]:
+    """Numbered section headings in ``docs/behaviour-contract.md``.
+
+    Derived from the contract at check time so a new section needs no code
+    change. A missing or unreadable file (or one with no numbered headings)
+    raises :class:`BacklogError` so callers fail closed.
+    """
+    root = Path(home) if home is not None else _repo_root()
+    path = root / CONTRACT_DOC
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BacklogError(f"cannot read {CONTRACT_DOC} at {path}: {exc}") from exc
+    sections = {
+        match.group(1)
+        for line in text.splitlines()
+        if (match := _CONTRACT_HEADING.match(line.strip()))
+    }
+    if not sections:
+        raise BacklogError(f"{CONTRACT_DOC} at {path} has no numbered section headings")
+    return sections
+
+
+def _section_sort_key(section: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in section.split("."))
+
+
+def valid_section_range(sections: set[str]) -> str:
+    """Human-readable valid section range, e.g. ``§1-§16``."""
+    ordered = sorted(sections, key=_section_sort_key)
+    if ordered and all("." not in section for section in ordered):
+        numbers = [int(section) for section in ordered]
+        if numbers == list(range(numbers[0], numbers[-1] + 1)):
+            return f"§{numbers[0]}-§{numbers[-1]}"
+    return ", ".join(f"§{section}" for section in ordered)
+
+
+def invalid_contract_citations(item: dict, sections: set[str]) -> list[str]:
+    return [section for section in contract_citations(item) if section not in sections]
 
 
 def has_contract_citation(item: dict) -> bool:
@@ -546,19 +603,68 @@ def _verify_findings(items: list[dict], home: Path) -> list[dict]:
     return findings
 
 
-def _contract_findings(items: list[dict]) -> list[dict]:
+def _contract_findings(items: list[dict], home: Path | None = None) -> list[dict]:
     findings: list[dict] = []
-    for item in uncited_contract(items):
+    cited = [
+        item
+        for item in items
+        if item["state"] not in ("done", "dropped") and contract_citations(item)
+    ]
+    sections: set[str] | None = None
+    contract_error: str | None = None
+    if cited:
+        try:
+            sections = contract_sections(home)
+        except BacklogError as exc:
+            contract_error = str(exc)
+    for item in items:
+        if item["state"] in ("done", "dropped"):
+            continue
+        if not contract_citations(item):
+            findings.append(
+                {
+                    "kind": "missing_contract_citation",
+                    "id": item["id"],
+                    "state": item["state"],
+                    "item": item["item"],
+                    "notes": item["notes"],
+                    "message": (
+                        f"{item['id']} does not cite a {CONTRACT_DOC} section in Item or "
+                        f"Notes - add e.g. '{CONTRACT_DOC} §6'"
+                    ),
+                }
+            )
+            continue
+        if contract_error is not None:
+            findings.append(
+                {
+                    "kind": "invalid_contract_citation",
+                    "id": item["id"],
+                    "state": item["state"],
+                    "item": item["item"],
+                    "notes": item["notes"],
+                    "message": (
+                        f"{item['id']} cites {CONTRACT_DOC} but the contract could not be "
+                        f"read to validate it: {contract_error}"
+                    ),
+                }
+            )
+            continue
+        invalid = invalid_contract_citations(item, sections or set())
+        if not invalid:
+            continue
+        cited_text = ", ".join(f"§{section}" for section in invalid)
         findings.append(
             {
-                "kind": "missing_contract_citation",
+                "kind": "invalid_contract_citation",
                 "id": item["id"],
                 "state": item["state"],
                 "item": item["item"],
                 "notes": item["notes"],
+                "section": invalid[0],
                 "message": (
-                    f"{item['id']} does not cite a {CONTRACT_DOC} section in Item or "
-                    f"Notes - add e.g. '{CONTRACT_DOC} §6'"
+                    f"{item['id']} cites {CONTRACT_DOC} {cited_text} which does not exist - "
+                    f"valid sections are {valid_section_range(sections or set())}"
                 ),
             }
         )
@@ -596,7 +702,9 @@ def doctor(items: list[dict], resolve, today=None, home: Path | None = None) -> 
 
     Every open row (not ``done``/``dropped``) must cite a
     ``docs/behaviour-contract.md`` section in its Item or Notes cell; an
-    uncited row is reported as ``missing_contract_citation``.
+    uncited row is reported as ``missing_contract_citation``. A cited section
+    that does not exist among the contract's numbered headings (or a contract
+    that cannot be read) is reported as ``invalid_contract_citation``.
     """
     cutoff = _as_date(today)
     findings: list[dict] = []
@@ -643,8 +751,9 @@ def doctor(items: list[dict], resolve, today=None, home: Path | None = None) -> 
             }
         )
     findings.extend(_duplicate_findings(items))
-    findings.extend(_verify_findings(items, Path(home) if home is not None else Path.cwd()))
-    findings.extend(_contract_findings(items))
+    root = Path(home) if home is not None else Path.cwd()
+    findings.extend(_verify_findings(items, root))
+    findings.extend(_contract_findings(items, root))
     return {"findings": findings, "unchecked": unchecked}
 
 
@@ -765,13 +874,16 @@ def add_item(
     size: str,
     gate: str | None = None,
     note: str | None = None,
+    home: Path | str | None = None,
 ) -> str:
     """Return ``text`` with one new row appended to the backlog table.
 
     The row is written as ``ready``, or ``gated YYYY-MM-DD`` when ``gate`` is
     given. Every other byte of the file is preserved. Raises
     :class:`BacklogError` when the id already exists, the table has no matching
-    column, or a value cannot live in a table cell.
+    column, a value cannot live in a table cell, or the row's
+    ``docs/behaviour-contract.md`` citation is missing or names a section the
+    contract does not have.
     """
     problems = conflict_problems(text)
     if problems:
@@ -826,10 +938,24 @@ def add_item(
     missing = [column for column in values if column not in names]
     if missing:
         raise BacklogError(f"backlog table has no {', '.join(missing)} column(s)")
-    if not has_contract_citation({"item": values["item"], "notes": values["notes"]}):
+    row_item = {"item": values["item"], "notes": values["notes"]}
+    if not has_contract_citation(row_item):
         raise BacklogError(
             f"{item_id} must cite a {CONTRACT_DOC} section in the Item or Notes cell "
             f"(e.g. '{CONTRACT_DOC} §6')"
+        )
+    try:
+        sections = contract_sections(home)
+    except BacklogError as exc:
+        raise BacklogError(
+            f"{item_id} contract citation cannot be validated: {exc}"
+        ) from exc
+    invalid = invalid_contract_citations(row_item, sections)
+    if invalid:
+        cited = ", ".join(f"§{section}" for section in invalid)
+        raise BacklogError(
+            f"{item_id} cites {CONTRACT_DOC} {cited} which does not exist - "
+            f"valid sections are {valid_section_range(sections)}"
         )
 
     last = lines[last_table_at]

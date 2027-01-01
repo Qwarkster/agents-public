@@ -7,12 +7,24 @@ note and enqueue outbox mail in the same step. ``result_guard`` stays the
 supervisor-side backstop: refusing to write here gives the model a visible
 error it can fix before the run finalizes and the supervisor spends a repair
 turn.
+
+Long markdown summaries and JSON actions can be passed without shell quoting
+through ``--summary-file``, ``--next-action-file`` and ``--from-json`` /
+``--result-file``. Omitting ``--summary`` keeps the summary already in
+``result.json``, and ``--verify-only`` updates only the verify fields.
+
+The supervisor refreshes ``result.json`` between a ``view`` and an ``edit``:
+the checkpoint writer can replace the file while the agent is composing an
+edit, which is why hand edits race with ``No match found``. ``finish`` merge-
+writes the current file (read, merge, atomic replace) instead of replacing it
+from a stale read, and the same race rationale is repeated in ``--help``.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from . import memory as memory_store
@@ -98,9 +110,133 @@ def parse_next_action(raw: str) -> dict:
     return item
 
 
-def build_payload(existing: object, *, fields: dict) -> dict:
-    """Merge finish fields into an existing result/checkpoint object."""
-    base: dict = {}
+def read_text_file(path: str, *, label: str = "file") -> str:
+    """Read a file argument (``-`` reads stdin) as UTF-8 text."""
+    raw = str(path or "").strip()
+    if not raw:
+        raise FinishError(f"empty {label} path")
+    if raw == "-":
+        try:
+            return sys.stdin.read()
+        except OSError as exc:
+            raise FinishError(f"cannot read stdin for {label}: {exc}") from exc
+    target = Path(raw).expanduser()
+    try:
+        return target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FinishError(f"cannot read {label} {raw!r}: {exc}") from exc
+
+
+def parse_next_action_file(path: str) -> list[dict]:
+    """Parse one ``--next-action-file``: a JSON object, array, or JSON Lines."""
+    text = read_text_file(path, label="--next-action-file")
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        doc = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc.append(json.loads(line))
+            except ValueError as exc:
+                raise FinishError(
+                    f"--next-action-file {path!r} is not valid JSON: {exc}"
+                ) from exc
+    if isinstance(doc, dict):
+        doc = [doc]
+    if not isinstance(doc, list):
+        raise FinishError(
+            f"--next-action-file {path!r} must be a JSON object or array"
+        )
+    actions: list[dict] = []
+    for item in doc:
+        if not isinstance(item, dict):
+            raise FinishError(
+                f"--next-action-file {path!r} entries must be JSON objects"
+            )
+        actions.append(item)
+    return actions
+
+
+RESULT_LIST_KEYS = ("artifacts", "questions", "next_actions", "memories")
+
+
+def fields_from_json_document(doc: object, *, source: str = "--from-json") -> dict:
+    """Normalize a result-shaped JSON object into finish fields."""
+    if not isinstance(doc, dict):
+        raise FinishError(f"{source} must contain a JSON object")
+    fields: dict = {}
+    for key in ("status", "summary", "recommendation"):
+        if doc.get(key) is not None:
+            fields[key] = doc[key]
+    verify = doc.get("verify")
+    if isinstance(verify, dict):
+        if verify.get("command") is not None:
+            fields["verify"] = verify["command"]
+        if verify.get("cwd") is not None:
+            fields["verify_cwd"] = verify["cwd"]
+    elif verify is not None:
+        fields["verify"] = verify
+    if doc.get("verify_cwd") is not None:
+        fields["verify_cwd"] = doc["verify_cwd"]
+    if "answer" in doc and doc.get("answer") is not None:
+        fields["answer"] = doc["answer"]
+    for key in RESULT_LIST_KEYS:
+        value = doc.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            raise FinishError(f"{source}: {key} must be a JSON array")
+        fields[key] = value
+    return fields
+
+
+def parse_result_files(paths: list[str], *, label: str = "--from-json") -> dict:
+    """Read and merge one or more JSON result files into finish fields."""
+    merged: dict = {}
+    for raw in paths or []:
+        text = read_text_file(raw, label=label)
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            raise FinishError(f"{label} {raw!r} is not valid JSON: {exc}") from exc
+        incoming = fields_from_json_document(doc, source=f"{label} {raw!r}")
+        for key, value in incoming.items():
+            if key in RESULT_LIST_KEYS:
+                merged.setdefault(key, [])
+                merged[key] = [*merged[key], *value]
+            else:
+                merged[key] = value
+    return merged
+
+
+def build_payload(
+    existing: object, *, fields: dict, verify_only: bool = False
+) -> dict:
+    """Merge finish fields into an existing result/checkpoint object.
+
+    With ``verify_only`` the existing non-checkpoint result is kept intact
+    except for ``verify`` / ``verify_cwd``: a supervisor checkpoint is not a
+    usable base because its status and summary are placeholders.
+    """
+    if verify_only:
+        if not isinstance(existing, dict) or existing.get(CHECKPOINT_FLAG) is True:
+            raise FinishError(
+                "--verify-only needs an existing result.json; write the result first"
+            )
+        base = dict(existing)
+        base.pop(CHECKPOINT_FLAG, None)
+        if fields.get("verify") is not None:
+            verify = str(fields["verify"]).strip()
+            if verify:
+                base["verify"] = verify
+        if fields.get("verify_cwd") is not None:
+            base["verify_cwd"] = str(fields["verify_cwd"]).strip()
+        return base
+
+    base = {}
     if isinstance(existing, dict) and existing.get(CHECKPOINT_FLAG) is not True:
         base = dict(existing)
     base.pop(CHECKPOINT_FLAG, None)
@@ -118,7 +254,7 @@ def build_payload(existing: object, *, fields: dict) -> dict:
             base["verify"] = verify
     if fields.get("verify_cwd") is not None:
         base["verify_cwd"] = str(fields["verify_cwd"]).strip()
-    for key in ("artifacts", "questions", "next_actions", "memories"):
+    for key in RESULT_LIST_KEYS:
         items = fields.get(key)
         if not items:
             continue
@@ -128,7 +264,9 @@ def build_payload(existing: object, *, fields: dict) -> dict:
         base[key] = [*current, *items]
     if fields.get("recommendation") is not None:
         base["recommendation"] = str(fields["recommendation"]).strip()
-    for key in ("artifacts", "questions", "next_actions", "memories"):
+    if fields.get("answer") is not None:
+        base["answer"] = fields["answer"]
+    for key in RESULT_LIST_KEYS:
         base.setdefault(key, [])
     return base
 
@@ -178,6 +316,7 @@ def finish(
     journal: list[str] | None = None,
     outbox_items: list[dict] | None = None,
     write_only_on_valid: bool = True,
+    verify_only: bool = False,
 ) -> dict:
     """Validate, write result.json, then append journal/outbox side effects."""
     existing = None
@@ -185,7 +324,7 @@ def finish(
         existing = json.loads(Path(result_path).read_text(encoding="utf-8"))
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         existing = None
-    payload = build_payload(existing, fields=fields)
+    payload = build_payload(existing, fields=fields, verify_only=verify_only)
     errors = validate_payload(payload, repo_work=repo_work)
     warnings = result_guard.shape_warnings(payload)
     report: dict = {

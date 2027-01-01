@@ -269,6 +269,31 @@ class PromptRepoWorkTests(unittest.TestCase):
         self.assertEqual(prompts.REQUEST_STANDALONE, standalone_meta["request_kind"])
         self.assertGreater(standalone_meta["repo_work_block_bytes"], 0)
 
+    def test_every_request_kind_states_the_done_verify_requirement(self) -> None:
+        prompts_by_kind = {
+            "produced": self.build(
+                self.message(type="report", subject="Weekly report")
+            ),
+            "standalone": self.build(self.message(subject="hello", body="details")),
+            "repo": self.build(
+                self.message(subject="Fix the guard", body="Implement the fix.")
+            ),
+        }
+        for kind, prompt in prompts_by_kind.items():
+            with self.subTest(kind=kind):
+                self.assertIn("REQUIRED on every `done` result", prompt)
+                self.assertIn("including the org root checkout", prompt)
+                self.assertNotIn("Non-repo work does not need it", prompt)
+                self.assertIn(
+                    "any run inside a git checkout (including\nthe org root) counts as repo work",
+                    prompt,
+                )
+                self.assertIn(prompts.OUTPUT_PATH_FINISH_NOTE, prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 
 if __name__ == "__main__":
     unittest.main()

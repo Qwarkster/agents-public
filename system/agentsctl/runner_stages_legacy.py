@@ -30,13 +30,16 @@ def claim_enqueue(
     message_type: str,
     current_state: str | None,
     error: str | None,
+    has_answer: bool = False,
 ):
     message_state = "done"
     if result_status in {"needs_input", "blocked"}:
         message_state = "needs_input"
     elif result_status == "failed":
         message_state = "failed"
-    elif message_type in {"report", "question"}:
+    elif has_answer or message_type == "question":
+        message_state = "user_answer"
+    elif message_type == "report":
         message_state = "user_review"
     finished_elsewhere = False
     if current_state == "cancelled":
@@ -82,6 +85,7 @@ def validate_result(
     result_schema: dict | None = None,
     repo_work: bool = False,
     verify_enforced: bool = False,
+    message_type: str | None = None,
 ):
     try:
         data = json.loads(text)
@@ -96,6 +100,9 @@ def validate_result(
     errors = result_guard.verify_required_errors(
         data, repo_work=repo_work, enforce=verify_enforced
     )
+    if errors:
+        return ResultValidation(None, tuple(errors))
+    errors = result_guard.answer_required_errors(data, message_type=message_type)
     if errors:
         return ResultValidation(None, tuple(errors))
     try:
@@ -265,6 +272,7 @@ def question_event(
     external_sender: bool,
     question_asked: bool,
     review_notified: bool,
+    answer_notified: bool = False,
 ) -> str:
     if result_status in {"needs_input", "blocked"} and has_questions:
         if question_asked:
@@ -274,6 +282,10 @@ def question_event(
         if review_notified:
             return ""
         return "user_review"
+    if message_state == "user_answer":
+        if answer_notified:
+            return ""
+        return "user_answer"
     if message_state == "user_review":
         if review_notified:
             return ""

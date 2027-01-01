@@ -459,6 +459,76 @@ class RouterFlagTests(GuardEngineCase):
             ).exists()
         )
 
+    def test_router_on_fallback_records_bounded_signal(self) -> None:
+        event = self.shell("git push --force origin main")
+        env = {"AGENTS_GUARD_ENGINE_V2": "on"}
+        rules = self.rules()
+        legacy_decision = {"deny": False, "rule": None, "reason": "legacy allow"}
+        normal = guard_router.decide(
+            event,
+            lambda _event: legacy_decision,
+            rules=rules,
+            env=env,
+            home=self.root,
+        )
+        self.assertIs(normal.get("deny"), True)
+        log = shadow.shadow_log_path(self.root, shadow.STAGE_ROUTER_FALLBACK)
+        self.assertFalse(log.exists(), "normal on path emits no fallback record")
+        with mock.patch.object(
+            guard_rules, "evaluate", side_effect=RuntimeError("boom")
+        ):
+            decision = guard_router.decide(
+                event,
+                lambda _event: legacy_decision,
+                rules=rules,
+                env=env,
+                home=self.root,
+            )
+        self.assertIs(decision, legacy_decision)
+        records = shadow.read_records(self.root, shadow.STAGE_ROUTER_FALLBACK)
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record["event"], "on_fallback")
+        self.assertEqual(record["router"], "guard")
+        self.assertEqual(record["shadow_stage"], shadow.STAGE_GUARD_ENGINE_V2)
+        self.assertEqual(record["error"], "RuntimeError")
+        self.assertEqual(record["agent"], "ops")
+        self.assertNotIn("git push --force origin main", json.dumps(record))
+        self.assertIn(shadow.STAGE_ROUTER_FALLBACK, shadow.KNOWN_STAGES)
+
+    def test_guard_tool_on_fallback_records_signal(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("guard_tool_fallback", GUARD)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        event = self.shell("git push --force origin main")
+        env = {"AGENTS_GUARD_ENGINE_V2": "on", "AGENTS_ORG_ROOT": str(self.root)}
+        with mock.patch.dict(os.environ, env, clear=False):
+            expected = module.evaluate(event)
+            decision = module._routed_evaluate(event)
+            self.assertEqual(decision, expected)
+            log = shadow.shadow_log_path(self.root, shadow.STAGE_ROUTER_FALLBACK)
+            self.assertFalse(log.exists(), "normal on path emits no fallback record")
+            with mock.patch.object(
+                guard_rules, "evaluate", side_effect=RuntimeError("boom")
+            ):
+                decision = module._routed_evaluate(event)
+            self.assertEqual(decision, expected)
+            records = shadow.read_records(self.root, shadow.STAGE_ROUTER_FALLBACK)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["router"], "guard")
+            self.assertEqual(records[0]["error"], "RuntimeError")
+            with mock.patch.object(
+                guard_router, "decide", side_effect=ValueError("router boom")
+            ):
+                decision = module._routed_evaluate(event)
+            self.assertEqual(decision, expected)
+            records = shadow.read_records(self.root, shadow.STAGE_ROUTER_FALLBACK)
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[1]["error"], "ValueError")
+
     def test_guard_tool_default_off_shadow_and_on_end_to_end(self) -> None:
         event = self.shell("git push --force origin main")
         base_env = dict(os.environ)

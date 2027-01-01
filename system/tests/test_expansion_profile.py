@@ -56,7 +56,7 @@ class ExpansionProfileConfigTests(unittest.TestCase):
 
     def test_effective_caps_raise_baseline_and_keep_disabled_zero(self) -> None:
         env = {ep.ENV_FLAG: ep.PROFILE_NAME}
-        self.assertEqual(ep.effective_per_tool(20_000), 20_000)
+        self.assertEqual(ep.effective_per_tool(20_000, {}), 20_000)
         self.assertEqual(ep.effective_per_tool(20_000, env), 100_000)
         self.assertEqual(ep.effective_per_tool(0, env), 0)
         self.assertEqual(ep.effective_per_tool(250_000, env), 250_000)
@@ -78,7 +78,7 @@ class ExpansionProfileConfigTests(unittest.TestCase):
             "context_max_bytes_by_verb": {"sed": 4_000, "cat": 0},
         }
         before = json.dumps(limits, sort_keys=True)
-        raised = ep.effective_limits(limits)
+        raised = ep.effective_limits(limits, {})
         self.assertEqual(raised, limits)
         env = {ep.ENV_FLAG: ep.PROFILE_NAME}
         raised = ep.effective_limits(limits, env)
@@ -306,6 +306,13 @@ class ExpansionProfileScheduleTests(unittest.TestCase):
         self.assertIn("2026-12-31T03:15:00Z", entry["body"])
         self.assertIn("docs/behaviour-contract.md sec 14", entry["body"])
         self.assertIn("expansion runs > 0", entry["body"])
+        # Gate-day slot protection ruling (2026-12-30, msg_1798604952146013a61):
+        # restart/update timing guard and the expected zero-slack drift waiver.
+        self.assertIn("TIMING GUARD", entry["body"])
+        self.assertIn("03:30:2xZ metrics_v2 row", entry["body"])
+        self.assertIn("canary_coverage_low:metrics_v2", entry["body"])
+        self.assertIn("rows_slack > -1.0", entry["body"])
+        self.assertIn("Gate-day slot guard (2026-12-30)", entry["note"])
         after = datetime(2026, 12, 24, 3, 15, tzinfo=timezone.utc)
         self.assertEqual(
             scheduler.next_fire(entry, after),

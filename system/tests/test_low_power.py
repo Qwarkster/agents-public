@@ -301,6 +301,22 @@ class LowPowerWebTests(unittest.TestCase):
         self.assertEqual((status, body["agents"], body["engaged"], body["cap"]),
                          (200, 6, False, 6))
 
+    def test_get_low_power_returns_same_block_without_metrics(self) -> None:
+        base = self.serve()
+        with self._opener.open(base + "/api/low-power", timeout=5) as response:
+            status = response.status
+            payload = json.loads(response.read())
+        self.assertEqual(status, 200)
+        self.assertEqual(payload.keys(), {"low_power"})
+        for key in ("enabled", "mode", "agents", "max_agents", "cap", "engaged",
+                    "endpoint"):
+            self.assertIn(key, payload["low_power"])
+        self.assertEqual(self.post(base + "/api/low-power", {"agents": 2})[0], 200)
+        with self._opener.open(base + "/api/low-power", timeout=5) as response:
+            block = json.loads(response.read())["low_power"]
+        self.assertEqual((block["agents"], block["max_agents"], block["cap"],
+                          block["engaged"]), (2, 6, 2, True))
+
     def test_metrics_carries_low_power_block(self) -> None:
         base = self.serve()
         with self._opener.open(base + "/api/metrics?days=1", timeout=5) as response:

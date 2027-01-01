@@ -142,12 +142,24 @@ try {
 setTimeout(() => {
   const problems = [];
   if (thrown) problems.push("script threw: " + (thrown.stack || thrown).split("\n")[0]);
-  const expected = ["/api/overview", "/api/queue", "/api/backlog",
-                    "/api/metrics", "/api/artifacts", "/api/messages"];
+  // Cold load fetches only what is on screen: the header/overview, the
+  // visible workspace-1 panels (notes, outbox, compose) and the open panel
+  // pollers. Hidden-workspace panels load lazily when they are shown.
+  const expected = ["/api/overview", "/api/state", "/api/low-power",
+                    "/api/projects", "/api/messages"];
+  if (!bootSeed) expected.push("/api/notes", "/api/outbox?limit=50");
   const urls = calls.map((c) => c.url);
   expected.forEach((p) => {
     if (!urls.some((u) => u.startsWith(p))) problems.push("never fetched " + p);
   });
+  if (!bootSeed) {
+    const deferred = ["/api/queue", "/api/backlog", "/api/metrics", "/api/artifacts",
+                      "/api/logs/sources", "/api/providers", "/api/projects/services",
+                      "/api/routines", "/api/tools", "/api/prs"];
+    deferred.forEach((p) => {
+      if (urls.some((u) => u.startsWith(p))) problems.push("eager hidden fetch " + p);
+    });
+  }
   calls.forEach((c) => {
     if (c.headers.indexOf("X-Agents-Token") === -1) problems.push("no token header on " + c.url);
   });

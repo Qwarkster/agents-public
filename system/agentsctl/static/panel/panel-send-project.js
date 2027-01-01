@@ -90,11 +90,14 @@ function sendProjectDefault(slugs, stored, projects) {
   return target && slugs.indexOf(target) >= 0 ? target : SEND_PROJECT_UNASSIGNED;
 }
 // choice is the dropdown value: a listed slug, Unassigned, or New Project.
-// Anything stale falls back to the remembered project, then Unassigned.
+// null means no explicit choice yet (initial paint), so the remembered
+// project wins; a stale slug falls back to it too. A deliberate Unassigned
+// ("") stays Unassigned even when a project is remembered.
 function sendProjectModel(projects, stored, choice, typed) {
   const slugs = sendProjectList(projects);
-  const pick = choice === SEND_PROJECT_NEW || slugs.indexOf(choice) >= 0
-    ? choice : sendProjectDefault(slugs, stored, projects);
+  const explicit = choice === SEND_PROJECT_UNASSIGNED ||
+    choice === SEND_PROJECT_NEW || slugs.indexOf(choice) >= 0;
+  const pick = explicit ? choice : sendProjectDefault(slugs, stored, projects);
   const creating = pick === SEND_PROJECT_NEW;
   return {
     slugs,
@@ -147,6 +150,54 @@ function resetSendPriority(sel) {
 }
 // --8<-- end send-priority:pure
 
+// --8<-- send-refs:pure
+// Messages attached from History ride with Send work as structured message
+// references (refs.referenced_messages), the email-attachment model: each chip
+// names the message, its full subject is on the tooltip, a remove button drops
+// it, and the list is cleared only after a successful send. Ids are validated
+// and deduped here and capped at SEND_REFS_MAX so the POST body stays bounded.
+const SEND_REFS_MAX = 20;
+const SEND_REF_ID_RE = /^msg_[A-Za-z0-9_-]{1,120}$/;
+function sendRefId(value) {
+  const id = String(value == null ? "" : value).trim();
+  return SEND_REF_ID_RE.test(id) ? id : "";
+}
+function sendRefSubject(value) {
+  return String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+}
+function normalizeSendRefs(rows) {
+  const out = [];
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const item = typeof row === "string" ? { id: row, subject: "" } : (row || {});
+    const id = sendRefId(item.id);
+    if (!id || out.length >= SEND_REFS_MAX) return;
+    if (out.some((ref) => ref.id === id)) return;
+    out.push({ id: id, subject: sendRefSubject(item.subject) });
+  });
+  return out;
+}
+function toggleSendRef(refs, id, subject) {
+  const safe = sendRefId(id);
+  const current = normalizeSendRefs(refs);
+  if (!safe) return current;
+  if (current.some((ref) => ref.id === safe)) {
+    return current.filter((ref) => ref.id !== safe);
+  }
+  if (current.length >= SEND_REFS_MAX) return current;
+  return current.concat([{ id: safe, subject: sendRefSubject(subject) }]);
+}
+function removeSendRef(refs, id) {
+  const safe = sendRefId(id);
+  return normalizeSendRefs(refs).filter((ref) => ref.id !== safe);
+}
+// The POST body carries the structured refs block, never a pasted body line;
+// no references means no refs key at all, so plain sends keep their shape.
+function sendRefsPayload(refs) {
+  const ids = normalizeSendRefs(refs).map((ref) => ref.id);
+  return ids.length ? { referenced_messages: ids } : null;
+}
+// --8<-- end send-refs:pure
+
 // ---- Send work project picker: DOM wiring --------------------------------
 // The pure model above decides the options, the default and the posted slug.
 // This half paints the dropdown, reveals the slug input only for New Project,
@@ -185,22 +236,35 @@ function renderSendProject(model) {
   }
   return model;
 }
-function sendProjectPicker() {
-  const sel = $("#send-project");
+// Repaint from an explicit dropdown value; null restores the remembered
+// project (initial paint and the /api/projects load), while "" is the
+// user's deliberate Unassigned choice.
+let sendProjectTouched = false;
+function paintSendProject(choice) {
   const typed = $("#send-project-new");
-  const stored = readSendProject();
-  return renderSendProject(sendProjectModel(state.sendProjects || [], stored,
-    sel ? sel.value : "", typed ? typed.value : ""));
+  return renderSendProject(sendProjectModel(state.sendProjects || [],
+    readSendProject(), choice, typed ? typed.value : ""));
 }
+function sendProjectPicker() {
+  sendProjectTouched = true;
+  const sel = $("#send-project");
+  return paintSendProject(sel ? sel.value : null);
+}
+let sendProjectsLoaded = false;
 async function loadSendProjects() {
   if (!$("#send-project")) return;
+  sendProjectsLoaded = true;
   try {
     const data = await api("/api/projects");
     state.sendProjects = Array.isArray(data && data.projects) ? data.projects : [];
   } catch (err) {
     state.sendProjects = [];
   }
-  sendProjectPicker();
+  const sel = $("#send-project");
+  paintSendProject(sendProjectTouched && sel ? sel.value : null);
+}
+function ensureSendProjectsLoaded() {
+  if (!sendProjectsLoaded) loadSendProjects();
 }
 function initSendPriority() {
   const sel = $('#send select[name="priority"]');
@@ -212,7 +276,7 @@ function initSendProject() {
   const sel = $("#send-project");
   if (!sel) return;
   // Paint the fixed entries before the list arrives, then load the list.
-  renderSendProject(sendProjectModel([], readSendProject(), "", ""));
+  renderSendProject(sendProjectModel([], readSendProject(), null, ""));
   sel.addEventListener("change", () => {
     const model = sendProjectPicker();
     if (model.creating) {
@@ -222,7 +286,9 @@ function initSendProject() {
   });
   const typed = $("#send-project-new");
   if (typed) typed.addEventListener("input", () => { sendProjectPicker(); });
-  loadSendProjects();
+  if (typeof panelOnScreen !== "function" || panelOnScreen("compose")) {
+    ensureSendProjectsLoaded();
+  }
 }
 // After a successful send the dropdown shows the project just posted when it
 // is configured; the remembered slug is the default the next load restores.
@@ -235,9 +301,79 @@ function resetSendProject(posted) {
 }
 
 
+// ---- Send work references: DOM wiring ------------------------------------
+// The composer's chip row under the body. The list itself lives in
+// state.sendRefs so History clicks and the submit handler share one source of
+// truth; paint only mirrors it (textContent, never markup), hides the block
+// when empty, and keeps the full subject on each chip's tooltip.
+function syncSendRefButtons(refs) {
+  if (typeof document.querySelectorAll !== "function") return;
+  const on = {};
+  (refs || []).forEach((ref) => { on[ref.id] = true; });
+  document.querySelectorAll("#history-rows button.q-id.q-ref").forEach((btn) => {
+    if (!btn || typeof btn.getAttribute !== "function") return;
+    if (typeof btn.setAttribute !== "function") return;
+    const id = btn.getAttribute("data-ref-id");
+    btn.setAttribute("aria-pressed", on[id] ? "true" : "false");
+  });
+}
+function paintSendRefs() {
+  const box = $("#send-refs");
+  state.sendRefs = normalizeSendRefs(state.sendRefs || []);
+  const refs = state.sendRefs;
+  syncSendRefButtons(refs);
+  if (!box) return refs;
+  box.textContent = "";
+  refs.forEach((ref) => {
+    const chip = document.createElement("span");
+    chip.className = "send-ref";
+    chip.setAttribute("role", "listitem");
+    chip.setAttribute("data-ref-id", ref.id);
+    chip.title = ref.subject || ref.id;
+    const id = document.createElement("span");
+    id.className = "send-ref-id";
+    id.textContent = ref.id;
+    chip.appendChild(id);
+    if (ref.subject) {
+      const subject = document.createElement("span");
+      subject.className = "send-ref-subject";
+      subject.textContent = ref.subject;
+      chip.appendChild(subject);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "send-ref-remove";
+    remove.textContent = "×";
+    remove.title = "Remove reference " + ref.id;
+    remove.setAttribute("aria-label", "Remove reference " + ref.id);
+    remove.onclick = (ev) => {
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      state.sendRefs = removeSendRef(state.sendRefs, ref.id);
+      paintSendRefs();
+    };
+    chip.appendChild(remove);
+    box.appendChild(chip);
+  });
+  box.hidden = refs.length === 0;
+  return refs;
+}
+function toggleSendReference(id, subject) {
+  state.sendRefs = toggleSendRef(state.sendRefs, id, subject);
+  return paintSendRefs();
+}
+function clearSendRefs() {
+  state.sendRefs = [];
+  return paintSendRefs();
+}
+function initSendRefs() {
+  state.sendRefs = normalizeSendRefs(state.sendRefs);
+  return paintSendRefs();
+}
+
+
 // ---- Project dashboards: dynamic dock panels keyed by project ----------
 // A dashboard is a normal dock panel whose id is "project-dash:<slug>". None
-// exist by default: the Projects panel spawner drags a provisional id onto a
+// exist by default: the header + Dashboard menu drags a provisional id onto a
 // box or workspace, and only a drop (or an explicit click/keyboard choice of
 // destination) turns it into a persisted panel. One dashboard per project:
 // spawning an id that already exists reveals and focuses that panel. Removing
@@ -344,36 +480,48 @@ function projectDashDestList() {
   });
   return out;
 }
+function dashProjectButtonFor(slug) {
+  const host = $("#dock-dash-projects");
+  if (!host || !host.querySelectorAll) return null;
+  const list = host.querySelectorAll(".dash-proj");
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i].dataset && list[i].dataset.dashProject === slug) return list[i];
+  }
+  return null;
+}
 function closeProjectDashChooser() {
-  const dests = $("#pb-dash-dests");
-  const chip = $("#pb-dash-chip");
+  const dests = $("#dock-dash-dests");
   if (dests) {
     dests.hidden = true;
     dests.innerHTML = "";
   }
-  if (chip && chip.setAttribute) chip.setAttribute("aria-expanded", "false");
+  const host = $("#dock-dash-projects");
+  if (host && host.querySelectorAll) {
+    Array.prototype.forEach.call(host.querySelectorAll(".dash-proj"), (btn) => {
+      btn.setAttribute("aria-expanded", "false");
+    });
+  }
   projectDashChooserSlug = "";
 }
 function openProjectDashChooser(slug) {
   const clean = projectDashSlug(slug);
-  const dests = $("#pb-dash-dests");
-  const chip = $("#pb-dash-chip");
+  const dests = $("#dock-dash-dests");
   if (!clean || !dests) return false;
   dests.innerHTML = "";
   const caption = document.createElement("span");
-  caption.className = "pd-dest-label";
+  caption.className = "dash-dest-label";
   caption.textContent = "Open " + clean + " dashboard in";
   dests.appendChild(caption);
   projectDashDestList().forEach((dest) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "pd-dest";
+    btn.className = "dash-dest";
     btn.textContent = dest.label;
     btn.setAttribute("aria-label",
       "Open the " + clean + " dashboard in " + dest.label);
-    btn.onclick = (ev) => {
-      if (ev && ev.stopPropagation) ev.stopPropagation();
+    btn.onclick = () => {
       closeProjectDashChooser();
+      setDashMenuOpen(false);
       spawnProjectDashboard(clean, dest.boxId
         ? { boxId: dest.boxId } : { workspace: dest.ws });
     };
@@ -381,26 +529,29 @@ function openProjectDashChooser(slug) {
   });
   const cancel = document.createElement("button");
   cancel.type = "button";
-  cancel.className = "ghost pd-dest-cancel";
+  cancel.className = "ghost dash-dest-cancel";
   cancel.textContent = "Cancel";
   cancel.setAttribute("aria-label", "Cancel opening the dashboard");
-  cancel.onclick = (ev) => {
-    if (ev && ev.stopPropagation) ev.stopPropagation();
+  cancel.onclick = () => {
     closeProjectDashChooser();
-    if (chip && chip.focus) chip.focus();
+    const active = dashProjectButtonFor(clean);
+    if (active && active.focus) active.focus();
   };
   dests.appendChild(cancel);
   dests.hidden = false;
   projectDashChooserSlug = clean;
-  if (chip && chip.setAttribute) chip.setAttribute("aria-expanded", "true");
-  const first = dests.querySelector ? dests.querySelector(".pd-dest") : null;
+  const active = dashProjectButtonFor(clean);
+  if (active && active.setAttribute) {
+    active.setAttribute("aria-expanded", "true");
+    active.setAttribute("aria-controls", "dock-dash-dests");
+  }
+  const first = dests.querySelector ? dests.querySelector(".dash-dest") : null;
   if (first && first.focus) first.focus();
   return true;
 }
 function currentProjectDashSlug() {
   if (projectDashSpawnSlug) return projectDashSpawnSlug;
-  const picker = $("#pb-project");
-  return picker ? projectDashSlug(picker.value) : "";
+  return projectDashChooserSlug;
 }
 function toggleProjectDashChooser() {
   const slug = currentProjectDashSlug();
@@ -581,11 +732,137 @@ function removeProjectDashboard(idOrSlug) {
 }
 // --8<-- end project-dashboard:spawn
 
+// --8<-- project-dashboard:menu
+// ---- + Dashboard header menu ---------------------------------------------
+// The header disclosure lists configured projects from /api/projects. Each
+// project is draggable onto a box or workspace, or opens a destination
+// chooser with click/Enter/Space. Matching the Add Panel disclosure, only the
+// button, Escape and an outside click close the menu; a drop keeps it open so
+// several projects can be dragged in a row. Only an explicit drop or
+// destination choice spawns a panel - nothing is auto-created.
+var dashProjects = null;
+var dashProjectsLoading = false;
+var dashProjectsError = "";
+var dashProjectsSeq = 0;
+function dashMenuOpen() {
+  const menu = $("#dock-dash-menu");
+  return !!menu && !menu.hidden;
+}
+function setDashMenuOpen(open) {
+  const menu = $("#dock-dash-menu");
+  const button = $("#dock-add-dashboard-btn");
+  if (!menu) return;
+  menu.hidden = !open;
+  if (button) button.setAttribute("aria-expanded", open ? "true" : "false");
+  if (!open) closeProjectDashChooser();
+}
+function dashProjectButton(project) {
+  const slug = projectDashSlug(project && project.slug);
+  if (!slug) return null;
+  const missing = project.exists === false;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "dash-proj";
+  if (missing) btn.classList.add("missing");
+  btn.dataset.dashProject = slug;
+  btn.textContent = missing ? slug + " (missing)" : slug;
+  btn.draggable = !missing;
+  btn.disabled = missing;
+  btn.title = missing
+    ? slug + " has no checkout; its dashboard is unavailable"
+    : (projectDashExists(projectDashId(slug))
+      ? "Dashboard is open for " + slug +
+        "; drag onto a box or press Enter to reveal it"
+      : "Drag " + slug +
+        " onto a box or workspace, or press Enter to choose a destination");
+  btn.setAttribute("aria-label", btn.title);
+  if (!missing) {
+    btn.addEventListener("dragstart", (ev) => {
+      startProjectDashSpawnDrag(ev, slug, btn);
+    });
+    btn.addEventListener("dragend", () => {
+      dashSpawnDragId = null;
+      if (typeof endChipDrag === "function") endChipDrag();
+    });
+    btn.addEventListener("click", () => { activateDashProject(slug); });
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activateDashProject(slug);
+      }
+    });
+  }
+  return btn;
+}
+function renderDashProjects() {
+  const host = $("#dock-dash-projects");
+  if (!host) return;
+  host.innerHTML = "";
+  const setMessage = (text) => {
+    const note = document.createElement("span");
+    note.className = "dash-empty";
+    note.textContent = text;
+    host.appendChild(note);
+  };
+  if (!dashProjects && dashProjectsLoading) { setMessage("loading projects\u2026"); return; }
+  if (!dashProjects && dashProjectsError) {
+    setMessage("could not load projects: " + dashProjectsError);
+    return;
+  }
+  if (!dashProjects || !dashProjects.length) {
+    setMessage("no projects configured");
+    return;
+  }
+  dashProjects.forEach((project) => {
+    const btn = dashProjectButton(project);
+    if (btn) host.appendChild(btn);
+  });
+}
+async function refreshDashProjects() {
+  dashProjectsLoading = true;
+  dashProjectsError = "";
+  const seq = (dashProjectsSeq += 1);
+  renderDashProjects();
+  try {
+    const data = await api("/api/projects");
+    if (seq !== dashProjectsSeq) return;
+    dashProjects = Array.isArray(data && data.projects) ? data.projects : [];
+    dashProjectsLoading = false;
+    renderDashProjects();
+  } catch (err) {
+    if (seq !== dashProjectsSeq) return;
+    dashProjectsLoading = false;
+    dashProjectsError = String((err && err.message) || err || "request failed");
+    renderDashProjects();
+  }
+}
+function toggleDashMenu() {
+  if (dashMenuOpen()) { setDashMenuOpen(false); return; }
+  setDashMenuOpen(true);
+  renderDashProjects();
+  refreshDashProjects();
+}
+function activateDashProject(slug) {
+  const clean = projectDashSlug(slug);
+  if (!clean) return;
+  const id = projectDashId(clean);
+  if (projectDashExists(id)) {
+    closeProjectDashChooser();
+    setDashMenuOpen(false);
+    revealProjectDashboard(clean, { focus: true });
+    return;
+  }
+  if (projectDashChooserSlug === clean) { closeProjectDashChooser(); return; }
+  openProjectDashChooser(clean);
+}
+// --8<-- end project-dashboard:menu
+
 // --8<-- project-dashboard:panel
 var projectDashPollTimer = null;
 var projectDashState = {};
 const PD_DEFAULT_DAYS = 7;
 const PD_DAYS = [1, 7, 30];
+const PROJECT_PLANS_STATE_API = "/api/projects/plans/state";
 
 function pdError(err) {
   return String((err && err.message) || err || "request failed");
@@ -632,6 +909,8 @@ function projectDashStateFor(slug) {
       metrics: null, metricsDays: PD_DEFAULT_DAYS, metricsError: "",
       services: null, servicesError: "", servicesBusy: {},
       servicesConfirm: null, servicesResults: {}, servicesActionError: {},
+      plans: null, plansError: "", plansBusy: {}, plansActionError: {},
+      plansNotice: "",
       prs: null, prsError: "",
       docPath: "", docData: null, docLoading: false, docError: "", docToken: 0,
     };
@@ -800,36 +1079,7 @@ function ensureProjectDashPanels() {
   projectDashPanelIds().forEach((id) => ensureProjectDashPanel(id));
 }
 function updateProjectDashControl(slug) {
-  const chip = $("#pb-dash-chip");
-  const label = $("#pb-dash-project");
-  const hint = $("#pb-dash-hint");
-  const row = $("#pb-dash");
-  const clean = projectDashSlug(slug);
-  projectDashSpawnSlug = clean;
-  if (row) row.hidden = !clean;
-  if (chip) {
-    chip.disabled = !clean;
-    chip.setAttribute("aria-disabled", clean ? "false" : "true");
-    chip.setAttribute("aria-expanded", "false");
-  }
-  if (label) label.textContent = clean || "";
-  if (hint) {
-    hint.textContent = clean
-      ? "Drag into a box or workspace, or press Enter to choose a destination"
-      : "";
-  }
-  if (chip) {
-    let title = "Pick a project to open its dashboard";
-    if (clean) {
-      title = projectDashExists(projectDashId(clean))
-        ? "Dashboard is open for " + clean + "; click to reveal it or drag onto a box"
-        : "Drag the dashboard control onto a box or workspace for " + clean +
-          ", or press Enter to choose a destination";
-    }
-    chip.title = title;
-    chip.setAttribute("aria-label", title);
-  }
-  closeProjectDashChooser();
+  projectDashSpawnSlug = projectDashSlug(slug);
 }
 // ---- Dashboard data ------------------------------------------------------
 async function loadProjectDashboard(slug, opts) {
@@ -898,6 +1148,14 @@ async function loadProjectDashboard(slug, opts) {
       apply({ services: entry, servicesError: "" });
     }).catch((err) => {
       apply({ servicesError: pdError(err) });
+    }),
+    api("/api/projects/plans?project=" + encodeURIComponent(clean)).then((data) => {
+      if (!data || !Array.isArray(data.plans)) {
+        throw new Error("unexpected plans response");
+      }
+      apply({ plans: data.plans, plansError: "" });
+    }).catch((err) => {
+      apply({ plans: null, plansError: pdError(err) });
     }),
     api("/api/prs?project=" + encodeURIComponent(clean)).then((data) => {
       const entry = prProjects(data).filter((p) => p.project === clean)[0] ||
@@ -979,6 +1237,72 @@ async function reloadProjectDashboardServices(slug) {
   }
   return s.services;
 }
+async function reloadProjectDashboardPlans(slug) {
+  const clean = projectDashSlug(slug);
+  const s = projectDashStateFor(clean);
+  try {
+    const data = await api("/api/projects/plans?project=" + encodeURIComponent(clean));
+    if (!data || !Array.isArray(data.plans)) {
+      throw new Error("unexpected plans response");
+    }
+    s.plans = data.plans;
+    s.plansError = "";
+  } catch (err) {
+    s.plans = null;
+    s.plansError = pdError(err);
+  }
+  return s.plans;
+}
+async function projectDashPlanSet(slug, planId, nextState) {
+  const clean = projectDashSlug(slug);
+  const s = projectDashStateFor(clean);
+  const ident = String(planId || "");
+  if (!clean || !ident) return;
+  if (nextState !== "active" && nextState !== "inactive") return;
+  if (s.plansBusy[ident]) return;
+  const plans = Array.isArray(s.plans) ? s.plans : [];
+  const current = plans.filter((p) => p && p.id === ident)[0] || null;
+  if (!current) return;
+  s.plansBusy[ident] = nextState;
+  delete s.plansActionError[ident];
+  s.plansNotice = "";
+  renderProjectDashboard(clean);
+  try {
+    const result = await post(PROJECT_PLANS_STATE_API, { plan: ident, state: nextState });
+    if (!result || result.ok !== true) {
+      throw new Error((result && result.error) || "plan state update was not confirmed");
+    }
+    delete s.plansBusy[ident];
+    const saved = String((result.plan && result.plan.state) || nextState);
+    const verb = saved === "active" ? "Activated "
+      : (saved === "inactive" ? "Deactivated " : "Updated ");
+    const title = String((result.plan && (result.plan.title || result.plan.path)) ||
+      current.title || current.path || ident);
+    s.plansNotice = verb + title;
+    await reloadProjectDashboardPlans(clean);
+    renderProjectDashboard(clean);
+  } catch (err) {
+    delete s.plansBusy[ident];
+    s.plansActionError[ident] = pdError(err);
+    renderProjectDashboard(clean);
+  }
+}
+function openProjectDashPlanDoc(slug, path) {
+  const clean = projectDashSlug(slug);
+  const target = String(path || "").trim();
+  if (!clean || !target) return Promise.resolve();
+  return loadProjectDashboardDoc(clean, target).then(() => {
+    const el = projectDashEl(clean);
+    const body = el && el.querySelector ? el.querySelector("[data-pd-doc-body]") : null;
+    if (!body) return;
+    if (body.scrollIntoView) {
+      try { body.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+    }
+    if (body.focus) {
+      try { body.focus(); } catch (e) { /* ignore */ }
+    }
+  });
+}
 function refreshVisibleProjectDashboards() {
   if (typeof document !== "undefined" && document.hidden) return;
   projectDashPanelIds().forEach((id) => {
@@ -995,16 +1319,65 @@ function projectDashFact(label, value) {
   return '<div class="pd-fact"><dt>' + escHtml(label) + '</dt><dd>' +
     escHtml(value) + "</dd></div>";
 }
+function projectDashActivePlanBtn(path, title, missing) {
+  const usable = !!(path && !missing);
+  return '<button type="button" class="ghost pd-link pd-active-plan-open"' +
+    ' data-pd-plan-doc="' + escHtml(path) + '"' + (usable ? "" : " disabled") +
+    ' aria-label="' + escHtml("Open active plan doc " + (path || title)) +
+    '" title="' + escHtml(usable ? "Open " + path + " in the docs viewer"
+      : "Plan doc path is missing") + '">Open doc</button>';
+}
+function projectDashActivePlanRow(plan) {
+  const ident = String((plan && plan.id) || "");
+  const path = String((plan && plan.path) || "");
+  const title = String((plan && (plan.title || plan.path)) || ident || "plan");
+  const missing = !!(plan && plan.exists === false);
+  return '<span class="pd-active-plan-main"><span class="pd-active-plan-title">' +
+    escHtml(title) + '</span><span class="pd-path pd-plan-path">' +
+    escHtml(path || "\u2014") + "</span>" +
+    (missing ? '<span class="pd-plan-missing">doc missing</span>' : "") +
+    "</span>" + projectDashActivePlanBtn(path, title, missing);
+}
+function projectDashActivePlanHtml(s) {
+  const plans = Array.isArray(s && s.plans) ? s.plans : null;
+  if (!plans) {
+    if (s && s.plans === null && !s.plansError) {
+      return '<div class="pd-active-plan pd-active-plan-loading" role="status"' +
+        ' aria-live="polite"><span class="ps-pill pd-active-plan-pill">Active plan</span>' +
+        '<span class="dim">loading plans\u2026</span></div>';
+    }
+    return "";
+  }
+  const active = plans.filter((plan) => pdPlanState(plan) === "active");
+  if (!active.length) return "";
+  if (active.length === 1) {
+    return '<div class="pd-active-plan" data-pd-active-plan="1" data-pd-active-count="1"' +
+      ' role="group" aria-label="Active plan"><span class="ps-pill active pd-active-plan-pill">' +
+      "Active plan</span>" + projectDashActivePlanRow(active[0]) + "</div>";
+  }
+  let html = '<div class="pd-active-plan pd-active-plans" data-pd-active-plan="1"' +
+    ' data-pd-active-count="' + escHtml(String(active.length)) +
+    '" role="group" aria-label="Active plans"><div class="pd-active-plan-head">' +
+    '<span class="ps-pill active pd-active-plan-pill">Active plans</span>' +
+    '<span class="pd-counts">' + escHtml(String(active.length)) + " active</span></div>" +
+    '<ul class="pd-list pd-active-plan-list">';
+  active.forEach((plan) => {
+    html += '<li class="pd-row pd-active-plan-row">' + projectDashActivePlanRow(plan) + "</li>";
+  });
+  html += "</ul></div>";
+  return html;
+}
 function projectDashSummaryHtml(s) {
+  const activePlan = projectDashActivePlanHtml(s);
   if (s.projectError && !s.project) {
     return '<section class="pd-section pd-summary" aria-label="Project identity">' +
-      pdErrorHtml("Project metadata unavailable", s.projectError) + "</section>";
+      pdErrorHtml("Project metadata unavailable", s.projectError) + activePlan + "</section>";
   }
   const p = s.project;
   if (!p) {
     return '<section class="pd-section pd-summary" aria-label="Project identity">' +
       '<div class="empty pd-empty" role="status" aria-live="polite">loading project\u2026</div>' +
-      "</section>";
+      activePlan + "</section>";
   }
   const status = p.exists
     ? '<span class="ps-pill active">checkout ok</span>'
@@ -1020,7 +1393,7 @@ function projectDashSummaryHtml(s) {
   html += '<div class="pd-fact"><dt>Checkout</dt><dd class="pd-path" title="' +
     escHtml(p.path || "") + '">' +
     escHtml(p.exists ? (p.path || "available") : "missing") + "</dd></div>";
-  html += "</dl></section>";
+  html += "</dl>" + activePlan + "</section>";
   return html;
 }
 function projectDashTaskRow(m, jump, slug) {
@@ -1104,12 +1477,82 @@ function projectDashWaitingHtml(s) {
   html += "</section>";
   return html;
 }
+function pdPlanState(plan) {
+  const raw = String((plan && plan.state) || "").trim().toLowerCase();
+  if (raw) return raw;
+  return plan && plan.active === true ? "active" : "inactive";
+}
+function projectDashPlansHtml(slug, s) {
+  let html = '<section class="pd-section pd-plans" aria-label="Project plans">';
+  const plans = Array.isArray(s.plans) ? s.plans : null;
+  html += '<div class="pd-sec-head"><h3>Plans</h3>';
+  if (plans) {
+    const active = plans.filter((p) => pdPlanState(p) === "active").length;
+    html += '<span class="pd-counts">' +
+      escHtml(active + " active \u00b7 " + plans.length + " total") + "</span>";
+  }
+  html += "</div>";
+  if (s.plansError) {
+    return html + pdErrorHtml("Plans", s.plansError) + "</section>";
+  }
+  if (!plans) {
+    return html + '<div class="empty pd-empty" role="status" aria-live="polite">' +
+      "loading plans\u2026</div></section>";
+  }
+  if (s.plansNotice) {
+    html += '<div class="ps-message ok" role="status" aria-live="polite">' +
+      escHtml(s.plansNotice) + "</div>";
+  }
+  if (!plans.length) {
+    return html + '<div class="empty pd-empty">No plans found for this project.</div></section>';
+  }
+  html += '<ul class="pd-list pd-plan-list">';
+  plans.forEach((plan) => {
+    const ident = String((plan && plan.id) || "");
+    const title = String((plan && (plan.title || plan.path)) || ident || "plan");
+    const path = String((plan && plan.path) || "");
+    const state = pdPlanState(plan);
+    const cls = ["active", "inactive", "ignored"].indexOf(state) >= 0 ? state : "unknown";
+    const pending = !!(s.plansBusy && s.plansBusy[ident]);
+    const next = state === "active" ? "inactive" : "active";
+    const label = next === "active" ? "Activate" : "Deactivate";
+    const busyLabel = next === "active" ? "Activating\u2026" : "Deactivating\u2026";
+    const missing = !!(plan && plan.exists === false);
+    const error = s.plansActionError && s.plansActionError[ident];
+    html += '<li class="pd-row pd-plan-row" data-pd-plan="' + escHtml(ident) + '">' +
+      '<span class="pd-plan-main"><span class="pd-plan-title">' + escHtml(title) +
+      '</span><span class="pd-path pd-plan-path">' + escHtml(path || "\u2014") +
+      "</span></span>";
+    html += '<span class="pd-meta"><span class="ps-pill ' + cls + '">' +
+      escHtml(state) + "</span>" +
+      (missing ? '<span class="pd-plan-missing">doc missing</span>' : "") + "</span>";
+    html += '<span class="pd-plan-actions">' +
+      '<button type="button" class="ghost pd-link" data-pd-plan-doc="' + escHtml(path) +
+      '"' + (path && !missing ? "" : " disabled") +
+      ' aria-label="' + escHtml("Open doc " + (path || title)) + '" title="' +
+      escHtml(path ? "Open " + path + " in the docs viewer" : "Plan doc path is missing") +
+      '">Open doc</button>' +
+      '<button type="button" class="ghost pd-link pd-plan-toggle" data-pd-plan-id="' +
+      escHtml(ident) + '" data-pd-plan-next="' + next + '"' + (pending ? " disabled" : "") +
+      ' aria-label="' + escHtml((pending ? busyLabel : label) + " " + title) + '" title="' +
+      escHtml((pending ? busyLabel : label) + " " + title) + '">' +
+      escHtml(pending ? busyLabel : label) + "</button></span>";
+    if (error) {
+      html += '<div class="ps-error pd-plan-error" role="alert">' + escHtml(error) + "</div>";
+    }
+    html += "</li>";
+  });
+  html += "</ul></section>";
+  return html;
+}
 function projectDashDocsHtml(slug, s) {
   const docs = s.project && Array.isArray(s.project.docs) ? s.project.docs : [];
+  const shown = docs.slice();
+  if (s.docPath && shown.indexOf(s.docPath) < 0) shown.push(s.docPath);
   let html = '<section class="pd-section pd-docs" aria-label="Project docs">';
   html += '<div class="pd-sec-head"><h3>Docs</h3><span class="pd-counts">' +
-    escHtml(String(docs.length) + " markdown") + "</span></div>";
-  if (!docs.length) {
+    escHtml(String(shown.length) + " markdown") + "</span></div>";
+  if (!shown.length) {
     html += '<div class="empty pd-empty">' +
       escHtml(s.project ? "No markdown docs found." : "Docs unavailable.") + "</div>";
     return html + "</section>";
@@ -1118,13 +1561,13 @@ function projectDashDocsHtml(slug, s) {
   html += '<div class="pd-doc-controls"><label for="' + escHtml(id) +
     '">Doc</label><select class="select-ctl" id="' + escHtml(id) +
     '" data-pd-doc aria-label="Project doc">';
-  docs.forEach((path) => {
+  shown.forEach((path) => {
     html += '<option value="' + escHtml(path) + '"' +
       (path === s.docPath ? " selected" : "") + ">" + escHtml(path) + "</option>";
   });
   html += '</select><span class="pd-doc-status dim" data-pd-doc-status role="status"' +
     ' aria-live="polite"></span></div>';
-  html += '<article class="markdown pd-doc-body" data-pd-doc-body aria-label="' +
+  html += '<article class="markdown pd-doc-body" data-pd-doc-body tabindex="-1" aria-label="' +
     escHtml("Doc " + (s.docPath || "")) + '"></article></section>';
   return html;
 }
@@ -1334,6 +1777,7 @@ function projectDashBodyHtml(slug, s) {
   let html = projectDashSummaryHtml(s);
   html += projectDashTasksHtml(slug, s);
   html += projectDashWaitingHtml(s);
+  html += projectDashPlansHtml(slug, s);
   html += projectDashDocsHtml(slug, s);
   html += projectDashMetricsHtml(slug, s);
   html += projectDashServicesHtml(slug, s);
@@ -1377,6 +1821,10 @@ function fillProjectDashDoc(slug, s, docBody) {
     // Server-rendered from escaped text only; doc HTML is never trusted raw.
     docBody.innerHTML = data.html || "";
   }
+  if (typeof setFileLinkBase === "function") {
+    setFileLinkBase(docBody,
+      data.base || (s.project && s.project.path && s.project.exists && s.project.path) || "");
+  }
   const meta = [data.path || s.docPath, (data.bytes != null ? data.bytes : 0) + " bytes"];
   if (data.truncated) meta.push("truncated");
   setStatus(meta.join(" \u00b7 "));
@@ -1396,6 +1844,9 @@ function renderProjectDashboard(slug, opts) {
   const prev = box.querySelector ? box.querySelector("[data-pd-doc-body]") : null;
   const docScroll = prev ? prev.scrollTop : 0;
   box.innerHTML = projectDashBodyHtml(clean, s);
+  if (typeof setFileLinkBase === "function") {
+    setFileLinkBase(box, (s.project && s.project.path && s.project.exists && s.project.path) || "");
+  }
   const docBody = box.querySelector ? box.querySelector("[data-pd-doc-body]") : null;
   if (docBody) {
     fillProjectDashDoc(clean, s, docBody);
@@ -1515,6 +1966,19 @@ function projectDashClick(slug, ev) {
     focusProjectFollow();
     return;
   }
+  if (target.getAttribute("data-pd-plan-doc") != null) {
+    if (!target.disabled) {
+      openProjectDashPlanDoc(slug, target.getAttribute("data-pd-plan-doc"));
+    }
+    return;
+  }
+  if (target.getAttribute("data-pd-plan-id") != null) {
+    if (!target.disabled) {
+      projectDashPlanSet(slug, target.getAttribute("data-pd-plan-id"),
+        target.getAttribute("data-pd-plan-next"));
+    }
+    return;
+  }
   if (target.getAttribute("data-pd-service-action") != null) {
     projectDashServicePick(slug, target);
     return;
@@ -1527,29 +1991,13 @@ function initProjectDashboards() {
   ensureProjectDashPanels();
   projectDashPanelIds().forEach((id) => {
     const slug = projectDashOf(id);
-    if (slug) loadProjectDashboard(slug, { silent: true });
+    if (slug && (typeof panelOnScreen !== "function" || panelOnScreen(id))) {
+      loadProjectDashboard(slug, { silent: true });
+    }
   });
-  const chip = $("#pb-dash-chip");
-  if (chip && chip.addEventListener) {
-    chip.addEventListener("dragstart", (ev) => {
-      startProjectDashSpawnDrag(ev, currentProjectDashSlug(), chip);
-    });
-    chip.addEventListener("dragend", () => {
-      dashSpawnDragId = null;
-      if (typeof endChipDrag === "function") endChipDrag();
-    });
-    chip.addEventListener("click", (ev) => {
-      if (ev && ev.preventDefault) ev.preventDefault();
-      toggleProjectDashChooser();
-    });
-    chip.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        toggleProjectDashChooser();
-      } else if (ev.key === "Escape") {
-        closeProjectDashChooser();
-      }
-    });
+  const button = $("#dock-add-dashboard-btn");
+  if (button && button.addEventListener) {
+    button.addEventListener("click", () => { toggleDashMenu(); });
   }
   const left = $("#left");
   if (left && left.addEventListener) {
@@ -1576,22 +2024,20 @@ function initProjectDashboards() {
   }
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("click", (ev) => {
-      if (!projectDashChooserSlug) return;
-      const host = $("#pb-dash");
+      if (!dashMenuOpen()) return;
+      const host = $("#dock-add-dashboard");
       if (host && ev.target && host.contains && host.contains(ev.target)) return;
-      closeProjectDashChooser();
+      setDashMenuOpen(false);
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key !== "Escape") return;
-      if (projectDashChooserSlug) {
-        closeProjectDashChooser();
-        if (chip && chip.focus) chip.focus();
+      if (dashMenuOpen()) {
+        setDashMenuOpen(false);
+        if (button && button.focus) button.focus();
       }
       cancelProjectDashServiceConfirm();
     });
   }
-  const picker = $("#pb-project");
-  updateProjectDashControl(picker ? picker.value : "");
   if (!projectDashPollTimer && typeof setInterval === "function") {
     projectDashPollTimer = setInterval(refreshVisibleProjectDashboards, 10000);
   }

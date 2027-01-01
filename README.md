@@ -580,6 +580,20 @@ protection), `keep-closed-retained` (closure asks to keep for history),
 that deletes writes `runtime/branch-hygiene/<date>.json`, audits `branch.hygiene`
 and queues one report to `main` with the deleted and retained lists.
 
+**Panel asset line-count hygiene (advisory).** The split panel assets under
+`system/agentsctl/static/panel/` no longer have a hard 3,000-line gate in feature
+PRs (shared decision `decision.panel-line-limit-advisory-2026-12-30`; audit
+`docs/reports/2026-12-27-work-time-limits-policy-audit.md` section 5). The weekly
+zero-LLM `sched_panel_hygiene` job (`job: panel-hygiene`, `15 8 * * wed` UTC, home,
+outside the work window) scans every top-level asset and, when one exceeds 3,000
+lines, queues at most one low-priority refactor task to `frontend` per crossing
+(`refactor phase: split <asset> over 3,000 lines`) with acceptance: split along the
+existing view boundaries, preserve the byte-exact legacy mirror/reassembly and keep
+tests passing. State and journals live under `runtime/panel-hygiene/`; an already
+open/queued refactor dedupes a new one, the crossing re-arms when the asset drops to
+3,000 lines or fewer, and a no-op run finishes silently. Adds no backlog row and
+touches no feature PR (`rewrite.freeze` respected).
+
 **Read-only `.git/worktrees` on sandboxed run hosts.** The run sandbox can mount the
 org repo's `.git/worktrees` read-only, so `git worktree add` fails with
 `fatal: could not create directory of '.git/worktrees/<task>': Read-only file system`
@@ -800,9 +814,11 @@ Mid-turn steering uses `POST /api/runs/<id>/steer` on warm ACP runs.
 Job-mode runs cannot be steered through their closed stdin. With
 `stop_policy.in_band_notices` enabled (`system/config/org.json`), the runner queues
 each mid-run notice under `runtime/out/<run_id>/notices` and loads the repo-owned
-Copilot CLI plugin `system/cli_plugin` via `--plugin-dir`; its `postToolUse` /
-`postToolUseFailure` hook claims the queue and returns it as `additionalContext` on
-the next tool completion. The model sees the turn-budget wrap-up at N-2 with two
+Copilot CLI plugin `system/cli_plugin` via `--plugin-dir`; its `preToolUse` hook
+runs the org guard before dispatch (`guard_hook.py`, denying blocked calls so the
+tool result is `success=false`), and its `postToolUse` / `postToolUseFailure` hook
+claims the notice queue and returns it as `additionalContext` on the next tool
+completion. The model sees the turn-budget wrap-up at N-2 with two
 turns left to write `result.json`; queued supervisor-restart notices (PR #1657) use
 the same queue, and every delivery is recorded as a `session.steer` event
 (`channel="cli_hook"`) plus a delivered `steering` row. With
@@ -1050,7 +1066,7 @@ explicitly.
 | `AGENTS_IMAP_REJECTED_MAILBOX` | `Agents/Rejected` | unknown sender / auto-reply |
 | `AGENTS_IMAP_FAILED_MAILBOX` | `Agents/Failed` | parse/enqueue failure |
 | `AGENTS_WEB_TOKEN` | unset | require `?token=` / `X-Agents-Token` on the panel |
-| `AGENTS_WEB_STREAM_SECONDS` | 1800 | max lifetime of one SSE connection |
+| `AGENTS_WEB_STREAM_SECONDS` | 1800 | SSE deadline: live run streams emit `keepalive` and roll while the run is still running; log streams close at the deadline |
 | `AGENTS_SESSION_RESUME` | `auto` | `never` disables session resume (see provider note) |
 | `AGENTS_REPLAY_HISTORY` | `on` | replay the thread's stored turns (old tool payloads stubbed) when a run rebuilds a fresh session; `off` disables (SI-037) |
 | `AGENTS_REPLAY_MAX_EVENTS` | `400` | cap on replayed events per fresh session; the thread's first user message is pinned |
@@ -1149,6 +1165,11 @@ retention cycle and the daily prune schedule.
 ./agentsctl prune --days 30       # delete old finished work + artifacts
 ./agentsctl prune --dry-run       # report what retention would remove
 ./agentsctl backup create | list
+./agentsctl backup check         # latest backup per project from the common area + freshness
+./agentsctl backup prune         # dry-run: keep newest 2 per series, drop stale sidecars
+./agentsctl backup prune --apply # delete per retention (live DB is never touched)
+./agentsctl backup migrate       # dry-run: move scattered legacy backup dirs into the common area
+./agentsctl backup migrate --apply
 ./agentsctl disk report          # flag temp/cache files at or above 1 GiB
 ./agentsctl disk prune --apply   # reclaim retired tgrep index generations
 ./agentsctl disk space           # free/total bytes and percent used per monitored filesystem
@@ -1190,6 +1211,18 @@ does not spam mail; monitoring never deletes project data.
 `backup restore <archive> --target DIR` extracts safely; `--in-place --force` replaces
 live state only when supervisor and panel are stopped, keeping
 `agents.sqlite.pre-restore-<timestamp>`.
+
+All host backups share one documented area: `runtime/backups/<project>/` (override with
+`AGENTS_BACKUP_ROOT`). `backup create` and `snapshot_db()` write into
+`runtime/backups/agents/`, and every legacy project backup directory is a symlink into
+its project directory there after `backup migrate --apply`. Agents and scripts check for a
+recent backup with `./agentsctl backup check` (one row per project with the latest backup,
+age and `FRESH`/`STALE`; exits non-zero when the root is missing or any project is stale).
+`./agentsctl backup prune` is a dry-run that keeps the newest `AGENTS_BACKUP_KEEP`
+(default 2) per backup series and removes stale `-wal`/`-shm` sidecars; pass `--apply` to
+delete. `snapshot_db()` prunes after every snapshot. New project scripts write through
+`./scripts/backup-put.sh <project> <file-or-dir>` or `./agentsctl backup put`. See
+`docs/backup-area.md` for the layout, series rules, migration and systemd notes.
 
 `metrics` reports message counts, oldest queued age, run counts and token / nano-AIU
 totals with per-agent and daily breakdowns; the panel exposes `/api/metrics` and
@@ -1283,8 +1316,8 @@ Actions is dispatch-only (advisory). The same checks belong in a PR body:
 These are the org-runner hooks (`system/agentsctl/hooks.py`). The Copilot CLI's
 native hooks are not used in general; the one exception is the explicit
 `--plugin-dir system/cli_plugin` loaded for in-band job-mode notices
-(`stop_policy.in_band_notices`), which contributes only `postToolUse` /
-`postToolUseFailure` hooks.
+(`stop_policy.in_band_notices`), which contributes a `preToolUse` guard hook and
+`postToolUse` / `postToolUseFailure` notice hooks.
 
 `system/config/org.json` accepts an optional top-level `hooks` object, moving
 audit/blocking policy for lifecycle points out of code and into configuration:
@@ -1405,12 +1438,18 @@ A `tool.pre` hook may deny a call (SI-085) by printing one JSON object and exiti
 ```
 
 The call is recorded as a `tool.denied` trace event and the reason reaches the agent as
-the tool error, so the model learns why it was blocked instead of retrying blindly. This
-is not a veto: the in-flight call has already started and still executes. The denial only
-adds the reason to the model's next turn as the tool error plus the `tool.denied` event; a
-hard pre-execution veto would need ACP `session/request_permission`, which is not wired
-up yet. Only an exit-0 hook can deny: a timeout, spawn failure, non-zero exit or
-unparsable stdout is an error and never blocks a tool call.
+the tool error, so the model learns why it was blocked instead of retrying blindly.
+In job runs with `stop_policy.in_band_notices`, the CLI plugin's `preToolUse` hook
+(`system/cli_plugin/guard_hook.py`) runs `guard-tool.py` before dispatch and blocks the
+call with `permissionDecision: deny`; the CLI then emits `tool.execution_complete` with
+`success=false` and the reason, and the runner skips its duplicate org guard `tool.pre`
+entry (the hook spools denied/routed/approved decisions for the runner to record). On
+the ACP and codex paths, and with in-band notices off, the runner's `tool.pre` deny is
+still advisory: the in-flight call has already started and executes, and the denial adds
+the reason to the model's next turn; a hard veto there would need ACP
+`session/request_permission`, which is not wired up yet. Only an exit-0 hook can deny:
+a timeout, spawn failure, non-zero exit or unparsable stdout is an error and never
+blocks a tool call.
 
 The optional `rule` id is carried into the `tool.denied` event (SI-099). `agentsctl
 metrics` groups denials by it as `denials.by_rule` with `denials.total`, over the same

@@ -178,12 +178,19 @@ const TOOLS_INVENTORY = {
     {"id": "project-new", "area": "projects", "when": "Bootstrap a project: dry-run by default, then re-run with --apply.", "command": "./agentsctl project new --slug <slug> --template <python|node|static|godot> --purpose \"<purpose>\"", "output": "step table (skip/dry-run/apply) and the registered project", "source": "org/WORKFLOWS.md#project-bootstrap", "detect": ["gh repo create", "mkdir -p projects/"]},
     {"id": "worktree-ensure", "area": "projects", "when": "Create the first task worktree and branch for a registered project.", "command": "./agentsctl worktree ensure --project <slug>", "output": "the worktree path and branch name", "source": "org/WORKFLOWS.md#project-bootstrap step 6", "detect": ["git worktree add", "git clone "]},
     {"id": "report-pdf", "area": "artifacts", "when": "The human asks for a report or information: render Markdown to a styled PDF instead of plaintext.", "command": "python3 recipes/report_pdf/generate.py --spec <spec.json> --out <dir>", "output": "<name>.pdf plus the <name>.md source and recipe-report.json with both tool versions", "source": "org/WORKFLOWS.md#report-and-information-requests-default-to-pdf; creators/recipes/report_pdf; shared policy.report-default-pdf-artifact", "detect": ["--with reportlab", "pip install reportlab", "import reportlab"]},
-    {"id": "tools-index", "area": "tooling", "when": "Before writing a one-liner, check whether a compact recipe already exists.", "command": "./agentsctl tools index", "output": "one line per recipe: id, when-to-use and command", "source": "this catalog; SI-050"}
+    {"id": "finish", "area": "delivery", "when": "Close a run: write result.json in one call and validate the done repo-work verify rule.", "command": "./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']", "output": "one JSON result written to result.json; a verify refusal exits 2", "source": "org/WORKFLOWS.md#output-contract; system/agentsctl/finish.py; docs/cli-ref.md", "detect": ["cat > runtime/out", "tee runtime/out", ">> runtime/out"]},
+    {"id": "backlog-add", "area": "planning", "when": "File one new backlog row (ready, or gated with --gate) without hand-editing markdown.", "command": "./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S", "output": "the appended row; refuses an existing id", "source": "org/SELF-IMPROVEMENT.md; docs/cli-ref.md", "detect": [">> org/SELF-IMPROVEMENT.md", "echo \"| SI-"]},
+    {"id": "outbox-send", "area": "email", "when": "Email a human, ping a peer site or send a report body without SMTP egress.", "command": "./agentsctl outbox send --to <agent or address> --subject '<subject>' --body-file <path>", "output": "a queued outbox item with its message id", "source": "org/WORKFLOWS.md#outbound-email; docs/cli-ref.md", "detect": ["sendmail ", "mail -s", "smtplib"]},
+    {"id": "worktree-private", "area": "projects", "when": "Create your own private task worktree and branch before editing a project checkout.", "command": "./agentsctl worktree private --task <slug>", "output": "the private worktree path and branch", "source": "org/WORKFLOWS.md#worktrees; docs/cli-ref.md", "detect": ["git worktree add -b agent/", "git worktree add ../"]},
+    {"id": "artifact-add", "area": "artifacts", "when": "Store one generated artifact with provenance instead of leaving it in runtime/tmp.", "command": "./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>", "output": "one artifact id and meta.json; --tool is required", "source": "org/WORKFLOWS.md#artifacts; docs/cli-ref.md", "detect": ["cp .*runtime/artifacts", "mv .*runtime/artifacts"]},
+    {"id": "artifact-deliver", "area": "artifacts", "when": "Deliver a stored artifact to the requester (attaches when it fits, else a panel link).", "command": "./agentsctl artifact deliver <id> --to <address> --ticket <ticket>", "output": "one outbox item or panel-link email; never hand-attach the original", "source": "org/WORKFLOWS.md#artifacts; docs/cli-ref.md", "detect": ["mutt -a ", "mail -a "]},
+    {"id": "tools-index", "area": "tooling", "when": "Before writing a one-liner, check whether a compact recipe already exists.", "command": "./agentsctl tools index", "output": "one line per recipe: id, when-to-use and command", "source": "this catalog; SI-050"},
+    {"id": "chess-stockfish-smoke", "area": "testing", "when": "Before/after engine work on chess-trainer: prove the installed Stockfish binary with UCI play and analysis and no orphan process.", "command": "tools/smoke-engine.sh", "output": "engine/play/analysis lines and SMOKE OK (exit 0), or SKIP when no engine binary is installed", "source": "Qwarkster/chess-trainer tools/smoke-engine.sh; plan L8 (T3.3); recurring Wave 1/3 handoffs", "detect": ["tools/smoke-engine.sh"]},
+    {"id": "chess-visual-qa", "area": "testing", "when": "Visual/a11y QA for chess-trainer web: run the offline Playwright harness against a local server.", "command": "cd scripts/visual && env -u DISPLAY node run_qa.mjs --out <abs-artifact-dir>", "output": "screenshots, axe/console/remote checks and report JSON under <abs-artifact-dir>", "source": "Qwarkster/chess-trainer scripts/visual/run_qa.mjs; shared memory chess.qa-commands; plan L5/L8 (T3.3)", "detect": ["scripts/visual/run_qa.mjs"]}
   ]
 };
 const toolsView = { q: "", mode: "all", data: null, live: false,
                     liveTried: false, loadingLive: false, liveError: "" };
-
 function toolsDecode(value) {
   return String(value == null ? "" : value)
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
@@ -529,6 +536,10 @@ async function toolsRefreshLive(force) {
   if (refresh) refresh.disabled = false;
   toolsRender();
 }
+function toolsEnsureLive() {
+  if (toolsView.liveTried || toolsView.loadingLive) return;
+  toolsRefreshLive(false);
+}
 function initToolsInventory() {
   const box = $("#tools-list");
   if (!box) return;
@@ -561,10 +572,9 @@ function initToolsInventory() {
   const refresh = $("#tools-refresh");
   if (refresh) refresh.addEventListener("click", () => toolsRefreshLive(true));
   toolsSetMode("all");
-  toolsRefreshLive(false);
+  if (typeof panelOnScreen !== "function" || panelOnScreen("tools")) toolsEnsureLive();
 }
 // --8<-- end tools-inventory:pure
-
 // ---- Notes: freeform, autosaved markdown --------------------------------
 // Host-stored: the notes document lives on this panel's own web server
 // (GET/PUT /api/notes) so every browser pointed at this host sees the same
@@ -841,7 +851,6 @@ function notesDraftPayload(state) {
   return JSON.stringify({ notes: state.notes, activeId: state.activeId });
 }
 // --8<-- end notes:pure
-
 // The live view: the panel's state plus what the next request needs (the rev
 // last read) and what the human needs to see (a save or load failure, the
 // near-limit notice, backoff timers).
@@ -1025,6 +1034,11 @@ async function notesFetch() {
   } catch (err) {
     notesLoadFailed();
   }
+}
+function notesEnsureLoaded() {
+  if (notesView.loaded || notesView.fetching) return;
+  notesView.fetching = true;
+  notesFetch().finally(() => { notesView.fetching = false; });
 }
 // Persist the whole document with the rev last read. A 409 means another
 // browser saved first: refetch, merge by id keeping the newer updated_at, and
@@ -1276,10 +1290,9 @@ function initNotes() {
   // Non-blocking: the panel is already editable on one empty note (or the
   // restored draft) while the host document arrives. A draft or legacy payload
   // is pushed once the load settles, so it can never be lost to the GET.
-  notesFetch();
+  if (typeof panelOnScreen !== "function" || panelOnScreen("notes")) notesEnsureLoaded();
   if (notesView.dirty) notesScheduleSave();
 }
-
 // Boot order: dock first (it paints the tab strip and section controls), then
 // the following panel, then the data loaders. Nothing here may read a `let`/
 // `const` that is declared below it — a TDZ throw is silent to the human and
@@ -1289,15 +1302,12 @@ initOutbox();
 initFollow();
 initFollowPanel();
 initLogFollower();
-loadLogSources();
 initNotes();
 initProviders();
 initProjectServices();
 initToolsInventory();
 initArtifacts();
 initHistory();
-loadArtifacts({ reset: true });
-initProjects();
 initProjectDashboards();
 initPrPanel();
 initHelp();
@@ -1318,7 +1328,6 @@ const MOBILE_PANEL_KEY = "agents.mobile.panel.v1";
 // marks the short window in which the scroller is moving itself.
 const mobileShell = { on: false, ids: [], index: 0, selected: "",
                      programmaticUntil: 0, settle: 0 };
-
 // --8<-- mobile-shell:pure
 function mobilePrefersReduced() {
   try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; }
@@ -1333,7 +1342,7 @@ function readMobilePanel() {
 function saveMobilePanel(id) {
   try { localStorage.setItem(MOBILE_PANEL_KEY, id); } catch (e) { /* ignore */ }
 }
-// The pages, in dock order: every panel exactly once, with Send work at its
+// The pages, in dock order: every panel exactly once, with Interact at its
 // own dock slot. Placement, box membership and the desktop hide flags are all
 // read-only here and none of them removes a page - the strip is the only
 // selector on a phone, so a panel hidden on the desktop (Logs by default) or
@@ -1440,11 +1449,11 @@ function updateMobileBar() {
   const bar = $("#mobile-bar");
   const btn = $("#mobile-send");
   if (!bar || !btn) return;
-  // Send work is its own page: the pinned bar turns into that form's submit
+  // Interact is its own page: the pinned bar turns into that form's submit
   // button only while its page is selected.
   const composing = !!mobileSelectedId() && mobilePageFor(COMPOSE) === mobileSelectedId();
   bar.classList.toggle("composing", composing);
-  btn.textContent = composing ? "Send" : "Send work";
+  btn.textContent = composing ? "Send" : "Interact";
   if (composing) {
     // Submit the real form so native required-field validation still runs.
     btn.setAttribute("type", "submit");
@@ -1489,6 +1498,7 @@ function selectMobilePanel(id, opts) {
   saveMobilePanel(id);
   syncMobileTabs();
   updateMobileBar();
+  if (typeof syncVisiblePanelsSoon === "function") syncVisiblePanelsSoon();
   if (!(opts && opts.noScroll)) mobileScrollTo(index, !(opts && opts.instant));
   return true;
 }
@@ -1630,6 +1640,7 @@ function initMobileShell() {
         saveMobilePanel(mobileShell.selected);
         syncMobileTabs();
         updateMobileBar();
+        if (typeof syncVisiblePanelsSoon === "function") syncVisiblePanelsSoon();
       }, 90);
     }, { passive: true });
   }
@@ -1645,29 +1656,22 @@ function initMobileShell() {
 // --8<-- end mobile-shell:pure
 initMobileShell();
 initMetricsWindow();
-loadLowPower();
+if (typeof panelOnScreen !== "function" || panelOnScreen("compose")) ensureLowPowerLoaded();
 wireLowPower();
 loadOverview();
 ensureTimeTicker();
 loadState();
-setInterval(loadOverview, 3000);
-setInterval(loadState, 3000);
-
+setInterval(() => { if (!document.hidden) loadOverview(); }, 10000);
+setInterval(() => { if (!document.hidden) loadState(); }, 10000);
 initSendProject();
 initSendPriority();
+initSendRefs();
 initPanelRefresh();
-
 // ---- Mobile drive-first shell (Option A) ---------------------------------
-// Four thumb-reach destinations (Home / Queue / Waiting / Send) under the
-// same mobile gate as before. Every control calls a real backend route; the
-// controls whose backend primitive does not exist (pause/resume of a run,
-// cancel/move-up of a queued message) are intentionally absent and named in
-// the Home screen's footnote. Escaping: every interpolated value passes
-// through msEsc before it reaches innerHTML.
+// Five thumb-reach destinations (Home / Queue / Info / Waiting / Send) under the same mobile gate as before. Info reuses the Following panel's run header (#run-progress), failure strip (#d-failure) and terminal (#transcript) plus its openRun events/SSE pipeline. Every control calls a real backend route (/api/runs/<id>/pause|resume, /api/messages/<id>/cancel); every interpolated value passes through msEsc before it reaches innerHTML.
 const MS_MQ = "(max-width: 900px), (pointer: coarse) and (max-width: 1024px)";
 const MS_THEME_KEY = "agents.mobile.drive.theme.v1";
 const MS_POLL_MS = 5000;
-
 // --8<-- mobile-drive:pure
 const MS_ICON = {
   home: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11.2 12 4l8.5 7.2"/><path d="M5.5 9.8V20h13V9.8"/><path d="M9.6 20v-5.4h4.8V20"/></svg>',
@@ -1682,6 +1686,7 @@ const MS_ICON = {
   retry: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.5h-4.5"/></svg>',
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12.5 9.5 17.5 19.5 6.5"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l11-11-4-4L4 16z"/><path d="m13 6 4 4"/></svg>',
   x: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>'
 };
 const MS_PRIORITIES = {
@@ -1690,13 +1695,21 @@ const MS_PRIORITIES = {
   2: { key: "high", label: "High", rank: 2 },
   3: { key: "urgent", label: "Urgent", rank: 3 }
 };
-
 function msEsc(value) {
   return String(value == null ? "" : value)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function msIcon(name) { return MS_ICON[name] || ""; }
+const MS_INFO_TABS = ["header", "terminal"];
+function msInfoTabOf(value) { return value === "terminal" ? "terminal" : "header"; }
+// Info run target: the followed run while active, else the newest active run, else the current (finished) run.
+function msInfoRunTarget(activeRows, currentId) {
+  const ids = (Array.isArray(activeRows) ? activeRows : [])
+    .map((r) => String(r && (r.id || r.run_id) || "")).filter(Boolean);
+  const cur = String(currentId || "");
+  return cur && ids.indexOf(cur) >= 0 ? cur : (ids.length ? ids[0] : cur);
+}
 function msInitials(agent) {
   const text = String(agent == null ? "" : agent).trim();
   return text ? text.slice(0, 2) : "?";
@@ -1739,8 +1752,7 @@ function msDeferredUntil(item) {
   const at = raw ? Date.parse(String(raw)) : NaN;
   return Number.isFinite(at) ? at : null;
 }
-// Projected claim order: ready rows by priority DESC then created_at ASC; held
-// (deferred) rows after them, soonest wake first. Stable on original index.
+// Projected claim order: ready rows by priority DESC then created_at ASC; held (deferred) rows after them, soonest wake first. Stable on original index.
 function msQueuedSort(items, nowMs) {
   const now = nowMs == null ? Date.now() : Number(nowMs);
   const rows = (Array.isArray(items) ? items : []).filter((m) => m && typeof m === "object");
@@ -1772,8 +1784,6 @@ function msQueuedSort(items, nowMs) {
 function msQueueQueued(queueRaw, nowMs) {
   const data = queueRaw && typeof queueRaw === "object" ? queueRaw : {};
   const agents = Array.isArray(data.agents) ? data.agents : [];
-  const deferSupported = data.defer === true
-    || !!(data.capabilities && data.capabilities.defer === true);
   const now = nowMs == null ? Date.now() : Number(nowMs);
   const out = [];
   agents.forEach((a) => {
@@ -1791,10 +1801,9 @@ function msQueueQueued(queueRaw, nowMs) {
         type: String(m.type || ""),
         priority: prio.key, priorityLabel: prio.label, rank: prio.rank,
         created_at: m.created_at || "",
-        deferrable: m.deferrable !== false,
-        deferSupported: deferSupported,
         deferred: m.deferred === true || (wake != null && wake > now),
-        deferred_until: m.deferred_until || null
+        deferred_until: m.deferred_until || null,
+        editable: m.editable === true
       });
     });
   });
@@ -1852,10 +1861,7 @@ function msOptionList(raw) {
   });
   return out;
 }
-// A needs_input item's questions/options come from the newest run that
-// reported a result. The live backend reports questions as plain strings (no
-// options); structured options are honoured when a run supplies them as
-// question objects `{text, options}` or `result.options`/`answer_options`.
+// A needs_input item's questions/options come from the newest run that reported a result. The live backend reports questions as plain strings (no options); structured options are honoured when a run supplies them as question objects `{text, options}` or `result.options`/`answer_options`.
 function msAnswerModel(detail, fallbackMessage) {
   const data = detail && typeof detail === "object" ? detail : {};
   const message = data.message && typeof data.message === "object" ? data.message : {};
@@ -1864,23 +1870,14 @@ function msAnswerModel(detail, fallbackMessage) {
   const runs = Array.isArray(data.runs) ? data.runs : [];
   let result = null;
   for (let i = runs.length - 1; i >= 0; i -= 1) {
-    if (runs[i] && runs[i].result && typeof runs[i].result === "object") {
-      result = runs[i].result;
-      break;
-    }
+    if (runs[i] && runs[i].result && typeof runs[i].result === "object") { result = runs[i].result; break; }
   }
   const res = result || {};
-  const shared = msOptionList(res.answer_options || res.options
-    || (merged.refs && merged.refs.answer_options));
-  const rawQuestions = Array.isArray(res.questions) ? res.questions
-    : (Array.isArray(merged.questions) ? merged.questions : []);
+  const shared = msOptionList(res.answer_options || res.options || (merged.refs && merged.refs.answer_options));
+  const rawQuestions = Array.isArray(res.questions) ? res.questions : (Array.isArray(merged.questions) ? merged.questions : []);
   const questions = [];
   rawQuestions.forEach((q) => {
-    if (typeof q === "string") {
-      const text = q.trim();
-      if (text) questions.push({ text: text, options: shared.slice() });
-      return;
-    }
+    if (typeof q === "string") { const text = q.trim(); if (text) questions.push({ text: text, options: shared.slice() }); return; }
     if (q && typeof q === "object") {
       const text = String(q.text != null ? q.text : (q.question != null ? q.question : (q.label != null ? q.label : ""))).trim();
       if (!text) return;
@@ -1890,61 +1887,101 @@ function msAnswerModel(detail, fallbackMessage) {
   });
   const body = String(merged.body == null ? "" : merged.body);
   const summary = typeof res.summary === "string" ? res.summary.trim() : "";
-  const context = summary && summary !== body.trim() ? msClip(summary, 320) : msClip(body, 240);
-  return {
-    id: String(merged.id || ""),
-    agent: String(merged.recipient || ""),
-    project: merged.project ? String(merged.project) : "",
-    subject: String(merged.subject || merged.id || "(no subject)"),
-    created_at: merged.created_at || "",
-    context: context,
-    questions: questions,
-    options: shared,
-    hasResult: !!result
-  };
+  const useSummary = !!(summary && summary !== body.trim());
+  const full = useSummary ? summary : body.trim();
+  const context = msClip(full, useSummary ? 320 : 240);
+  return { id: String(merged.id || ""), agent: String(merged.recipient || ""), project: merged.project ? String(merged.project) : "",
+    subject: String(merged.subject || merged.id || "(no subject)"), created_at: merged.created_at || "",
+    context: context, full: full, questions: questions, options: shared, hasResult: !!result };
 }
-function msNeedsRows(payload, detailsById) {
-  const rows = Array.isArray(payload && payload.messages) ? payload.messages
-    : (Array.isArray(payload) ? payload : []);
+function msStateRows(payload, detailsById, state) {
+  const rows = Array.isArray(payload && payload.messages) ? payload.messages : (Array.isArray(payload) ? payload : []);
   const details = detailsById && typeof detailsById === "object" ? detailsById : {};
-  return rows.filter((m) => m && m.state === "needs_input").map((m) => {
-    const id = String(m.id || "");
-    const model = msAnswerModel(details[id], m);
-    model.id = id;
-    if (!model.agent) model.agent = String(m.recipient || "");
-    if (!model.subject || model.subject === "(no subject)") {
-      model.subject = String(m.subject || m.id || "(no subject)");
-    }
-    if (!model.created_at) model.created_at = m.created_at || "";
-    return model;
+  return rows.filter((m) => m && m.state === state).map((m) => {
+    const id = String(m.id || ""); const model = msAnswerModel(details[id], m);
+    model.id = id; model.state = state; if (!model.agent) model.agent = String(m.recipient || "");
+    if (!model.subject || model.subject === "(no subject)") model.subject = String(m.subject || m.id || "(no subject)");
+    if (!model.created_at) model.created_at = m.created_at || ""; return model;
   });
 }
+function msNeedsRows(payload, detailsById) { return msStateRows(payload, detailsById, "needs_input"); }
+function msReviewRows(payload, detailsById) { return msStateRows(payload, detailsById, "user_review"); }
+function msWaitingRows(needs, reviews) {
+  const out = [], seen = {};
+  const add = (rows) => (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const id = row && typeof row === "object" ? String(row.id || "") : "";
+    if (id && !seen[id]) { seen[id] = true; out.push(row); }
+  });
+  add(needs); add(reviews); return out;
+}
+function msWaitingCount(counts) {
+  const c = counts && typeof counts === "object" ? counts : {};
+  return c.waiting != null ? Number(c.waiting) || 0 : (Number(c.needs) || 0) + (Number(c.review) || 0);
+}
+function msReviewIds(rows) {
+  const seen = {}, out = [];
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const id = row && row.state === "user_review" ? String(row.id || "") : "";
+    if (id && !seen[id]) { seen[id] = true; out.push(id); }
+  });
+  return out;
+}
+function msAnswerRows(payload) {
+  const rows = Array.isArray(payload && payload.messages) ? payload.messages : (Array.isArray(payload) ? payload : []);
+  return rows.filter((m) => m && m.state === "user_answer").map((m) => {
+    const raw = m.answer, a = typeof raw === "string" ? { body: raw, format: "markdown" } : (raw && typeof raw === "object" ? raw : null);
+    if (!a) return null;
+    const points = (Array.isArray(a.key_points) ? a.key_points : []).map((p) => String(p == null ? "" : p).trim()).filter(Boolean).slice(0, 10);
+    return { id: String(m.id || ""), kind: "answer", subject: String(m.subject || m.id || "(no subject)"),
+      agent: String(m.recipient || m.agent || ""), project: m.project ? String(m.project) : "",
+      created_at: m.created_at || "", context: String(m.body == null ? "" : m.body).trim(),
+      answer: { body: String(a.body == null ? "" : a.body), format: String(a.format || "markdown").trim().toLowerCase() === "text" ? "text" : "markdown", key_points: points } };
+  }).filter(Boolean);
+}
+// Escaped safe markdown subset for a dedicated answer; raw HTML never survives.
+function msAnswerFormatHTML(answer) {
+  const a = answer && typeof answer === "object" ? answer : {}, body = String(a.body == null ? "" : a.body);
+  if (!body.trim()) return "";
+  if (String(a.format || "markdown").trim().toLowerCase() === "text") return '<div class="ms-answer-body ms-answer-text">' + msEsc(body).replace(/\n/g, "<br>") + '</div>';
+  const out = msEsc(body).replace(/^#{1,3} (.*)$/gm, "<strong>$1</strong>").replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/^\s*[-*] (.*)$/gm, "• $1").replace(/^\s*(\d+)[.)] (.*)$/gm, "$1. $2").replace(/\n/g, "<br>");
+  return '<div class="ms-answer-body">' + out + '</div>';
+}
+function msAnswerCardHTML(row) {
+  const w = row || {}, id = msEsc(w.id), answer = w.answer || {}, points = Array.isArray(answer.key_points) ? answer.key_points : [];
+  return '<article class="ms-card ms-wait-card ms-answer-card" data-answer-card="' + id + '">'
+    + '<div class="ms-card-top"><span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
+    + msEsc(msInitials(w.agent)) + '</span>' + msEsc(w.agent) + '</span>'
+    + (w.project ? '<span class="ms-tag">' + msEsc(w.project) + '</span>' : '')
+    + '<span class="ms-wait-age">' + msEsc(msAgo(w.created_at)) + '</span></div>'
+    + '<h3 class="ms-card-title">' + msEsc(w.subject) + '</h3>'
+    + (w.context ? '<p class="ms-card-context">' + msEsc(msClip(w.context, 400)) + '</p>' : '')
+    + '<div class="ms-answer-wrap">' + msAnswerFormatHTML(answer) + '</div>'
+    + (points.length ? '<ul class="ms-answer-points">' + points.map((p) => '<li>' + msEsc(p) + '</li>').join("") + '</ul>' : '')
+    + '<div class="ms-wait-foot"><button type="button" class="ms-btn ms-btn-primary ms-answer-done"'
+    + ' data-ms-act="ack-answer" data-ms-id="' + id + '" aria-label="Mark ' + id + ' answer read">'
+    + msIcon("check") + 'Done</button></div></article>';
+}
 function msProjectSlugs(raw) {
-  const rows = Array.isArray(raw) ? raw
-    : (raw && Array.isArray(raw.projects) ? raw.projects : []);
+  const rows = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.projects) ? raw.projects : []);
   const out = [];
   rows.forEach((p) => {
-    const slug = typeof p === "string" ? p.trim()
-      : (p && typeof p.slug === "string" ? p.slug.trim() : "");
+    const slug = typeof p === "string" ? p.trim() : (p && typeof p.slug === "string" ? p.slug.trim() : "");
     if (slug && out.indexOf(slug) < 0) out.push(slug);
   });
   return out.sort();
 }
 function msProjectOptionsHTML(slugs, selected) {
-  const list = Array.isArray(slugs) ? slugs : [];
-  const pick = list.indexOf(selected) >= 0 ? selected : "";
+  const list = Array.isArray(slugs) ? slugs : [], pick = list.indexOf(selected) >= 0 ? selected : "";
   const options = ['<option value="">No project</option>'];
   list.forEach((slug) => {
-    options.push('<option value="' + msEsc(slug) + '"'
-      + (slug === pick ? " selected" : "") + '>' + msEsc(slug) + '</option>');
+    options.push('<option value="' + msEsc(slug) + '"' + (slug === pick ? " selected" : "") + '>' + msEsc(slug) + '</option>');
   });
   return options.join("");
 }
-// Per-agent task counts for the Queue summary: running, queued and failed
-// rows from the live view, plain text rather than badges.
+// Per-agent task counts for the Queue summary: running, queued and failed rows from the live view, plain text rather than badges.
 function msAgentTaskCounts(view) {
-  const v = view && typeof view === "object" ? view : {};
-  const counts = {};
+  const v = view && typeof view === "object" ? view : {}, counts = {};
   const add = (rows) => {
     (Array.isArray(rows) ? rows : []).forEach((row) => {
       const agent = String(row && row.agent != null ? row.agent : "").trim();
@@ -1952,9 +1989,7 @@ function msAgentTaskCounts(view) {
       counts[agent] = (counts[agent] || 0) + 1;
     });
   };
-  add(v.running);
-  add(v.queued);
-  add(v.failed);
+  add(v.running); add(v.queued); add(v.failed);
   return Object.keys(counts).map((agent) => ({ agent: agent, count: counts[agent] }))
     .sort((a, b) => b.count - a.count || a.agent.localeCompare(b.agent));
 }
@@ -1966,9 +2001,7 @@ function msAgentSummaryHTML(view) {
       + msEsc(r.agent) + ': ' + msEsc(r.count) + '</span>').join("")
     + '</div>';
 }
-// One task box becomes the real /api/messages payload: first line is the
-// subject, the remaining lines are the body. Validation is client-side only
-// for the empty cases the server would reject anyway.
+// One task box becomes the real /api/messages payload: first line is the subject, the remaining lines are the body. Validation is client-side only for the empty cases the server would reject anyway.
 function msSendBody(input) {
   const raw = input && typeof input === "object" ? input : {};
   const task = String(raw.task == null ? "" : raw.task).replace(/\r\n/g, "\n").trim();
@@ -1977,16 +2010,9 @@ function msSendBody(input) {
   if (!subject) return { ok: false, error: "Add a task before sending." };
   const to = String(raw.to == null ? "" : raw.to).trim();
   if (!to) return { ok: false, error: "Pick an agent to send to." };
-  const priority = ["normal", "high", "urgent"].indexOf(String(raw.priority || "").trim()) >= 0
-    ? String(raw.priority).trim() : "normal";
+  const priority = ["low", "normal", "high", "urgent"].indexOf(String(raw.priority || "").trim()) >= 0 ? String(raw.priority).trim() : "normal";
   const project = String(raw.project == null ? "" : raw.project).trim().slice(0, 64);
-  return {
-    ok: true,
-    body: {
-      to: to, type: "task", priority: priority, project: project,
-      subject: subject, body: lines.join("\n").trim()
-    }
-  };
+  return { ok: true, body: { to: to, type: "task", priority: priority, project: project, subject: subject, body: lines.join("\n").trim() } };
 }
 function msLimitInt(value) {
   const n = Number(value);
@@ -1995,113 +2021,82 @@ function msLimitInt(value) {
 function msLimitModel(payload) {
   const data = payload && typeof payload === "object" ? payload : {};
   const cost = data.cost && typeof data.cost === "object" ? data.cost : {};
-  const raw = data.low_power && typeof data.low_power === "object" ? data.low_power
-    : (cost.low_power && typeof cost.low_power === "object" ? cost.low_power : null);
-  if (!raw || raw.enabled !== true) {
-    return { supported: false, enabled: false, agents: 0, maxAgents: null,
-             cap: null, engaged: false };
-  }
+  const raw = data.low_power && typeof data.low_power === "object" ? data.low_power : (cost.low_power && typeof cost.low_power === "object" ? cost.low_power : null);
+  if (!raw || raw.enabled !== true) return { supported: false, enabled: false, agents: 0, maxAgents: null, cap: null, engaged: false };
   const maxRaw = msLimitInt(raw.max_agents != null ? raw.max_agents : raw.normal_cap);
-  if (maxRaw == null || maxRaw < 0) {
-    return { supported: false, enabled: false, agents: 0, maxAgents: null,
-             cap: null, engaged: false };
-  }
-  const agentsRaw = msLimitInt(
-    raw.agents != null ? raw.agents : (raw.cap != null ? raw.cap : maxRaw));
-  const agents = agentsRaw == null ? maxRaw
-    : Math.max(0, Math.min(maxRaw, agentsRaw));
-  return {
-    supported: true,
-    enabled: true,
-    agents: agents,
-    maxAgents: maxRaw,
-    cap: agents,
-    engaged: typeof raw.engaged === "boolean" ? raw.engaged : agents < maxRaw
-  };
+  if (maxRaw == null || maxRaw < 0) return { supported: false, enabled: false, agents: 0, maxAgents: null, cap: null, engaged: false };
+  const agentsRaw = msLimitInt(raw.agents != null ? raw.agents : (raw.cap != null ? raw.cap : maxRaw));
+  const agents = agentsRaw == null ? maxRaw : Math.max(0, Math.min(maxRaw, agentsRaw));
+  return { supported: true, enabled: true, agents: agents, maxAgents: maxRaw, cap: agents,
+    engaged: typeof raw.engaged === "boolean" ? raw.engaged : agents < maxRaw };
 }
 function msLimitText(limit) {
   if (!limit || !limit.supported) return "";
-  const text = limit.agents + " of " + limit.maxAgents + " agents active";
+  const text = limit.agents + " of " + limit.maxAgents;
   return limit.agents === 0 ? text + " · off" : text;
 }
-// One merged view from the real endpoints: /api/overview (active runs, agent
-// roles, supervisor), /api/queue?limit=100 (queued items, capacity, totals),
-// /api/messages?state=needs_input and state=dead,failed, /api/metrics?days=1
-// (manual cap status), /api/state (restart pending).
+// One merged view from the real endpoints: /api/overview (active runs, agent roles, supervisor), /api/queue?limit=100 (queued items, capacity, totals), /api/messages?state=needs_input and state=dead,failed, /api/metrics?days=1 (manual cap status), /api/state (restart pending).
 function msBuildView(raw, nowMs) {
   const d = raw && typeof raw === "object" ? raw : {};
   const overview = d.overview && typeof d.overview === "object" ? d.overview : {};
   const queue = d.queue && typeof d.queue === "object" ? d.queue : {};
-  const active = (Array.isArray(overview.active) ? overview.active : []).map((r) => ({
-    id: String(r.run_id || r.id || ""),
-    agent: String(r.agent || ""),
-    message_id: String(r.message_id || ""),
-    subject: String(r.subject || "(no subject)"),
-    started_at: r.started_at || "",
-    heartbeat_at: r.heartbeat_at || "",
-    stale: !!(overview.stale_after && r.heartbeat_at
-      && String(r.heartbeat_at) < String(overview.stale_after))
-  }));
+  const active = (Array.isArray(overview.active) ? overview.active : []).map((r) => {
+    const paused = r.paused === true || r.status === "paused";
+    return { id: String(r.run_id || r.id || ""), agent: String(r.agent || ""), message_id: String(r.message_id || ""),
+      subject: String(r.subject || "(no subject)"), started_at: r.started_at || "", heartbeat_at: r.heartbeat_at || "",
+      status: String(r.status || (paused ? "paused" : "running")), paused: paused, pausing: r.pausing === true,
+      paused_at: r.paused_at || "", resumable: r.resumable === true || paused,
+      stale: !paused && !!(overview.stale_after && r.heartbeat_at && String(r.heartbeat_at) < String(overview.stale_after)) };
+  });
   const failed = msFailedRows(d.failed);
   const needs = msNeedsRows(d.needs, d.details || {});
+  const reviews = msReviewRows(d.reviews, d.details || {});
+  const answers = msAnswerRows(d.answers);
   const queued = msQueueQueued(queue, nowMs);
   const totals = msQueueTotals(queue);
   const limit = msLimitModel(d.metrics);
   const agents = (Array.isArray(overview.agents) ? overview.agents : [])
-    .map((a) => ({ name: String(a && a.name || ""), role: String(a && a.role || "") }))
-    .filter((a) => a.name);
-  const capacity = Math.max(0, Number(queue.capacity) || 0)
-    || (limit.maxAgents != null ? Number(limit.maxAgents) : 0);
-  const failedTotal = Math.max(failed.length,
-    Number(d.failed && d.failed.total) || 0, totals.dead);
-  const needsTotal = Math.max(needs.length,
-    Number(d.needs && d.needs.total) || 0, totals.needs);
-  const restartRaw = d.state && d.state.restart_pending && d.state.restart_pending.queued
-    ? d.state.restart_pending : null;
+    .map((a) => ({ name: String(a && a.name || ""), role: String(a && a.role || "") })).filter((a) => a.name);
+  const capacity = Math.max(0, Number(queue.capacity) || 0) || (limit.maxAgents != null ? Number(limit.maxAgents) : 0);
+  const failedTotal = Math.max(failed.length, Number(d.failed && d.failed.total) || 0, totals.dead);
+  const needsTotal = Math.max(needs.length, Number(d.needs && d.needs.total) || 0, totals.needs)
+    + Math.max(answers.length, Number(d.answers && d.answers.total) || 0);
+  const reviewTotal = Math.max(reviews.length, Number(d.reviews && d.reviews.total) || 0, totals.review);
+  const restartRaw = d.state && d.state.restart_pending && d.state.restart_pending.queued ? d.state.restart_pending : null;
   return {
     ts: String(overview.ts || queue.ts || d.ts || ""),
-    supervisorPid: overview.supervisor && overview.supervisor.pid != null
-      ? overview.supervisor.pid : null,
-    restart: restartRaw ? {
-      queued: true,
-      reason: String(restartRaw.reason || ""),
-      target: String(restartRaw.target || "")
-    } : null,
-    running: active,
-    failed: failed,
-    needs: needs,
-    queued: queued,
-    totals: totals,
-    counts: {
-      running: active.length,
-      queued: totals.queued,
-      failed: failedTotal,
-      needs: needsTotal,
-      review: totals.review
-    },
-    capacity: capacity,
-    limit: limit,
-    agents: agents,
-    error: ""
+    supervisorPid: overview.supervisor && overview.supervisor.pid != null ? overview.supervisor.pid : null,
+    restart: restartRaw ? { queued: true, reason: String(restartRaw.reason || ""), target: String(restartRaw.target || "") } : null,
+    running: active, failed: failed, needs: needs.concat(answers), answers: answers, reviews: reviews,
+    waiting: msWaitingRows(needs.concat(answers), reviews), queued: queued, totals: totals,
+    counts: { running: active.length, queued: totals.queued, failed: failedTotal, needs: needsTotal,
+      review: reviewTotal, waiting: needsTotal + reviewTotal },
+    capacity: capacity, limit: limit, agents: agents, error: ""
   };
+}
+function msPauseResumeBtnHTML(run, paused) {
+  const label = paused ? "Resume run" : (run.pausing ? "Pausing…" : "Pause run");
+  return '<button type="button" class="ms-card-ctl ' + (paused ? "ms-card-play" : "ms-card-pause") + '" data-ms-act="' + (paused ? "resume-run" : "pause-run") + '" data-ms-id="' + msEsc(run.id) + '" aria-label="' + msEsc(label) + '" title="' + msEsc(label) + '"' + (!paused && run.pausing ? " disabled" : "") + '>' + msIcon(paused ? "play" : "pause") + '</button>';
 }
 function msRunCardHTML(run) {
   const r = run || {};
-  const state = r.stale ? "stale" : "running";
+  const paused = r.paused === true || r.status === "paused";
+  const state = paused ? "paused" : (r.stale ? "stale" : "running");
   const age = msAgo(r.started_at);
+  const chip = paused ? "Paused" : (r.pausing ? "Pausing…" : (r.stale ? "Stale" : "Running"));
   return '<article class="ms-card ms-run-card ' + state + '">'
-    + '<div class="ms-card-top">'
+    + '<div class="ms-card-head"><div class="ms-card-top">'
     + '<span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
     + msEsc(msInitials(r.agent)) + '</span>' + msEsc(r.agent) + '</span>'
-    + '<span class="ms-state-chip ' + state + '">' + (r.stale ? "Stale" : "Running") + '</span>'
+    + '<span class="ms-state-chip ' + state + '">' + chip + '</span>'
+    + '</div>'
+    + (r.id ? '<div class="ms-card-controls">' + msPauseResumeBtnHTML(r, paused)
+      + '<button type="button" class="ms-card-x" data-ms-act="cancel-run" data-ms-id="'
+      + msEsc(r.id) + '" aria-label="Cancel run" title="Cancel run">'
+      + msIcon("x") + '</button></div>' : '')
     + '</div>'
     + '<h3 class="ms-card-title">' + msEsc(r.subject) + '</h3>'
-    + '<div class="ms-card-meta"><span class="ms-dim">'
-    + msEsc(age ? "Started " + age : (r.started_at ? "Started " + msClock(r.started_at) : ""))
-    + '</span></div>'
-    + (r.id ? '<div class="ms-card-actions">'
-      + '<button type="button" class="ms-btn ms-btn-danger-outline" data-ms-act="cancel-run" data-ms-id="'
-      + msEsc(r.id) + '">' + msIcon("x") + 'Cancel run</button></div>' : '')
+    + '<div class="ms-card-meta"><span class="ms-dim">' + msEsc(paused ? (r.paused_at ? "Paused " + msClock(r.paused_at) : "Paused") : (age ? "Started " + age : (r.started_at ? "Started " + msClock(r.started_at) : ""))) + '</span></div>'
     + '</article>';
 }
 function msFailedCardHTML(item) {
@@ -2133,15 +2128,15 @@ function msQueuedCardHTML(item, index) {
     : (q.rank < 1 ? '<span class="ms-badge low">Low</span>' : '');
   const fresh = q.fresh ? '<span class="ms-badge accent">New</span>' : '';
   const deferred = q.deferred ? '<span class="ms-badge deferred">Deferred</span>' : '';
-  let action = '';
-  if (q.deferSupported && q.deferrable && q.id) {
-    action = q.deferred
-      ? '<button type="button" class="ms-btn" data-ms-act="defer" data-ms-id="' + msEsc(q.id)
-        + '" data-ms-value="0">' + msIcon("play") + 'Clear defer</button>'
-      : '<button type="button" class="ms-btn" data-ms-act="defer" data-ms-id="' + msEsc(q.id)
-        + '" data-ms-value="1">' + msIcon("pause") + 'Defer</button>';
-  }
+  const cancel = q.id && (q.state == null || q.state === "queued")
+    ? '<div class="ms-card-controls"><button type="button" class="ms-card-x" data-ms-act="cancel-queued" data-ms-id="' + msEsc(q.id) + '" aria-label="Cancel queued task" title="Cancel queued task">' + msIcon("x") + '</button></div>' : '';
+  const edit = (q.editable === true && q.id)
+    ? '<div class="ms-card-actions"><button type="button" class="ms-btn"'
+      + ' data-ms-act="edit-msg" data-ms-id="' + msEsc(q.id) + '">'
+      + msIcon("edit") + 'View / edit</button></div>'
+    : '';
   return '<article class="ms-card ms-queued-card' + (q.fresh ? " fresh" : "") + '">'
+    + '<div class="ms-card-head">'
     + '<div class="ms-card-top">'
     + '<span class="ms-pos" aria-label="Queue position ' + msEsc(index + 1) + '">' + msEsc(index + 1) + '</span>'
     + '<span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
@@ -2149,81 +2144,69 @@ function msQueuedCardHTML(item, index) {
     + (q.project ? '<span class="ms-tag">' + msEsc(q.project) + '</span>' : '')
     + prio + deferred + fresh
     + '</div>'
+    + cancel
+    + '</div>'
     + '<h3 class="ms-card-title">' + msEsc(q.subject) + '</h3>'
     + (q.deferred_until ? '<div class="ms-card-meta"><span class="ms-dim">Held until '
       + msEsc(msClock(q.deferred_until) || q.deferred_until) + '</span></div>' : '')
-    + (action ? '<div class="ms-card-actions">' + action + '</div>' : '')
+    + edit
     + '</article>';
 }
 function msHomeHTML(view) {
   const v = view && typeof view === "object" ? view : {};
   const counts = v.counts || {};
+  const waitingRows = Array.isArray(v.waiting) ? v.waiting : (Array.isArray(v.needs) ? v.needs : []);
+  const waitingCount = msWaitingCount(counts);
   const limit = v.limit || { supported: false };
   const cap = Math.max(0, Number(v.capacity) || 0);
   const busy = Math.min(Number(counts.running) || 0, cap);
   const healthy = v.supervisorPid != null;
-  const slots = [];
-  for (let i = 0; i < Math.min(8, cap); i += 1) {
-    slots.push('<span class="ms-slot' + (i < busy ? " on" : "") + '"></span>');
-  }
+  const slots = Array.from({ length: Math.min(8, cap) }, (_, i) =>
+    '<span class="ms-slot' + (i < busy ? " on" : "") + '"></span>').join("");
   let html = '<div class="ms-status-card" role="region" aria-label="Supervisor status">'
-    + '<div class="ms-status-top">'
-    + '<span class="ms-status-health"><span class="ms-dot '
+    + '<div class="ms-status-top"><span class="ms-status-health"><span class="ms-dot '
     + (v.error ? "bad" : (healthy ? "ok" : "warn")) + '"></span>'
     + (v.error ? "Supervisor unreachable" : (healthy ? "Supervisor healthy" : "Supervisor idle"))
-    + '</span>'
-    + '<span class="ms-tag">'
-    + msEsc(limit.supported ? msLimitText(limit) : "Cap " + cap)
+    + '</span><span class="ms-tag">' + msEsc(limit.supported ? msLimitText(limit) : "Cap " + cap)
     + '</span></div>'
     + '<div class="ms-status-counts"><strong>' + msEsc(counts.running || 0) + '</strong> running'
     + ' · <strong>' + msEsc(counts.queued || 0) + '</strong> queued'
     + ((counts.failed || 0) ? ' · <strong class="ms-bad">' + msEsc(counts.failed) + '</strong> failed' : '')
-    + ((counts.needs || 0) ? ' · <strong class="ms-warn-text">' + msEsc(counts.needs) + '</strong> waiting' : '')
+    + (waitingCount ? ' · <strong class="ms-warn-text">' + msEsc(waitingCount) + '</strong> waiting' : '')
     + '</div>'
-    + (cap ? '<div class="ms-meter" role="img" aria-label="'
-      + msEsc(busy + " of " + cap + " worker slots busy") + '">' + slots.join("") + '</div>'
-      + '<div class="ms-status-sub ms-dim">' + msEsc(busy + " of " + cap + " worker slots busy") + '</div>'
-      : '')
+    + (cap ? '<div class="ms-meter" role="img" aria-label="' + msEsc(busy + " of " + cap + " worker slots busy")
+      + '">' + slots + '</div><div class="ms-status-sub ms-dim">' + msEsc(busy + " of " + cap + " worker slots busy") + '</div>' : '')
     + (v.restart ? '<div class="ms-status-sub ms-warn-text">Restart queued'
       + (v.restart.reason ? ': ' + msEsc(v.restart.reason) : '') + '</div>' : '')
     + (v.error ? '<div class="ms-card-actions"><button type="button" class="ms-btn" data-ms-act="refresh">Retry</button></div>' : '')
     + '</div>';
-
-  const needs = Array.isArray(v.needs) ? v.needs : [];
-  if (needs.length) {
-    const first = needs[0];
+  const hasWaiting = waitingCount > 0 || waitingRows.length > 0;
+  if (hasWaiting) {
+    const first = waitingRows[0] || null;
+    const sub = first ? first.agent + ": " + first.subject : "Open Waiting to review";
+    const go = first ? (first.state === "user_review" ? "Review" : "Answer") : "Open";
     html += '<button type="button" class="ms-needs-banner" data-ms-act="nav" data-ms-value="waiting">'
       + '<span class="ms-nb-icon" aria-hidden="true">!</span>'
-      + '<span class="ms-nb-text"><strong>' + msEsc((counts.needs || needs.length) + " waiting on you") + '</strong>'
-      + '<span class="ms-nb-sub">' + msEsc(first.agent + ": " + first.subject) + '</span></span>'
-      + '<span class="ms-nb-go">Answer</span></button>';
+      + '<span class="ms-nb-text"><strong>' + msEsc((waitingCount || waitingRows.length) + " waiting on you") + '</strong>'
+      + '<span class="ms-nb-sub" title="' + msEsc(sub) + '">' + msEsc(sub) + '</span></span>'
+      + '<span class="ms-nb-go">' + go + '</span></button>';
   } else {
-    html += '<div class="ms-quiet-row"><span class="ms-dot ok"></span>'
-      + '<span>Nothing waiting on you right now.</span></div>';
+    html += '<div class="ms-quiet-row"><span class="ms-dot ok"></span><span>Nothing waiting on you right now.</span></div>';
   }
-
-  html += '<div class="ms-section"><div class="ms-section-head"><h2>Quick actions</h2></div>'
-    + '<div class="ms-quick-grid">';
+  html += '<div class="ms-section"><div class="ms-section-head"><h2>Quick actions</h2></div><div class="ms-quick-grid">';
   if (limit.supported) {
-    html += '<button type="button" class="ms-quick' + (limit.engaged ? " on" : "")
-      + '" data-ms-act="limit-open">' + msIcon("lowPower")
-      + '<span>Active Agents<span class="ms-q-sub">' + msEsc(msLimitText(limit))
-      + '</span></span></button>';
+    html += '<button type="button" class="ms-quick' + (limit.engaged ? " on" : "") + '" data-ms-act="limit-open">'
+      + msIcon("lowPower") + '<span>Active Agents<span class="ms-q-sub">' + msEsc(msLimitText(limit)) + '</span></span></button>';
   }
-  html += '<button type="button" class="ms-quick' + (needs.length ? " on" : "")
-    + '" data-ms-act="nav" data-ms-value="waiting">' + msIcon("waiting")
-    + '<span>Review waiting<span class="ms-q-sub">'
-    + msEsc(needs.length ? needs.length + " to answer" : "None waiting") + '</span></span></button>'
+  html += '<button type="button" class="ms-quick' + (hasWaiting ? " on" : "") + '" data-ms-act="nav" data-ms-value="waiting">'
+    + msIcon("waiting") + '<span>Review waiting<span class="ms-q-sub">'
+    + msEsc(hasWaiting ? (waitingCount || waitingRows.length) + " waiting" : "None waiting") + '</span></span></button>'
     + '<button type="button" class="ms-quick" data-ms-act="nav" data-ms-value="send">'
-    + msIcon("plus") + '<span>Send work<span class="ms-q-sub">New task</span></span></button>'
-    + '</div></div>';
-
+    + msIcon("plus") + '<span>Interact<span class="ms-q-sub">New task</span></span></button></div></div>';
   const runs = Array.isArray(v.running) ? v.running : [];
   html += '<div class="ms-section"><div class="ms-section-head"><h2>Running now</h2>'
     + '<button type="button" class="ms-link" data-ms-act="nav" data-ms-value="queue">Open queue</button></div>'
-    + (runs.length ? runs.map(msRunCardHTML).join("")
-      : '<div class="ms-empty-row">No runs in progress.</div>') + '</div>';
-
+    + (runs.length ? runs.map(msRunCardHTML).join("") : '<div class="ms-empty-row">No runs in progress.</div>') + '</div>';
   const failed = Array.isArray(v.failed) ? v.failed : [];
   if (failed.length) {
     html += '<div class="ms-section"><div class="ms-section-head"><h2>Needs attention</h2></div>'
@@ -2238,26 +2221,53 @@ function msHomeHTML(view) {
         '<div class="ms-upnext-row"><span class="ms-pos" aria-hidden="true">' + (i + 1) + '</span>'
         + '<span class="ms-upnext-main"><span class="ms-upnext-agent">'
         + msEsc(item.agent + (item.project ? " · " + item.project : "")) + '</span>'
-        + '<span class="ms-upnext-title">' + msEsc(item.subject) + '</span></span></div>').join("")
+        + '<span class="ms-upnext-title" title="' + msEsc(item.subject) + '">' + msEsc(item.subject) + '</span></span></div>').join("")
       + '</div></div>';
   }
-  html += '<p class="ms-home-foot">Logs, history and detail panels stay on the full desktop panel. '
-    + 'Pause and resume of a running task need a backend endpoint that does not exist yet.</p>';
   return html;
+}
+const MS_QCOUNT_ICON = { review: "◆", warn: "⚠", bad: "✕" };
+const MS_QCOUNT_LABEL = { queued: "queued", running: "running", review: "review",
+  warn: "needs input", bad: "dead" };
+function msQCountHTML(cls, n) {
+  const count = Number(n) || 0;
+  const label = MS_QCOUNT_LABEL[cls] || cls;
+  const text = count + " " + label;
+  const icon = MS_QCOUNT_ICON[cls]
+    ? '<span class="ms-qcount-icon" aria-hidden="true">' + MS_QCOUNT_ICON[cls] + '</span>'
+    : '';
+  return '<span class="ms-qcount ' + cls + '" title="' + msEsc(text)
+    + '" aria-label="' + msEsc(text) + '">' + icon
+    + '<span class="ms-qcount-n">' + msEsc(count) + '</span>'
+    + '<span class="ms-qcount-label">' + msEsc(label) + '</span></span>';
+}
+function msQueueStatsHTML(view) {
+  const v = view && typeof view === "object" ? view : {};
+  const totals = v.totals && typeof v.totals === "object" ? v.totals : {};
+  const counts = v.counts && typeof v.counts === "object" ? v.counts : {};
+  const pick = (key, fallback) => {
+    if (totals[key] != null) return Number(totals[key]) || 0;
+    return Number(counts[fallback || key]) || 0;
+  };
+  const queued = pick("queued");
+  const running = pick("running");
+  const review = pick("review");
+  const needs = pick("needs");
+  const dead = pick("dead");
+  let html = '<div class="ms-stat-row" role="group" aria-label="Queue totals">'
+    + msQCountHTML("queued", queued);
+  if (running) html += msQCountHTML("running", running);
+  if (review) html += msQCountHTML("review", review);
+  if (needs) html += msQCountHTML("warn", needs);
+  if (dead) html += msQCountHTML("bad", dead);
+  return html + '</div>';
 }
 function msQueueHTML(view) {
   const v = view && typeof view === "object" ? view : {};
-  const counts = v.counts || {};
   const running = Array.isArray(v.running) ? v.running : [];
   const failed = Array.isArray(v.failed) ? v.failed : [];
   const queued = Array.isArray(v.queued) ? v.queued : [];
-  let html = '<div class="ms-stat-row">'
-    + '<span class="ms-stat"><strong>' + msEsc(counts.running || 0) + '</strong> running</span>'
-    + '<span class="ms-stat"><strong>' + msEsc(counts.queued || 0) + '</strong> queued</span>'
-    + ((counts.failed || 0) ? '<span class="ms-stat"><strong class="ms-bad">'
-      + msEsc(counts.failed) + '</strong> failed</span>' : '')
-    + '</div>'
-    + msAgentSummaryHTML(v);
+  let html = msQueueStatsHTML(v) + msAgentSummaryHTML(v);
   if (running.length) {
     html += '<div class="ms-section"><div class="ms-section-head"><h2>Running</h2></div>'
       + running.map(msRunCardHTML).join("") + '</div>';
@@ -2274,24 +2284,78 @@ function msQueueHTML(view) {
     html += '<div class="ms-empty-state"><span class="ms-empty-icon">' + msIcon("check") + '</span>'
       + '<h2>Queue is empty</h2><p>Nothing running, queued or failed.</p>'
       + '<button type="button" class="ms-btn ms-btn-primary" data-ms-act="nav" data-ms-value="send">'
-      + msIcon("plus") + 'Send work</button></div>';
+      + msIcon("plus") + 'Interact</button></div>';
   }
   return html;
+}
+function msReviewCardHTML(row) {
+  const w = row || {}, id = msEsc(w.id);
+  const preview = w.context ? String(w.context) : "";
+  const full = typeof w.full === "string" ? w.full : "";
+  const expandable = !!(preview && full && full !== preview);
+  let body = "";
+  if (expandable) {
+    body = '<p class="ms-card-context ms-review-preview" id="ms-review-preview-' + id + '">' + msEsc(preview) + '</p>'
+      + '<p class="ms-card-context ms-review-full" id="ms-review-full-' + id + '" hidden>' + msEsc(full) + '</p>'
+      + '<button type="button" class="ms-btn ms-review-expand" id="ms-review-toggle-' + id
+      + '" data-ms-act="toggle-review" data-ms-id="' + id
+      + '" aria-expanded="false" aria-controls="ms-review-full-' + id + '">Show full message</button>';
+  } else if (preview) {
+    body = '<p class="ms-card-context">' + msEsc(preview) + '</p>';
+  }
+  return '<article class="ms-card ms-review-card" data-review-card="' + id + '">'
+    + '<div class="ms-card-top"><span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
+    + msEsc(msInitials(w.agent)) + '</span>' + msEsc(w.agent) + '</span>'
+    + (w.project ? '<span class="ms-tag">' + msEsc(w.project) + '</span>' : '')
+    + '<span class="ms-state-chip review">Review</span><span class="ms-wait-age">'
+    + msEsc(msAgo(w.created_at)) + '</span></div>'
+    + '<h3 class="ms-card-title">' + msEsc(w.subject) + '</h3>'
+    + body
+    + '<div class="ms-review-actions"><button type="button" class="ms-btn ms-review-done" data-ms-act="ack-review" data-ms-id="'
+    + id + '" aria-label="Mark ' + id + ' reviewed" title="Acknowledge this review; no reply needed">'
+    + msIcon("check") + 'Done</button></div></article>';
+}
+function msToggleReview(id, btn) {
+  const mid = String(id || "");
+  if (!mid) return false;
+  const preview = document.getElementById("ms-review-preview-" + mid);
+  const full = document.getElementById("ms-review-full-" + mid);
+  const button = btn || document.getElementById("ms-review-toggle-" + mid);
+  const expand = !button || button.getAttribute("aria-expanded") !== "true";
+  if (preview) preview.hidden = expand;
+  if (full) full.hidden = !expand;
+  if (button) {
+    button.setAttribute("aria-expanded", expand ? "true" : "false");
+    button.textContent = expand ? "Show less" : "Show full message";
+  }
+  return expand;
 }
 function msWaitingHTML(rows) {
   const list = Array.isArray(rows) ? rows : [];
   if (!list.length) {
     return '<div class="ms-empty-state"><span class="ms-empty-icon">' + msIcon("check") + '</span>'
       + '<h2>You’re all caught up</h2>'
-      + '<p>No questions are waiting on you. New ones appear here and on Home.</p>'
+      + '<p>No questions or reviews are waiting on you. New ones appear here and on Home.</p>'
       + '<button type="button" class="ms-btn" data-ms-act="nav" data-ms-value="home">Back to Home</button></div>';
   }
-  return list.map((row) => {
+  const answers = list.filter((r) => r && r.kind === "answer");
+  const reviews = list.filter((row) => row && row.state === "user_review").length;
+  const questionTotal = list.length - reviews - answers.length;
+  const bits = (questionTotal ? questionTotal + (questionTotal === 1 ? " question" : " questions") : "")
+    + (questionTotal && reviews ? " · " : "") + (reviews ? reviews + (reviews === 1 ? " review" : " reviews") : "")
+    + ((questionTotal || reviews) && answers.length ? " · " : "")
+    + (answers.length ? answers.length + (answers.length === 1 ? " answer waiting" : " answers waiting") : "");
+  const tools = '<div class="ms-wait-tools"><span class="ms-wait-summary">' + msEsc(bits) + '</span>'
+    + (answers.length > 1 ? '<button type="button" class="ms-btn" data-ms-act="clear-answers">Clear answers</button>' : '')
+    + (reviews ? '<button type="button" class="ms-btn ms-review-clear" data-ms-act="clear-reviews" aria-label="Clear '
+      + reviews + (reviews === 1 ? " review" : " reviews") + '" title="Acknowledge all ' + reviews + ' review rows">Clear reviews</button>' : '')
+    + '</div>';
+  return tools + list.map((row) => {
     const w = row || {};
-    const id = msEsc(w.id);
-    const questions = Array.isArray(w.questions) ? w.questions : [];
-    let hasInlineOptions = false;
-    let qs = "";
+    if (w.kind === "answer") return msAnswerCardHTML(w);
+    if (w.state === "user_review") return msReviewCardHTML(w);
+    const id = msEsc(w.id), questions = Array.isArray(w.questions) ? w.questions : [];
+    let hasInlineOptions = false, qs = "";
     questions.forEach((q) => {
       qs += '<li><span class="ms-q-text">' + msEsc(q && q.text) + '</span>';
       if (q && Array.isArray(q.options) && q.options.length) {
@@ -2309,39 +2373,73 @@ function msWaitingHTML(rows) {
         + id + '" data-ms-value="' + msEsc(o.value) + '">' + msEsc(o.label) + '</button>').join("") + '</div>';
     }
     return '<article class="ms-card ms-wait-card" data-wait-card="' + id + '">'
-      + '<div class="ms-card-top">'
-      + '<span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
+      + '<div class="ms-card-top"><span class="ms-agent-chip"><span class="ms-avatar" aria-hidden="true">'
       + msEsc(msInitials(w.agent)) + '</span>' + msEsc(w.agent) + '</span>'
       + (w.project ? '<span class="ms-tag">' + msEsc(w.project) + '</span>' : '')
-      + '<span class="ms-wait-age">' + msEsc(msAgo(w.created_at)) + '</span>'
-      + '</div>'
+      + '<span class="ms-wait-age">' + msEsc(msAgo(w.created_at)) + '</span></div>'
       + '<h3 class="ms-card-title">' + msEsc(w.subject) + '</h3>'
       + (w.context ? '<p class="ms-card-context">' + msEsc(w.context) + '</p>' : '')
-      + (qs ? '<ol class="ms-questions">' + qs + '</ol>' : '')
-      + shared
+      + (qs ? '<ol class="ms-questions">' + qs + '</ol>' : '') + shared
       + '<div class="ms-reply-box">'
       + '<label class="ms-sr-only" for="ms-reply-' + id + '">Reply to ' + msEsc(w.agent) + '</label>'
       + '<textarea id="ms-reply-' + id + '" rows="3" data-ms-reply="' + id
       + '" placeholder="Type your answer…" aria-describedby="ms-reply-err-' + id + '"></textarea>'
       + '<p class="ms-field-error" id="ms-reply-err-' + id + '" role="alert" hidden>Type an answer first.</p>'
       + '<button type="button" class="ms-btn ms-btn-primary" data-ms-act="answer-reply" data-ms-id="'
-      + id + '">' + msIcon("check") + 'Send ' + 'answer</button>'
-      + '</div>'
+      + id + '">' + msIcon("check") + 'Send ' + 'answer</button></div>'
       + '<div class="ms-wait-foot"><button type="button" class="ms-link" data-ms-act="dismiss-waiting" data-ms-id="'
-      + id + '">Dismiss</button></div>'
-      + '</article>';
+      + id + '">Dismiss</button></div></article>';
   }).join("");
 }
+function msSetReviewBusy(btn, busy, text) {
+  if (!btn) return;
+  btn.disabled = !!busy;
+  if (busy) btn.setAttribute("aria-busy", "true"); else btn.removeAttribute("aria-busy");
+  if (text != null) btn.textContent = text;
+}
+function msAcknowledgeReview(id, btn) {
+  const mid = String(id || "");
+  if (!mid) return Promise.resolve();
+  return msAction("review:" + mid, async () => {
+    msSetReviewBusy(btn, true, "…");
+    try { await post("/api/messages/" + encodeURIComponent(mid) + "/review", {}); }
+    catch (err) {
+      msSetReviewBusy(btn, false, "Done");
+      if (btn) btn.title = "Could not acknowledge: " + String((err && err.message) || err || "request failed");
+      throw err;
+    }
+    msSetReviewBusy(btn, false, "Done"); msToast("Review cleared"); await msRefresh(true);
+  });
+}
+function msClearReviews(rows, btn) {
+  const ids = msReviewIds(rows);
+  if (!ids.length) return Promise.resolve();
+  return msAction("clear-reviews", async () => {
+    let cleared = 0; msSetReviewBusy(btn, true);
+    try {
+      for (const id of ids) {
+        msSetReviewBusy(btn, true, "Clearing " + (cleared + 1) + "/" + ids.length + "…");
+        await post("/api/messages/" + encodeURIComponent(id) + "/review", {}); cleared += 1;
+      }
+    } catch (err) {
+      msSetReviewBusy(btn, false, "Clear reviews");
+      if (btn) btn.title = "Cleared " + cleared + " of " + ids.length + ": " + String((err && err.message) || err || "request failed");
+      if (cleared) await msRefresh(true);
+      throw err;
+    }
+    msSetReviewBusy(btn, false, "Clear reviews");
+    msToast("Cleared " + ids.length + (ids.length === 1 ? " review" : " reviews")); await msRefresh(true);
+  });
+}
 // --8<-- end mobile-drive:pure
-
 const msDrive = {
-  on: false, tab: "home", theme: "dark", view: null, error: "", fetching: false,
+  on: false, tab: "home", theme: "dark", infoTab: "header", infoTried: "", infoAnchors: null,
+  view: null, error: "", fetching: false,
   details: {}, drafts: {}, projects: null, projectSig: "", agentSig: "",
   sendProject: "", sendPriority: "normal", highlightId: "", highlightUntil: 0,
   busy: {}, cancelling: {}, sig: { home: "", queue: "", waiting: "" },
   toastTimer: null, lastFetch: 0, modalConfirm: null, modalReturn: null
 };
-
 function msReadTheme() {
   try {
     const saved = localStorage.getItem(MS_THEME_KEY);
@@ -2424,14 +2522,12 @@ function msPruneDrafts(rows) {
   Object.keys(msDrive.details).forEach((id) => { if (!keep[id]) delete msDrive.details[id]; });
 }
 function msGo(tab, opts) {
-  const names = ["home", "queue", "waiting", "send"];
+  const names = ["home", "queue", "info", "waiting", "send"];
   const target = names.indexOf(tab) >= 0 ? tab : "home";
   if (msDrive.tab !== target) {
     msDrive.tab = target;
     document.querySelectorAll("#mapp .ms-screen").forEach((sec) => {
-      const on = sec.id === "ms-" + target;
-      sec.hidden = !on;
-      sec.classList.toggle("ms-active", on);
+      const on = sec.id === "ms-" + target; sec.hidden = !on; sec.classList.toggle("ms-active", on);
     });
     document.querySelectorAll("#mapp .ms-tab").forEach((btn) => {
       if (btn.getAttribute("data-ms-tab") === target) btn.setAttribute("aria-current", "page");
@@ -2441,159 +2537,115 @@ function msGo(tab, opts) {
     if (main) main.scrollTop = 0;
   }
   if (!(opts && opts.focus === false)) {
-    const screen = document.getElementById("ms-" + target);
-    if (screen && typeof screen.focus === "function") screen.focus({ preventScroll: true });
+    const screen = document.getElementById("ms-" + target); if (screen && typeof screen.focus === "function") screen.focus({ preventScroll: true });
   }
   if (msDrive.on && Date.now() - msDrive.lastFetch > 1500) msRefresh();
+  if (target === "info") msSyncInfo();
 }
 function msRender(force) {
   if (!msDrive.on) return;
   const view = msDrive.view;
-  const homeBody = $("#ms-home-body");
-  const queueBody = $("#ms-queue-body");
-  const waitingBody = $("#ms-waiting-body");
+  const homeBody = $("#ms-home-body"), queueBody = $("#ms-queue-body"), waitingBody = $("#ms-waiting-body");
   if (!view) {
-    if (homeBody) {
-      homeBody.innerHTML = msDrive.error
-        ? '<div class="ms-empty-row">' + msEsc(msDrive.error) + '</div>'
-          + '<div class="ms-card-actions"><button type="button" class="ms-btn ms-btn-primary" data-ms-act="refresh">Retry</button></div>'
-        : '<div class="ms-empty-row">Loading…</div>';
-    }
+    if (homeBody) homeBody.innerHTML = msDrive.error ? '<div class="ms-empty-row">' + msEsc(msDrive.error) + '</div><div class="ms-card-actions"><button type="button" class="ms-btn ms-btn-primary" data-ms-act="refresh">Retry</button></div>' : '<div class="ms-empty-row">Loading…</div>';
     return;
   }
-  const counts = view.counts || {};
-  const qCount = Number(counts.queued) || 0;
-  const wCount = Number(counts.needs) || 0;
-  const qBadge = $("#ms-queue-badge");
-  const wBadge = $("#ms-waiting-badge");
+  const counts = view.counts || {}, qCount = Number(counts.queued) || 0, wCount = msWaitingCount(counts);
+  const qBadge = $("#ms-queue-badge"), wBadge = $("#ms-waiting-badge");
   if (qBadge) { qBadge.textContent = qCount ? String(qCount) : ""; qBadge.hidden = !qCount; }
   if (wBadge) { wBadge.textContent = wCount ? String(wCount) : ""; wBadge.hidden = !wCount; }
   const sub = $("#ms-sub");
   if (sub) sub.textContent = view.ts ? "updated " + msClock(view.ts) : "mobile";
   msSetBanner(msDrive.error);
+  const waitingRows = Array.isArray(view.waiting) ? view.waiting : (Array.isArray(view.needs) ? view.needs : []);
   const homeView = Object.assign({}, view, { error: msDrive.error });
   const homeSig = JSON.stringify([homeView.counts, homeView.running, homeView.failed,
-    (homeView.needs || []).map((n) => n.id + "|" + n.subject + "|" + n.agent),
+    waitingRows.map((n) => n.id + "|" + (n.state || "") + "|" + (n.kind || "") + "|" + n.subject + "|" + n.agent),
     (homeView.queued || []).map((q) => q.id + "|" + q.priority + "|" + (q.deferred ? 1 : 0)),
     homeView.capacity, homeView.limit, homeView.supervisorPid, homeView.restart, msDrive.error]);
   if (force || homeSig !== msDrive.sig.home) {
     msDrive.sig.home = homeSig;
     if (homeBody) homeBody.innerHTML = msHomeHTML(homeView);
   }
-  const queued = (view.queued || []).map((q) => Object.assign({}, q, {
-    fresh: !!msDrive.highlightId && q.id === msDrive.highlightId
-  }));
+  const queued = (view.queued || []).map((q) => Object.assign({}, q, { fresh: !!msDrive.highlightId && q.id === msDrive.highlightId }));
   const queueView = Object.assign({}, view, { queued: queued });
-  const queueSig = JSON.stringify([queueView.counts, queueView.running, queueView.failed,
+  const queueSig = JSON.stringify([queueView.counts, queueView.totals, queueView.running, queueView.failed,
     queued.map((q) => q.id + "|" + q.agent + "|" + q.priority + "|" + (q.deferred ? 1 : 0)
-      + "|" + (q.fresh ? 1 : 0) + "|" + (q.deferSupported ? 1 : 0) + "|" + (q.deferrable ? 1 : 0))]);
+      + "|" + (q.fresh ? 1 : 0) + "|" + (q.editable ? 1 : 0))]);
   if (force || queueSig !== msDrive.sig.queue) {
     msDrive.sig.queue = queueSig;
     if (queueBody) queueBody.innerHTML = msQueueHTML(queueView);
   }
-  const waitingSig = JSON.stringify((view.needs || []).map((n) => [n.id, n.subject, n.agent,
-    n.project, n.context, n.questions, n.options]));
+  const waitingSig = JSON.stringify(waitingRows.map((n) => [n.id, n.state, n.kind, n.subject, n.agent,
+    n.project, n.context, n.full, n.questions, n.options, n.created_at,
+    n.answer && n.answer.body, n.answer && n.answer.format, n.answer && n.answer.key_points]));
   if (force || waitingSig !== msDrive.sig.waiting) {
     msDrive.sig.waiting = waitingSig;
-    if (waitingBody) {
-      waitingBody.innerHTML = msWaitingHTML(view.needs || []);
-      msRestoreReplyDrafts();
-    }
-    msPruneDrafts(view.needs || []);
+    if (waitingBody) { waitingBody.innerHTML = msWaitingHTML(waitingRows); msRestoreReplyDrafts(); }
+    msPruneDrafts(waitingRows);
   }
   msSyncSend(view);
+  msSyncInfo();
 }
 async function msLoadProjects() {
   try {
     const data = await api("/api/projects");
     msDrive.projects = Array.isArray(data && data.projects) ? data.projects : [];
-  } catch (err) {
-    if (msDrive.projects == null) msDrive.projects = [];
-  }
+  } catch (err) { if (msDrive.projects == null) msDrive.projects = []; }
 }
 async function msRefresh(force) {
   if (!msDrive.on || msDrive.fetching) return;
   msDrive.fetching = true;
-  const get = (path) => api(path, { cache: "no-store" })
-    .then((value) => ({ ok: true, value: value }))
-    .catch((err) => ({ ok: false, err: err }));
+  const get = (path) => api(path, { cache: "no-store" }).then((value) => ({ ok: true, value: value })).catch((err) => ({ ok: false, err: err }));
   try {
     if (msDrive.projects == null) await msLoadProjects();
     const res = await Promise.all([
-      get("/api/overview"),
-      get("/api/queue?limit=100"),
-      get("/api/messages?state=needs_input&limit=50"),
-      get("/api/messages?state=dead,failed&limit=50"),
-      get("/api/metrics?days=1"),
-      get("/api/state")
+      get("/api/overview"), get("/api/queue?limit=100"),
+      get("/api/messages?state=needs_input&limit=50"), get("/api/messages?state=user_review&limit=50"),
+      get("/api/messages?state=user_answer&limit=50"), get("/api/messages?state=dead,failed&limit=50"),
+      get("/api/metrics?days=1"), get("/api/state")
     ]);
-    const ov = res[0], qu = res[1], ni = res[2], fa = res[3], me = res[4], st = res[5];
+    const ov = res[0], qu = res[1], ni = res[2], rv = res[3], an = res[4], fa = res[5], me = res[6], st = res[7];
     if (!ov.ok && !qu.ok) {
       const err = ov.err || qu.err || {};
-      msDrive.error = err.status === 401
-        ? "Not authorized — open the panel with ?token=… once."
-        : "Could not reach the supervisor. Retrying…";
-      msDrive.lastFetch = Date.now();
-      msRender(force);
-      return;
+      msDrive.error = err.status === 401 ? "Not authorized — open the panel with ?token=… once." : "Could not reach the supervisor. Retrying…";
+      msDrive.lastFetch = Date.now(); msRender(force); return;
     }
     msDrive.error = (!ov.ok || !qu.ok) ? "Some panel data could not be loaded. Retrying…" : "";
     const needsPayload = ni.ok ? ni.value : null;
-    const needsList = needsPayload && Array.isArray(needsPayload.messages)
-      ? needsPayload.messages.filter((m) => m && m.state === "needs_input") : [];
-    const details = {};
-    const missing = [];
-    needsList.forEach((m) => {
+    const needsList = needsPayload && Array.isArray(needsPayload.messages) ? needsPayload.messages.filter((m) => m && m.state === "needs_input") : [];
+    const reviewsPayload = rv.ok ? rv.value : null;
+    const reviewList = reviewsPayload && Array.isArray(reviewsPayload.messages) ? reviewsPayload.messages.filter((m) => m && m.state === "user_review") : [];
+    const details = {}, missing = [];
+    [needsList, reviewList].forEach((list) => list.forEach((m) => {
       const id = String(m.id || "");
-      if (!id) return;
-      if (msDrive.details[id]) details[id] = msDrive.details[id];
-      else missing.push(id);
-    });
+      if (!id || details[id]) return;
+      if (msDrive.details[id]) details[id] = msDrive.details[id]; else missing.push(id);
+    }));
     if (missing.length) {
       const batch = missing.slice(0, 10);
-      const got = await Promise.all(batch.map((id) =>
-        api("/api/messages/" + encodeURIComponent(id), { cache: "no-store" }).catch(() => null)));
-      batch.forEach((id, i) => {
-        if (got[i]) { msDrive.details[id] = got[i]; details[id] = got[i]; }
-      });
+      const got = await Promise.all(batch.map((id) => api("/api/messages/" + encodeURIComponent(id), { cache: "no-store" }).catch(() => null)));
+      batch.forEach((id, i) => { if (got[i]) { msDrive.details[id] = got[i]; details[id] = got[i]; } });
     }
-    if (ov.ok && ov.value && Array.isArray(ov.value.active)
-        && Object.keys(msDrive.cancelling).length) {
-      const nowMs = Date.now();
-      const activeIds = {};
+    if (ov.ok && ov.value && Array.isArray(ov.value.active) && Object.keys(msDrive.cancelling).length) {
+      const nowMs = Date.now(), activeIds = {};
       ov.value.active = ov.value.active.filter((r) => {
-        const rid = String(r.run_id || r.id || "");
-        activeIds[rid] = true;
-        const at = msDrive.cancelling[rid];
-        return !(at && nowMs - at < 60000);
+        const rid = String(r.run_id || r.id || ""); activeIds[rid] = true;
+        const at = msDrive.cancelling[rid]; return !(at && nowMs - at < 60000);
       });
       Object.keys(msDrive.cancelling).forEach((rid) => {
-        if (!activeIds[rid] || nowMs - msDrive.cancelling[rid] >= 60000) {
-          delete msDrive.cancelling[rid];
-        }
+        if (!activeIds[rid] || nowMs - msDrive.cancelling[rid] >= 60000) delete msDrive.cancelling[rid];
       });
     }
-    const view = msBuildView({
-      ts: qu.ok && qu.value && qu.value.ts,
-      overview: ov.ok ? ov.value : null,
-      queue: qu.ok ? qu.value : null,
-      needs: needsPayload,
-      failed: fa.ok ? fa.value : null,
-      metrics: me.ok ? me.value : null,
-      state: st.ok ? st.value : null,
-      details: details
-    }, Date.now());
-    view.error = msDrive.error;
-    msDrive.view = view;
-    msDrive.lastFetch = Date.now();
+    const view = msBuildView({ ts: qu.ok && qu.value && qu.value.ts, overview: ov.ok ? ov.value : null,
+      queue: qu.ok ? qu.value : null, needs: needsPayload, reviews: reviewsPayload, answers: an.ok ? an.value : null,
+      failed: fa.ok ? fa.value : null, metrics: me.ok ? me.value : null,
+      state: st.ok ? st.value : null, details: details }, Date.now());
+    view.error = msDrive.error; msDrive.view = view; msDrive.lastFetch = Date.now();
     if (msDrive.highlightId && Date.now() > msDrive.highlightUntil) msDrive.highlightId = "";
     msRender(force);
-  } catch (err) {
-    msDrive.error = "Could not reach the supervisor. Retrying…";
-    msRender(force);
-  } finally {
-    msDrive.fetching = false;
-  }
+  } catch (err) { msDrive.error = "Could not reach the supervisor. Retrying…"; msRender(force); }
+  finally { msDrive.fetching = false; }
 }
 async function msAction(key, fn) {
   if (key) {
@@ -2698,22 +2750,39 @@ function msModalKeydown(ev) {
 }
 function msConfirmCancelRun(runId) {
   const run = ((msDrive.view && msDrive.view.running) || []).find((r) => r.id === runId);
-  const who = run ? run.agent : "this";
+  const who = run ? run.agent : "this", paused = !!(run && run.paused);
   const what = run && run.subject ? " “" + run.subject + "”" : "";
   msOpenConfirm({
     title: "Cancel this run?",
-    desc: "Cancel " + who + "’s run" + what + "? The running process is stopped and the task is marked cancelled.",
+    desc: paused
+      ? "Cancel " + who + "’s paused run" + what + "? It is resumed, then the queued task is cancelled."
+      : "Cancel " + who + "’s run" + what + "? The running process is stopped and the task is marked cancelled.",
     confirmLabel: "Cancel run",
     onConfirm: () => {
-      msAction("run:" + runId, async () => {
-        await post("/api/runs/" + encodeURIComponent(runId) + "/cancel",
-          { reason: "cancelled from mobile panel", reason_code: "operator" });
-        msDrive.cancelling[runId] = Date.now();
-        msToast("Cancel requested");
-        await msRefresh(true);
-      });
+      msAction("run:" + runId, () => (paused
+        ? post("/api/runs/" + encodeURIComponent(runId) + "/resume", { reason: "cancelled from mobile panel" })
+          .then((res) => post("/api/messages/" + encodeURIComponent((res && res.message_id) || run.message_id) + "/cancel",
+            { reason: "cancelled from mobile panel", reason_code: "operator" }))
+        : post("/api/runs/" + encodeURIComponent(runId) + "/cancel",
+          { reason: "cancelled from mobile panel", reason_code: "operator" }))
+        .then(() => { msDrive.cancelling[runId] = Date.now(); msToast("Cancel requested"); return msRefresh(true); }));
     }
   });
+}
+function msRunToggle(runId, act) {
+  const resume = act === "resume";
+  return msAction("run:" + runId, () => post("/api/runs/" + encodeURIComponent(runId) + (resume ? "/resume" : "/pause"),
+    { reason: (resume ? "resumed" : "paused") + " from mobile panel" })
+    .then(() => { msToast(resume ? "Resumed — queued again" : "Pause requested"); return msRefresh(true); }));
+}
+function msConfirmCancelQueued(id) {
+  const it = ((msDrive.view && msDrive.view.queued) || []).find((q) => q.id === id);
+  const what = it && it.subject ? " “" + it.subject + "”" : "";
+  msOpenConfirm({ title: "Cancel queued task?", confirmLabel: "Cancel task",
+    desc: "Cancel " + (it ? it.agent + "’s" : "this") + " queued task" + what + "? It will not run.",
+    onConfirm: () => msAction("queued:" + id, () => post("/api/messages/" + encodeURIComponent(id) + "/cancel",
+      { reason: "cancelled from mobile panel", reason_code: "operator" }).then(() => {
+        msToast("Queued task cancelled"); return msRefresh(true); })) });
 }
 function msRetryMessage(id) {
   return msAction("retry:" + id, async () => {
@@ -2729,13 +2798,6 @@ function msDismissMessage(id, label) {
     delete msDrive.details[id];
     delete msDrive.drafts[id];
     msToast(label || "Dismissed");
-    await msRefresh(true);
-  });
-}
-function msDeferQueued(id, deferred) {
-  return msAction("defer:" + id, async () => {
-    await post("/api/queue/" + encodeURIComponent(id) + "/defer", { deferred: !!deferred });
-    msToast(deferred ? "Deferred to off-peak" : "Released into the queue");
     await msRefresh(true);
   });
 }
@@ -2767,6 +2829,21 @@ function msAnswerOption(id, value) {
     delete msDrive.details[id];
     msToast("Answer sent");
     await msRefresh(true);
+  });
+}
+function msAckAnswer(id) {
+  return msAction("ack-answer:" + id, async () => {
+    await post("/api/messages/" + encodeURIComponent(id) + "/answer/read", {});
+    msToast("Answer marked read"); await msRefresh(true);
+  });
+}
+function msClearAnswers() {
+  const ids = ((msDrive.view && msDrive.view.answers) || []).map((r) => r && r.id).filter(Boolean);
+  if (!ids.length) return;
+  return msAction("clear-answers", async () => {
+    let done = 0;
+    for (const id of ids) { await post("/api/messages/" + encodeURIComponent(id) + "/answer/read", {}); done += 1; }
+    msToast(done === 1 ? "Answer marked read" : done + " answers marked read"); await msRefresh(true);
   });
 }
 function msSetLimit(agents) {
@@ -2828,6 +2905,48 @@ function msSubmitSend(ev) {
     if (btn) btn.disabled = false;
   });
 }
+function msSetInfoTab(tab) {
+  msDrive.infoTab = msInfoTabOf(tab);
+  document.querySelectorAll("#mapp [data-ms-info-tab]").forEach((btn) => {
+    const on = btn.getAttribute("data-ms-info-tab") === msDrive.infoTab;
+    btn.setAttribute("aria-selected", on ? "true" : "false"); btn.classList.toggle("ms-on", on);
+  });
+  const head = document.getElementById("ms-info-head"), term = document.getElementById("ms-info-term");
+  if (head) head.hidden = msDrive.infoTab !== "header";
+  if (term) term.hidden = msDrive.infoTab !== "terminal";
+}
+function msSyncInfo() {
+  if (!msDrive.on) return;
+  const cur = (typeof state === "object" && state && state.runId) ? String(state.runId) : "";
+  const target = msInfoRunTarget(msDrive.view && msDrive.view.running, cur);
+  if (msDrive.tab === "info" && target && target !== cur && typeof openRun === "function" && msDrive.infoTried !== target) {
+    msDrive.infoTried = target;
+    Promise.resolve(openRun(target, { reveal: false })).catch(() => { if (msDrive.infoTried === target) msDrive.infoTried = ""; });
+  }
+  const empty = document.getElementById("ms-info-empty"); if (empty) empty.hidden = !!(cur || target);
+  msSetInfoTab(msDrive.infoTab);
+}
+// Info is the mobile face of the Following panel: move its run header, failure strip and transcript into the Info panes (anchors restore desktop positions).
+function msMountInfo() {
+  if (!msDrive.on || document.body.classList.contains("mobile-tabs-open")) return;
+  const head = document.getElementById("ms-info-head"), term = document.getElementById("ms-info-term");
+  if (!head || !term || msDrive.infoAnchors) { if (head) msSetInfoTab(msDrive.infoTab); return; }
+  const empty = document.getElementById("ms-info-empty"), anchors = msDrive.infoAnchors = {};
+  [["run-progress", head, empty], ["d-failure", head, empty], ["transcript", term, null]].forEach((row) => {
+    const el = document.getElementById(row[0]); if (!el) return;
+    const anchor = document.createComment("ms-info:" + row[0]);
+    if (el.parentNode) el.parentNode.replaceChild(anchor, el);
+    anchors[row[0]] = anchor;
+    if (row[2] && row[2].parentNode === row[1]) row[1].insertBefore(el, row[2]); else row[1].appendChild(el);
+  });
+  msSetInfoTab(msDrive.infoTab); msSyncInfo();
+}
+function msRestoreInfo() {
+  const anchors = msDrive.infoAnchors || {};
+  Object.keys(anchors).forEach((id) => { const el = document.getElementById(id), anchor = anchors[id];
+    if (el && anchor && anchor.parentNode) anchor.parentNode.replaceChild(el, anchor); });
+  msDrive.infoAnchors = null;
+}
 function msBindEvents() {
   const app = $("#mapp");
   if (!app) return;
@@ -2836,12 +2955,10 @@ function msBindEvents() {
     if (!target || !target.closest) return;
     const tabBtn = target.closest("[data-ms-tab]");
     if (tabBtn) { msGo(tabBtn.getAttribute("data-ms-tab")); return; }
+    const infoBtn = target.closest("[data-ms-info-tab]");
+    if (infoBtn) { msSetInfoTab(infoBtn.getAttribute("data-ms-info-tab")); return; }
     const prioBtn = target.closest("[data-ms-priority]");
-    if (prioBtn) {
-      msDrive.sendPriority = prioBtn.getAttribute("data-ms-priority") || "normal";
-      msSyncPriority();
-      return;
-    }
+    if (prioBtn) { msDrive.sendPriority = prioBtn.getAttribute("data-ms-priority") || "normal"; msSyncPriority(); return; }
     const btn = target.closest("[data-ms-act]");
     if (!btn) return;
     const act = btn.getAttribute("data-ms-act") || "";
@@ -2851,88 +2968,69 @@ function msBindEvents() {
     else if (act === "refresh") msRefresh(true);
     else if (act === "limit-open") msOpenLimitSheet();
     else if (act === "cancel-run") msConfirmCancelRun(id);
+    else if (act === "pause-run" || act === "resume-run") msRunToggle(id, act === "pause-run" ? "pause" : "resume");
+    else if (act === "cancel-queued") msConfirmCancelQueued(id);
     else if (act === "retry") msRetryMessage(id);
     else if (act === "dismiss-failed") msDismissMessage(id, "Dismissed");
-    else if (act === "defer") msDeferQueued(id, value === "1");
+    else if (act === "edit-msg") openMessageEdit(id);
     else if (act === "answer-option") msAnswerOption(id, value);
     else if (act === "answer-reply") msSendAnswer(id);
+    else if (act === "toggle-review") msToggleReview(id, btn);
+    else if (act === "ack-review") msAcknowledgeReview(id, btn);
+    else if (act === "clear-reviews") msClearReviews((msDrive.view && Array.isArray(msDrive.view.reviews)) ? msDrive.view.reviews : [], btn);
     else if (act === "dismiss-waiting") msDismissMessage(id, "Dismissed");
+    else if (act === "ack-answer") msAckAnswer(id); else if (act === "clear-answers") msClearAnswers();
   });
   app.addEventListener("input", (ev) => {
     const t = ev.target;
     if (!t || !t.getAttribute || t.getAttribute("data-ms-reply") == null) return;
     const id = t.getAttribute("data-ms-reply") || "";
     msDrive.drafts[id] = t.value;
-    if (String(t.value || "").trim()) {
-      const err = document.getElementById("ms-reply-err-" + id);
-      if (err) err.hidden = true;
-      t.classList.remove("invalid");
-    }
+    if (String(t.value || "").trim()) { const err = document.getElementById("ms-reply-err-" + id); if (err) err.hidden = true; t.classList.remove("invalid"); }
   });
-  const themeBtn = $("#ms-theme-btn");
-  if (themeBtn) {
-    themeBtn.addEventListener("click", () => {
-      msApplyTheme(msDrive.theme === "dark" ? "light" : "dark");
-    });
-  }
-  const panelsBtn = $("#ms-panels-btn");
-  const backBtn = $("#mobile-drive-back");
+  const themeBtn = $("#ms-theme-btn"); if (themeBtn) themeBtn.addEventListener("click", () => msApplyTheme(msDrive.theme === "dark" ? "light" : "dark"));
+  const panelsBtn = $("#ms-panels-btn"), backBtn = $("#mobile-drive-back");
   const setPanelView = (on) => {
-    document.body.classList.toggle("mobile-tabs-open", !!on && msDrive.on);
-    if (on) {
+    const open = !!on && msDrive.on;
+    if (open) msRestoreInfo();
+    document.body.classList.toggle("mobile-tabs-open", open);
+    if (!open && msDrive.on) msMountInfo();
+    if (open) {
       if (typeof refreshMobileShell === "function") refreshMobileShell();
       if (typeof renderMobileTabs === "function" && mobileShell.on) renderMobileTabs();
-      const nav = $("#mobile-tabs");
-      const first = nav && nav.querySelector ? nav.querySelector("[data-mobile-tab]") : null;
+      const nav = $("#mobile-tabs"), first = nav && nav.querySelector ? nav.querySelector("[data-mobile-tab]") : null;
       if (first && first.focus) first.focus();
-    } else if (panelsBtn && panelsBtn.focus) {
-      panelsBtn.focus();
-    }
+    } else if (panelsBtn && panelsBtn.focus) panelsBtn.focus();
   };
   if (panelsBtn) panelsBtn.addEventListener("click", () => setPanelView(true));
   if (backBtn) backBtn.addEventListener("click", () => setPanelView(false));
   const form = $("#ms-send-form");
   if (form) form.addEventListener("submit", msSubmitSend);
   const projectEl = $("#ms-project");
-  if (projectEl) {
-    projectEl.addEventListener("change", () => {
-      msDrive.sendProject = String(projectEl.value || "");
-    });
-  }
+  if (projectEl) projectEl.addEventListener("change", () => { msDrive.sendProject = String(projectEl.value || ""); });
   const modal = $("#ms-modal");
   if (modal) modal.addEventListener("keydown", msModalKeydown);
-  const backdrop = $("#ms-modal-backdrop");
-  if (backdrop) backdrop.addEventListener("click", () => msCloseModal(false));
-  const cancel = $("#ms-modal-cancel");
-  if (cancel) cancel.addEventListener("click", () => msCloseModal(false));
-  const confirm = $("#ms-modal-confirm");
-  if (confirm) confirm.addEventListener("click", () => msCloseModal(true));
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && msDrive.on) msRefresh();
-  });
+  const backdrop = $("#ms-modal-backdrop"); if (backdrop) backdrop.addEventListener("click", () => msCloseModal(false));
+  const cancel = $("#ms-modal-cancel"); if (cancel) cancel.addEventListener("click", () => msCloseModal(false));
+  const confirm = $("#ms-modal-confirm"); if (confirm) confirm.addEventListener("click", () => msCloseModal(true));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && msDrive.on) msRefresh(); });
 }
 function msApplyGate() {
   const mq = window.matchMedia(MS_MQ);
   const apply = () => {
-    const on = !!mq.matches;
-    msDrive.on = on;
+    const on = !!mq.matches; msDrive.on = on;
     document.body.classList.toggle("mobile-drive", on);
     if (!on) document.body.classList.remove("mobile-tabs-open");
-    const app = $("#mapp");
-    if (app) app.hidden = !on;
-    if (on) msRefresh();
+    const app = $("#mapp"); if (app) app.hidden = !on;
+    if (on) { msMountInfo(); msRefresh(); } else msRestoreInfo();
   };
-  if (mq.addEventListener) mq.addEventListener("change", apply);
-  else if (mq.addListener) mq.addListener(apply);
+  if (mq.addEventListener) mq.addEventListener("change", apply); else if (mq.addListener) mq.addListener(apply);
   apply();
 }
 function initMobileDrive() {
   const app = $("#mapp");
   if (!app) return;
-  msApplyTheme(msReadTheme());
-  msSyncPriority();
-  msBindEvents();
-  msApplyGate();
+  msApplyTheme(msReadTheme()); msSyncPriority(); msBindEvents(); msApplyGate();
   setInterval(() => { if (msDrive.on) msRefresh(); }, MS_POLL_MS);
 }
 initMobileDrive();

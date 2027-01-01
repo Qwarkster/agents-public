@@ -132,6 +132,7 @@ path for that state. It runs `./agentsctl watchdog --json` from the checkout (no
 | cause is invalid shared config | escalate; a rollback does not revert config |
 | anything else, retained previous-good release, activation ≤ 6h old | `./agentsctl deploy rollback`, then `reset-failed` + `start` |
 | loop survives that rollback, release is old, or no previous-good release | escalate once; never ping-pong releases |
+| down without crash-loop evidence (`state: down`) for `AGENTS_WATCHDOG_DOWN_ALERT_S` (default 600s) | escalate once over direct SMTP (`watchdog:down:<cause>`); no rollback |
 
 The service units also set `StartLimitIntervalSec=300` and `StartLimitBurst=5`, so
 systemd stops an infinite respawn (5 starts in 5 minutes) instead of repeating it for
@@ -161,6 +162,61 @@ The 2026-11-30 outage is the reference failure: an untracked `pr1037gate/` clone
 blocked the bootstrap repair, the checkout fell three commits behind, and systemd
 restarted the unit 4089 times in ~11h. With these guards it stops after five starts
 and the timer repairs the checkout (or escalates the blocker) within a minute.
+The 2026-12-28 outage was the same shape from a known output path: stray QA PNGs
+under a root-level `artifacts/` directory blocked `checkout_guard.recover()` after
+an hourly update, and systemd start-limited the supervisor. Root `/artifacts/` is
+now gitignored and treated as bookkeeping, and the escalation names the exact
+blocker plus the update/reset/start recovery commands.
+
+## Checkout-root outputs (prevent drift outages)
+
+Deliverables, screenshots, QA probes and scratch evidence belong under
+`agents/<agent>/artifacts/` or `runtime/artifacts/`, never at the checkout root;
+the agent prompt repeats this rule. Root-level `artifacts/` is ignored by git and
+is in `checkout_guard.BOOKKEEPING_PREFIXES`, so a stray copy no longer blocks
+`checkout_guard.recover()`, `agentsctl update` or supervisor bootstrap. Other
+untracked top-level paths still block a fast-forward.
+
+Detect strays before a restart or update:
+
+```bash
+./agentsctl doctor        # "root strays" row (warn, never blocks doctor exit 0)
+./agentsctl health        # "root-strays" check (health exit 1 when non-empty)
+```
+
+Remedy (move the files under the owning agent or runtime store):
+
+```bash
+mkdir -p agents/<agent>/artifacts && mv artifacts/* agents/<agent>/artifacts/
+./agentsctl update --json
+systemctl --user reset-failed agentsctl.service
+systemctl --user start agentsctl.service
+```
+
+## External dead-man's-switch monitoring (owner: operator)
+
+The on-host `agentsctl-watchdog.timer` runs every 60s and alerts directly over
+SMTP (`notifier.alert_once(..., direct=True)`) for a crash loop, a blocked
+checkout repair, and a supervisor that stays down beyond
+`AGENTS_WATCHDOG_DOWN_ALERT_S` (default 600s). It cannot alert if the host, the
+systemd user session/timer, or the SMTP path itself is down; no external
+monitor is configured in this repo today. The operator owns an external
+dead-man's-switch (for example a healthchecks.io ping or a LAN uptime monitor)
+that pages when the host-side probe stops arriving, e.g. every 5 minutes:
+
+```bash
+./agentsctl health --json      # exit 0 healthy, 1 unhealthy, 2 probe error
+./agentsctl watchdog --dry-run # exit 0 healthy, 1 would remediate, 2 escalated
+systemctl --user is-active agentsctl-watchdog.timer
+```
+
+A health-probe alert is queued on the outbox, which is drained by the
+supervisor; the direct SMTP watchdog escalation is the path that works while the
+supervisor is down. Check the local evidence with
+`systemctl --user list-timers agentsctl-watchdog.timer`,
+`journalctl --user -u agentsctl-watchdog.service -n 50 --no-pager`,
+`runtime/watchdog.json` (`down_since`, `last_action`) and
+`runtime/health-alerts.json` (alert watermark).
 
 ## The CLI pin is a trailing record
 
@@ -352,6 +408,7 @@ Checks and the exact remedy for each failure:
 | `tick` | `runtime/tick.json` written within `AGENTS_HEALTH_TICK_MAX_S` (300)s | stuck loop: restart; check `runtime/logs/supervisor.log` |
 | `panel` | `/api/health` answers and its build matches the checkout | `--fix` restarts/starts the panel; else `./agentsctl web` |
 | `checkout` | on `main`, no detached HEAD, no merge conflict, no modified code | `--fix` switches a clean tree to `main`; dirty/conflicted trees are reported, never discarded |
+| `root-strays` | no untracked checkout-root output (known root `artifacts/` is tolerated but still flagged) | move outputs under `agents/<agent>/artifacts/` or `runtime/artifacts/`; see *Checkout-root outputs* above |
 | `backlog` | dead+failed ≤ `AGENTS_HEALTH_DEAD_MAX` (5), queued ≤ `AGENTS_HEALTH_QUEUED_MAX` (250) | `./agentsctl ls --state dead,queued` and triage; close bookkeeping-only rows whose work merged or was superseded with `./agentsctl dismiss <id> --reason-code obsolete`. `--fix` never dismisses: closing a dead letter needs a judgement call, and the row keeps its audit trail as `cancelled` |
 
 The failure banner is printed to stderr, appended to

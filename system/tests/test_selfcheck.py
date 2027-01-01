@@ -126,6 +126,7 @@ class SelfCheckTestCase(unittest.TestCase):
                 "panel",
                 "panel_origin",
                 "checkout",
+                "root-strays",
                 "disk",
                 "cli_version",
                 "cli-lanes",
@@ -657,6 +658,38 @@ class SelfCheckTestCase(unittest.TestCase):
         check = selfcheck._check_checkout(self.settings, fix=False)
         self.assertFalse(check["ok"])
         self.assertIn("code path(s) modified", check["detail"])
+
+    def test_root_strays_check_is_clean_on_a_plain_repo(self) -> None:
+        self._repo()
+        (self.home / "runtime" / "logs").mkdir(parents=True, exist_ok=True)
+        (self.home / "runtime" / "logs" / "x.log").write_text("x", encoding="utf-8")
+        check = selfcheck._check_root_strays(self.settings)
+        self.assertEqual(check["name"], "root-strays")
+        self.assertTrue(check["ok"], check)
+
+    def test_root_strays_check_flags_root_artifacts_and_untracked_code(self) -> None:
+        self._repo()
+        qa = self.home / "artifacts" / "qa"
+        qa.mkdir(parents=True)
+        (qa / "shot.png").write_text("x", encoding="utf-8")
+        check = selfcheck._check_root_strays(self.settings)
+        self.assertEqual(check["name"], "root-strays")
+        self.assertFalse(check["ok"])
+        self.assertIn("artifacts/", check["detail"])
+        self.assertIn("agents/<agent>/artifacts/", check["detail"])
+
+        (self.home / "stray.py").write_text("x", encoding="utf-8")
+        check = selfcheck._check_root_strays(self.settings)
+        self.assertFalse(check["ok"])
+        self.assertIn("stray.py", check["detail"])
+
+    def test_root_strays_check_skips_non_git_home(self) -> None:
+        other = self.home / "not-a-repo"
+        other.mkdir()
+        settings = Settings(home=other, file_env={}, env={})
+        check = selfcheck._check_root_strays(settings)
+        self.assertIsNone(check["ok"])
+        self.assertIn("skipped", check["detail"])
 
     def test_path_containing_inbox_is_not_bookkeeping(self) -> None:
         self._repo()

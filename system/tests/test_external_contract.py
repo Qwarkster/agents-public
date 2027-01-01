@@ -476,6 +476,23 @@ class ExternalContractTest(unittest.TestCase):
         self.assertEqual(payload["result"]["summary"], "finished")
         self.assertIsNotNone(payload["finished_at"])
 
+    def test_user_answer_maps_to_done_with_answer_result(self):
+        response = self.accept()
+        message_id = response["task_id"]
+        inbox.set_state(self.conn, message_id, "user_answer")
+        self.add_run(
+            message_id,
+            {
+                "status": "done",
+                "summary": "answered",
+                "answer": {"body": "Yes, proceed.", "format": "text"},
+            },
+        )
+        payload = external.terminal_payload(self.conn, message_id)
+        self.assertEqual(payload["state"], "done")
+        self.assertTrue(payload["requires_human_review"])
+        self.assertEqual(payload["result"]["answer"]["body"], "Yes, proceed.")
+
     def test_done_payload_carries_result_branch_and_pr(self):
         response = self.accept()
         message_id = response["task_id"]

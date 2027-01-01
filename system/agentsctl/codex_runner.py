@@ -245,12 +245,14 @@ class CodexSession:
     """
 
     def __init__(self, argv: list[str], *, cwd: Path, env: dict[str, str],
-                 on_line=None, on_event=None, timeout: float = 1200.0) -> None:
+                 on_line=None, on_event=None, timeout: float = 1200.0,
+                 on_start=None) -> None:
         self.argv = argv
         self.cwd = Path(cwd)
         self.env = env
         self.on_line = on_line
         self.on_event = on_event
+        self.on_start = on_start
         self.timeout = timeout
         self.proc = None
         self.exit_code: int | None = None
@@ -283,6 +285,11 @@ class CodexSession:
                 f"binary_missing: codex launcher failed to spawn: {exc}",
                 reason="binary_missing",
             ) from exc
+        if self.on_start is not None and self.proc is not None:
+            try:
+                self.on_start(self.proc)
+            except Exception:
+                pass
 
         stderr_lines: list[str] = []
 
@@ -387,6 +394,24 @@ def usage_payload(session: "CodexSession", model: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
+FILE_CHANGE_TEXT_KEYS = (
+    "patch", "diff", "aggregated_output", "output",
+    "old_text", "oldText", "old_str", "old_string", "old_content", "before", "old",
+    "new_text", "newText", "new_str", "new_string", "new_content", "after",
+    "content", "file_text",
+)
+
+
+def _file_change_arguments(item: dict) -> dict:
+    """Apply-patch arguments carrying the changes and any attached patch/old text."""
+    arguments: dict = {"changes": item.get("changes") or []}
+    for key in FILE_CHANGE_TEXT_KEYS:
+        value = item.get(key)
+        if value is not None and value != "":
+            arguments[key] = value
+    return arguments
+
+
 def _tool_of(item: dict) -> tuple[str, dict]:
     """Copilot-shaped tool name and arguments for one Codex item."""
     item_type = str(item.get("type") or "")
@@ -396,7 +421,7 @@ def _tool_of(item: dict) -> tuple[str, dict]:
             command = " ".join(str(part) for part in command)
         return "shell", {"command": str(command or "")}
     if item_type == "file_change":
-        return "apply_patch", {"changes": item.get("changes") or []}
+        return "apply_patch", _file_change_arguments(item)
     if item_type == "mcp_tool_call":
         return str(item.get("tool") or "mcp"), {
             "server": item.get("server"),
@@ -468,9 +493,10 @@ def translate_event(event: dict) -> list[dict]:
         elif kind == "item.completed" and item_type in (
             "command_execution", "file_change", "mcp_tool_call", "web_search"
         ):
-            tool, _arguments = _tool_of(item)
+            tool, arguments = _tool_of(item)
             status = str(item.get("status") or "")
             success = status not in ("failed", "error", "declined")
+            completion_arguments = None
             if item_type == "command_execution":
                 exit_code = item.get("exit_code")
                 if exit_code is not None:
@@ -481,21 +507,22 @@ def translate_event(event: dict) -> list[dict]:
                 result = item.get("result")
                 content = result if isinstance(result, str) else json.dumps(result or {}, ensure_ascii=False)[:4000]
             elif item_type == "file_change":
-                changes = item.get("changes")
-                content = json.dumps(changes or [], ensure_ascii=False)[:4000]
+                completion_arguments = arguments
+                content = json.dumps(
+                    arguments if len(arguments) > 1 else (arguments["changes"] or []),
+                    ensure_ascii=False,
+                )[:4000]
             else:
                 content = str(item.get("result") or item.get("query") or "")
-            out.append(
-                {
-                    "type": "tool.execution_complete",
-                    "data": {
-                        "toolCallId": str(item.get("id") or ""),
-                        "toolName": tool,
-                        "success": success,
-                        "result": {"content": content},
-                    },
-                }
-            )
+            data: dict = {
+                "toolCallId": str(item.get("id") or ""),
+                "toolName": tool,
+                "success": success,
+                "result": {"content": content},
+            }
+            if completion_arguments is not None:
+                data["arguments"] = completion_arguments
+            out.append({"type": "tool.execution_complete", "data": data})
     elif kind == "turn.completed":
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         out.append(

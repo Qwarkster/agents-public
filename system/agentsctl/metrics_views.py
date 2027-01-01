@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from . import db
+
 BASE_TABLES = (
     "messages",
     "runs",
@@ -156,13 +158,19 @@ def queue_counts(conn: sqlite3.Connection) -> dict[str, int]:
     }
 
 
-def oldest_queued(conn: sqlite3.Connection):
+def oldest_queued(conn: sqlite3.Connection, now=None):
+    """Oldest queued row eligible to run now; deferred rows are held, not aged."""
     if not _table_exists(conn, "messages"):
         return None
-    return conn.execute(
+    sql = (
         "SELECT created_at FROM metrics_messages"
-        " WHERE state = 'queued' ORDER BY created_at LIMIT 1"
-    ).fetchone()
+        " WHERE state = 'queued'"
+    )
+    params: tuple = ()
+    if "not_before" in _main_columns(conn, "messages"):
+        sql += " AND (not_before IS NULL OR not_before <= ?)"
+        params = (db.iso(now),)
+    return conn.execute(sql + " ORDER BY created_at LIMIT 1", params).fetchone()
 
 
 def agent_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:

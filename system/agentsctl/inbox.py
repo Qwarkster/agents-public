@@ -101,7 +101,7 @@ _SYSTEM_SENDERS = {"scheduler", "supervisor", "system", "web", "cli"}
 DISPATCH_DEDUPE_WINDOW_SECONDS = 3600
 _DISPATCH_WINDOW_ENV = "AGENTSCTL_DISPATCH_DEDUPE_WINDOW_SECONDS"
 _DISPATCH_KEY_PREFIX = "dispatch:"
-_IN_FLIGHT_STATES = ("queued", "claimed", "running")
+_IN_FLIGHT_STATES = ("queued", "claimed", "running", "paused")
 
 
 def dispatch_dedupe_window(seconds: int | None = None) -> int:
@@ -381,7 +381,7 @@ def find_content_duplicate(
         SELECT id, state, subject, body, created_at, completed_at, updated_at
         FROM messages
         WHERE recipient = ?
-          AND (state IN ('queued', 'claimed', 'running') OR created_at >= ?)
+          AND (state IN ('queued', 'claimed', 'running', 'paused') OR created_at >= ?)
         ORDER BY created_at ASC
         """,
         (envelope.to, cutoff),
@@ -465,10 +465,10 @@ def find_inbound_duplicate(
         return None
     key = inbound_content_key(envelope.to, envelope.root_id, envelope.subject, envelope.body)
     rows = conn.execute(
-        """
+        f"""
         SELECT id, recipient, root_id, subject, body, state, created_at
         FROM messages
-        WHERE recipient = ? AND root_id = ? AND state IN (?, ?, ?)
+        WHERE recipient = ? AND root_id = ? AND state IN ({','.join('?' for _ in _IN_FLIGHT_STATES)})
         ORDER BY created_at ASC, id ASC
         """,
         (envelope.to, envelope.root_id, *_IN_FLIGHT_STATES),
@@ -494,8 +494,8 @@ def find_inbound_duplicate(
 TARGET_COALESCE_WINDOW_SECONDS = 3600
 _TARGET_WINDOW_ENV = "AGENTSCTL_TARGET_COALESCE_WINDOW_SECONDS"
 _TARGET_VERBS = ("restart", "deploy", "fast-forward", "fast forward", "serve")
-_TARGET_SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b")
-_TARGET_SITE_RE = re.compile(r"(?::|port\s)(\d{2,5})\b", re.IGNORECASE)
+_TARGET_SHA_RE = re.compile(r"(?<![0-9a-f-])[a-f0-9]{7,40}(?![0-9a-f-])")
+_TARGET_SITE_RE = re.compile(r"(?::|port\s)(\d{4,5})\b", re.IGNORECASE)
 _COALESCE_TYPES = ("task",)
 
 # A PR/branch work item is dispatched with a different subject every time
@@ -742,6 +742,25 @@ def merge_coalesced_note(
     return count
 
 
+def _gated_refs(refs) -> bool:
+    """True when ``refs`` marks a gate: non-empty ``depends_on`` or a chain link.
+
+    A gated task is a chain step whose own ordering matters, so it must neither
+    be coalesced away nor absorb an ungated sibling. ``chain_apply`` is the
+    transient marker a chain link carries at enqueue, before its real
+    ``depends_on`` is stamped (2027-01-01 Lantern G1 incident).
+    """
+    if not isinstance(refs, dict):
+        return False
+    deps = refs.get("depends_on")
+    if isinstance(deps, (list, tuple)):
+        if any(str(dep).strip() for dep in deps):
+            return True
+    elif isinstance(deps, str) and deps.strip():
+        return True
+    return bool(refs.get("chain_apply"))
+
+
 def coalesce_target(
     conn: sqlite3.Connection,
     envelope: Envelope,
@@ -759,8 +778,13 @@ def coalesce_target(
         criteria would survive only as a trailing note with no owner.
       * ``supersede`` — same project+site at a newer commit; the older task is
         cancelled as superseded and the new one proceeds.
+    Gated tasks (``refs.depends_on`` or a ``chain_apply`` link) are never
+    coalesced, as incoming or as the peer row: folding a chain step drops its
+    own predecessor ordering (2027-01-01 Lantern Phase 1 chain).
     Returns None when the message names no target or nothing collides.
     """
+    if _gated_refs(envelope.refs):
+        return None
     target = restart_target(envelope.body, envelope.project)
     work = None
     if target is None and envelope.type in _WORK_TARGET_TYPES:
@@ -771,10 +795,10 @@ def coalesce_target(
     now_ts = now or db.iso()
     cutoff = db.iso(db.parse_iso(now_ts) - timedelta(seconds=window))
     rows = conn.execute(
-        """
-        SELECT id, type, project, subject, body, state, sender, created_at
+        f"""
+        SELECT id, type, project, subject, body, state, sender, created_at, refs_json
         FROM messages
-        WHERE recipient = ? AND state IN (?, ?, ?)
+        WHERE recipient = ? AND state IN ({','.join('?' for _ in _IN_FLIGHT_STATES)})
           AND created_at >= ?
         ORDER BY created_at ASC, id ASC
         """,
@@ -782,6 +806,10 @@ def coalesce_target(
     ).fetchall()
     key = target_key(work if work is not None else target)
     for row in rows:
+        # A gated peer is a chain step with its own predecessor: never fold
+        # another task into it.
+        if _gated_refs(db.loads(row["refs_json"], {})):
+            continue
         if row["sender"] != envelope.sender:
             # Another sender's request is a separate obligation with its own
             # framing and completion check; queue ours instead of absorbing it.
@@ -902,6 +930,12 @@ def _human_origin_row(row, agent_names) -> bool:
     if sender in agent_names:
         return False
     return str(row["category"] or "").strip().lower() == "human"
+
+
+def human_origin_row(row, agent_names=None) -> bool:
+    """True when a stored message row is human/web ingress (see ``_human_origin_row``)."""
+    names = {str(_agent_name(name)).strip().lower() for name in (agent_names or ())}
+    return _human_origin_row(row, names)
 
 
 def human_thread_origin(conn: sqlite3.Connection, envelope: Envelope, agents=None) -> bool:
@@ -1702,15 +1736,16 @@ def set_state(
     actor: str = "supervisor",
 ) -> None:
     now_ts = db.iso()
-    completed = now_ts if state in {"done", "user_review", "needs_input", "failed", "dead", "cancelled"} else None
+    completed = now_ts if state in {"done", "user_review", "user_answer", "needs_input", "failed", "dead", "cancelled"} else None
     if state == "done":
-        # Acknowledging a user_review report closes it without changing when
-        # the report actually finished: keep the completion stamp recorded on
-        # entry so a bulk "clear reviews" leaves each row on its own timeline.
+        # Acknowledging a user_review report or reading a user_answer closes it
+        # without changing when the work actually finished: keep the completion
+        # stamp recorded on entry so a bulk clear leaves each row on its own
+        # timeline.
         current = conn.execute(
             "SELECT state, completed_at FROM messages WHERE id = ?", (message_id,)
         ).fetchone()
-        if current is not None and current["state"] == "user_review":
+        if current is not None and current["state"] in {"user_review", "user_answer"}:
             completed = current["completed_at"] or now_ts
     if code is not None:
         code = validate_cancel_code(code)
@@ -1856,7 +1891,7 @@ def reap_expired(
     return reaped
 
 
-TERMINAL_STATES = ("done", "user_review", "needs_input", "failed", "dead", "cancelled")
+TERMINAL_STATES = ("done", "user_review", "user_answer", "needs_input", "failed", "dead", "cancelled")
 
 
 def queue_test_request(
@@ -1940,7 +1975,7 @@ def cancel_wait(conn: sqlite3.Connection, parent_id: str, *, reason: str = "wait
     """Cancel outstanding children of a parked parent before requeueing it."""
     now_ts = db.iso()
     rows = conn.execute(
-        "SELECT id FROM messages WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running')",
+        "SELECT id FROM messages WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running', 'paused')",
         (parent_id,),
     ).fetchall()
     for row in rows:
@@ -1973,6 +2008,7 @@ def _current_test_child(conn: sqlite3.Connection, parent: sqlite3.Row) -> sqlite
 TEST_VERDICTS = {
     "done": "pass",
     "user_review": "pass",
+    "user_answer": "pass",
     "failed": "fail",
     "dead": "fail",
 }
@@ -2092,7 +2128,7 @@ def reap_waiting(
             set_state(conn, row["id"], "dead", error=error, mailbox=mailbox, actor="supervisor")
             conn.execute(
                 "UPDATE messages SET state = 'cancelled', last_error = ?, updated_at = ?"
-                " WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running')",
+                " WHERE parent_id = ? AND state IN ('queued', 'claimed', 'running', 'paused')",
                 (error, db.iso(), row["id"]),
             )
         expired.append({"id": row["id"], "state": "dead", "error": error})
@@ -2201,6 +2237,26 @@ def render_messages(rows, concise_mode: bool = False) -> str:
     )
 
 
+def delegation_failure_lines(result) -> list[str]:
+    """One-line renderings of supervisor-recorded dropped next_actions."""
+    if not isinstance(result, dict):
+        return []
+    failures = result.get("delegation_failures")
+    if not isinstance(failures, list):
+        return []
+    lines: list[str] = []
+    for item in failures:
+        if not isinstance(item, dict):
+            continue
+        line = f"{item.get('to', '?')}: {item.get('subject', '?')} ({item.get('error', 'error')}"
+        if item.get("reason"):
+            line += f", reason={item['reason']}"
+        if item.get("risks"):
+            line += f", risks={','.join(str(risk) for risk in item['risks'])}"
+        lines.append(line + ")")
+    return lines
+
+
 def render_show(
     payload: dict,
     runs: list[dict],
@@ -2235,6 +2291,11 @@ def render_show(
             )
             if last.get("result"):
                 lines.append("result: " + json.dumps(last["result"], ensure_ascii=False))
+                failure_lines = delegation_failure_lines(last["result"])
+                if failure_lines:
+                    lines.append(
+                        "delegation failures (not enqueued): " + "; ".join(failure_lines)
+                    )
         lines.append(concise.hint(f"./agentsctl retry {payload['id']}" if payload["state"] in {"dead", "failed"} else f"./agentsctl status"))
         return "\n".join(lines)
     lines = [f"{payload['id']}  [{payload['state']}]  {payload['type']} -> {payload['recipient']}"]
@@ -2269,6 +2330,10 @@ def render_show(
         lines.append(concise.table(table, ["run", "status", "exit", "in/out", "started (MBT)", "error"]))
         last = runs[-1]
         if last["result"]:
+            failure_lines = delegation_failure_lines(last["result"])
+            if failure_lines:
+                lines.append("\ndelegation failures (not enqueued):")
+                lines.extend(f"  {line}" for line in failure_lines)
             lines.append("\nresult:")
             lines.append(json.dumps(last["result"], indent=2, ensure_ascii=False))
         if last.get("transcript_path"):

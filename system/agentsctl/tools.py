@@ -73,6 +73,30 @@ def index_payload(recipes: list[dict], area: str | None = None) -> dict:
     selected = [recipe for recipe in recipes if area is None or recipe["area"] == area]
     return {"version": CATALOG_VERSION, "area": area, "count": len(selected), "recipes": selected}
 
+# Recipes the run prompt's preflight cheat-sheet surfaces, in order. The
+# catalog stays the single source of truth: each line is the catalog command.
+CHEAT_SHEET_RECIPE_IDS = (
+    "finish",
+    "backlog-add",
+    "backlog-list",
+    "outbox-send",
+    "worktree-private",
+    "memory-note",
+    "memory-write",
+    "artifact-add",
+    "artifact-deliver",
+    "pr-status",
+)
+
+
+def cheat_sheet(
+    recipes: list[dict], ids: tuple[str, ...] = CHEAT_SHEET_RECIPE_IDS
+) -> list[str]:
+    """Commands for the prompt cheat-sheet, in catalog order, missing ids omitted."""
+    by_id = {recipe["id"]: recipe for recipe in recipes}
+    return [by_id[rid]["command"] for rid in ids if rid in by_id]
+
+
 def render_index(recipes: list[dict], area: str | None = None) -> str:
     """Compact human index: id, when-to-use and the one command."""
     selected = [recipe for recipe in recipes if area is None or recipe["area"] == area]

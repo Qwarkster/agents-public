@@ -520,11 +520,16 @@ function renderBacklog(raw) {
   });
 }
 
+let backlogLoading = false;
 async function loadBacklog() {
+  if (backlogLoading) return;
+  backlogLoading = true;
   try {
     renderBacklog(await api("/api/backlog"));
   } catch (err) {
     renderBacklogUnavailable(err && err.message ? String(err.message) : "");
+  } finally {
+    backlogLoading = false;
   }
 }
 
@@ -592,13 +597,13 @@ function artifactAuthedUrl(url) {
 const ARTIFACT_ID_RE = /^art-\d{8}-[0-9a-f]{6}$/;
 function artifactThumbUrl(item) {
   if (!item) return "";
-  const mime = String(item.mime || "").toLowerCase();
-  const url = String(item.thumbnail_url || "");
+  const mime = String(item.mime || "").toLowerCase(), url = String(item.thumbnail_url || "");
   if (mime === "image/svg+xml" || /\.svg$/i.test(url)) return "";
   const m = /^\/api\/artifacts\/([^/?#]+)\/thumbnail$/.exec(url);
   return m && ARTIFACT_ID_RE.test(m[1]) ? artifactAuthedUrl(url) : "";
 }
 function artifactDownloadUrl(item) {
+  if (item && item.view_url) return artifactAuthedUrl(String(item.view_url));
   const id = String((item && item.id) || "");
   return ARTIFACT_ID_RE.test(id) ? artifactAuthedUrl("/api/artifacts/" + id + "/download") : "";
 }
@@ -607,26 +612,19 @@ function artifactSize(bytes) {
   if (!Number.isFinite(n) || n < 0) return "unknown size";
   if (n < 1024) return n + " B";
   const units = ["KB", "MB", "GB", "TB"];
-  let value = n / 1024;
-  let unit = 0;
+  let value = n / 1024, unit = 0;
   while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
   const shown = value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
   return shown + " " + units[unit];
 }
-function artifactDate(iso) {
-  return fmtMBT(String(iso || ""), "long") || "unknown date";
-}
+function artifactDate(iso) { return fmtMBT(String(iso || ""), "long") || "unknown date"; }
 function artifactTitle(item) {
-  const title = String((item && item.title) || "").trim();
-  return title || "Untitled artifact";
+  const title = String((item && item.title) || "").trim(); return title || "Untitled artifact";
 }
 function artifactList(raw) {
-  const items = raw && Array.isArray(raw.items)
-    ? raw.items.filter((row) => row && typeof row === "object" && row.id) : [];
-  const counts = (raw && raw.counts) || {};
-  const total = Number(counts.total);
-  return { items: items,
-           total: Number.isFinite(total) && total >= 0 ? total : items.length,
+  const items = raw && Array.isArray(raw.items) ? raw.items.filter((row) => row && typeof row === "object" && row.id) : [];
+  const counts = (raw && raw.counts) || {}, total = Number(counts.total);
+  return { items: items, total: Number.isFinite(total) && total >= 0 ? total : items.length,
            next: raw && raw.next ? String(raw.next) : "" };
 }
 // Cheap identity for a polled first page: cursor + count + id order. The poller
@@ -634,8 +632,7 @@ function artifactList(raw) {
 // (and no thumbnail re-request).
 function artifactSignature(data) {
   const items = data && Array.isArray(data.items) ? data.items : [];
-  return [String((data && data.next) || ""),
-          String((data && data.total) || 0),
+  return [String((data && data.next) || ""), String((data && data.total) || 0),
           items.map((item) => String((item && item.id) || "")).join(",")].join("|");
 }
 // Fold a polled first page over the rows already on screen: page one is
@@ -652,6 +649,267 @@ function mergeArtifactPage(current, data) {
   current.sig = sig;
   current.error = "";
   return true;
+}
+// Raster images render inline even when the artifact is larger than the
+// thumbnail route's inline-serve budget: the thumbnail is tried first and the
+// download route (the original bytes; <img> ignores Content-Disposition:
+// attachment) is the fallback. SVG stays a glyph.
+const ARTIFACT_RASTER_MIMES = { "image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1 };
+function artifactIsRasterImage(item) {
+  const mime = String((item && item.mime) || "").trim().toLowerCase();
+  return Boolean(ARTIFACT_RASTER_MIMES[mime]);
+}
+function artifactPreviewSources(item) {
+  if (item && item.file_path) return { src: item.kind === "image" ? artifactDownloadUrl(item) : "", fallback: "" };
+  const thumb = artifactThumbUrl(item);
+  if (thumb) {
+    return { src: thumb,
+             fallback: artifactIsRasterImage(item) ? artifactDownloadUrl(item) : "" };
+  }
+  return { src: artifactIsRasterImage(item) ? artifactDownloadUrl(item) : "",
+           fallback: "" };
+}
+// Document kinds the detail dialog renders inline instead of only downloading.
+function artifactDocKind(item) {
+  if (item && item.file_path) {
+    const k = String(item.kind || "");
+    return k === "pdf" || k === "markdown" || k === "text" ? k : "";
+  }
+  const mime = String((item && item.mime) || "").split(";")[0].trim().toLowerCase();
+  const type = String((item && item.type) || "").trim().toLowerCase();
+  if (mime === "application/pdf") return "pdf";
+  if (mime === "text/markdown" || mime === "text/x-markdown") {
+    return type === "document" || type === "text" || type === "" ? "markdown" : "";
+  }
+  return "";
+}
+// Markdown viewer: a small CommonMark subset ported from docs.render_markdown.
+// Every source byte is escaped and only http/https/mailto/relative links become
+// anchors; no raw HTML, event handlers or scripts survive.
+const ARTIFACT_SAFE_SCHEMES = { http: 1, https: 1, mailto: 1 };
+function artifactEscHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+function artifactSafeHref(url) {
+  const value = String(url == null ? "" : url).trim();
+  if (!value || /[\u0000-\u001f\u007f]/.test(value) || value.indexOf("\\") !== -1) return "";
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(value);
+  if (scheme) return ARTIFACT_SAFE_SCHEMES[scheme[1].toLowerCase()] ? value : "";
+  if (value.slice(0, 2) === "//") return "";
+  return value;
+}
+function artifactInlineMarkdown(text) {
+  const source = String(text == null ? "" : text).replace(/\u0000/g, "");
+  const stash = [];
+  const keep = (html) => {
+    stash.push(html);
+    return "\u0000" + (stash.length - 1) + "\u0000";
+  };
+  let out = source.replace(/`([^`\n]+)`/g, (m, code) =>
+    keep("<code>" + artifactEscHtml(code) + "</code>"));
+  // Images are never fetched (no third-party content); keep only their alt text.
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt) =>
+    keep('<span class="md-embed">' + artifactEscHtml(alt) + "</span>"));
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+    const target = artifactSafeHref(url);
+    const shown = artifactEscHtml(label);
+    if (!target) return keep('<span class="md-link-ref">' + shown + "</span>");
+    return keep('<a href="' + artifactEscHtml(target) +
+      '" target="_blank" rel="noopener noreferrer">' + shown + "</a>");
+  });
+  out = artifactEscHtml(out);
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^\w*])\*([^*\n]+)\*(?![\w*])/g, "$1<em>$2</em>");
+  out = out.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+  out = out.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  for (let pass = 0; pass < 6 && out.indexOf("\u0000") !== -1; pass += 1) {
+    out = out.replace(/\u0000(\d+)\u0000/g, (m, idx) => {
+      const kept = stash[Number(idx)];
+      return kept != null ? kept : "";
+    });
+  }
+  return out;
+}
+const ARTIFACT_FENCE_RE = /^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const ARTIFACT_HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const ARTIFACT_HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const ARTIFACT_LIST_RE = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/;
+const ARTIFACT_TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+function artifactTableRow(line) {
+  let body = String(line || "").trim();
+  if (body.charAt(0) === "|") body = body.slice(1);
+  if (body.slice(-1) === "|") body = body.slice(0, -1);
+  return body.split("|").map((cell) => cell.trim());
+}
+function artifactRenderTable(header, rows) {
+  const head = header.map((cell) => "<th>" + artifactInlineMarkdown(cell) + "</th>").join("");
+  const body = rows.map((row) => {
+    const cells = row.concat(Array(Math.max(0, header.length - row.length)).fill(""));
+    return "<tr>" + cells.slice(0, header.length)
+      .map((cell) => "<td>" + artifactInlineMarkdown(cell) + "</td>").join("") + "</tr>";
+  }).join("");
+  return '<div class="md-table"><table><thead><tr>' + head +
+    "</tr></thead><tbody>" + body + "</tbody></table></div>";
+}
+function artifactRenderList(block) {
+  const items = [];
+  block.forEach((line) => {
+    const match = ARTIFACT_LIST_RE.exec(line);
+    if (match) {
+      const indent = match[1].replace(/\t/g, "    ").length;
+      items.push([indent, /^\d/.test(match[2]), match[3].trim()]);
+    } else if (items.length && line.trim()) {
+      const last = items[items.length - 1];
+      items[items.length - 1] = [last[0], last[1], last[2] + " " + line.trim()];
+    }
+  });
+  const build = (index, indent, depth) => {
+    const firstOrdered = items[index][1];
+    const tag = firstOrdered ? "ol" : "ul";
+    let html = "<" + tag + ">";
+    while (index < items.length) {
+      const item = items[index];
+      if (item[0] < indent) break;
+      if (item[0] > indent || item[1] !== firstOrdered) break;
+      index += 1;
+      let nested = "";
+      if (index < items.length && items[index][0] > indent && depth < 24) {
+        const built = build(index, items[index][0], depth + 1);
+        nested = built.html;
+        index = built.index;
+      }
+      html += "<li>" + artifactInlineMarkdown(item[2]) + nested + "</li>";
+    }
+    html += "</" + tag + ">";
+    return { html: html, index: index };
+  };
+  let out = "";
+  let index = 0;
+  while (index < items.length) {
+    const built = build(index, items[index][0], 0);
+    out += built.html;
+    index = built.index;
+  }
+  return out;
+}
+function artifactStartsBlock(line) {
+  return Boolean(ARTIFACT_FENCE_RE.test(line) || ARTIFACT_HEADING_RE.test(line) ||
+    ARTIFACT_HR_RE.test(line) || ARTIFACT_LIST_RE.test(line) ||
+    /^\s*>/.test(line) || /^\s*\|/.test(line));
+}
+function artifactMarkdownHtml(source, depth) {
+  const level = Number(depth) || 0;
+  const lines = String(source == null ? "" : source)
+    .replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let index = 0;
+  const total = lines.length;
+  while (index < total) {
+    const line = lines[index];
+    if (!line.trim()) { index += 1; continue; }
+    const fence = ARTIFACT_FENCE_RE.exec(line);
+    if (fence) {
+      const marker = fence[1];
+      const language = String(fence[2] || "")
+        .replace(/[^A-Za-z0-9_+#.-]/g, "").slice(0, 20);
+      index += 1;
+      const code = [];
+      const closer = new RegExp("^\\s{0,3}" +
+        (marker.charAt(0) === "`" ? "`" : "~") + "{" + marker.length + ",}\\s*$");
+      while (index < total && !closer.test(lines[index])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      index += 1;
+      const cls = language ? ' class="language-' + language + '"' : "";
+      out.push("<pre><code" + cls + ">" + artifactEscHtml(code.join("\n")) +
+        "</code></pre>");
+      continue;
+    }
+    const heading = ARTIFACT_HEADING_RE.exec(line);
+    if (heading) {
+      const size = heading[1].length;
+      out.push("<h" + size + ">" + artifactInlineMarkdown(heading[2]) + "</h" + size + ">");
+      index += 1;
+      continue;
+    }
+    if (ARTIFACT_HR_RE.test(line)) {
+      out.push("<hr>");
+      index += 1;
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      if (level >= 12) {
+        out.push("<p>" + artifactInlineMarkdown(line.trim()) + "</p>");
+        index += 1;
+        continue;
+      }
+      const quoted = [];
+      while (index < total && /^\s*>/.test(lines[index])) {
+        quoted.push(lines[index].replace(/^\s*>\s?/, ""));
+        index += 1;
+      }
+      out.push("<blockquote>" + artifactMarkdownHtml(quoted.join("\n"), level + 1) +
+        "</blockquote>");
+      continue;
+    }
+    if (line.indexOf("|") !== -1 && index + 1 < total &&
+        ARTIFACT_TABLE_SEP_RE.test(lines[index + 1])) {
+      const header = artifactTableRow(line);
+      index += 2;
+      const rows = [];
+      while (index < total && lines[index].trim() &&
+             lines[index].indexOf("|") !== -1) {
+        rows.push(artifactTableRow(lines[index]));
+        index += 1;
+      }
+      out.push(artifactRenderTable(header, rows));
+      continue;
+    }
+    if (ARTIFACT_LIST_RE.test(line)) {
+      const block = [];
+      while (index < total && lines[index].trim()) {
+        if (!ARTIFACT_LIST_RE.test(lines[index]) && !block.length) break;
+        if (!ARTIFACT_LIST_RE.test(lines[index]) && !/^\s/.test(lines[index])) break;
+        block.push(lines[index]);
+        index += 1;
+      }
+      out.push(artifactRenderList(block));
+      continue;
+    }
+    const paragraph = [];
+    while (index < total && lines[index].trim() &&
+           !artifactStartsBlock(lines[index])) {
+      paragraph.push(lines[index].trim());
+      index += 1;
+    }
+    if (paragraph.length) {
+      out.push("<p>" + artifactInlineMarkdown(paragraph.join(" ")) + "</p>");
+      continue;
+    }
+    index += 1;
+  }
+  return out.join("\n");
+}
+// One viewer session at a time: a new open aborts the previous fetch and drops
+// its blob URL so a rapid open/close never paints stale content. The drawer
+// and the larger dialog keep separate sessions so closing one never revokes
+// the other's PDF blob.
+let artifactViewer = { seq: 0, abort: null, blobUrl: "" };
+const artifactModalViewer = { seq: 0, abort: null, blobUrl: "" };
+function artifactViewerReset(st) {
+  const v = st || artifactViewer;
+  v.seq += 1; if (v.abort) {
+    try { v.abort.abort(); } catch (e) { /* already settled */ }
+    v.abort = null;
+  }
+  if (v.blobUrl) {
+    try { URL.revokeObjectURL(v.blobUrl); } catch (e) { /* not blob */ }
+    v.blobUrl = "";
+  }
+  return v.seq;
 }
 // --8<-- end artifacts:pure
 
@@ -812,8 +1070,8 @@ function artifactNode(tag, cls, text) {
 
 function artifactPreview(item, contain) {
   const box = artifactNode("div", contain ? "art-preview" : "art-thumb");
-  const src = artifactThumbUrl(item);
-  if (!src) {
+  const sources = artifactPreviewSources(item);
+  if (!sources.src) {
     box.append(artifactNode("span", "art-glyph", artifactGlyph(item)));
     return box;
   }
@@ -821,11 +1079,17 @@ function artifactPreview(item, contain) {
   img.loading = "lazy";
   img.decoding = "async";
   img.alt = "";
-  img.src = src;
+  img.src = sources.src;
+  let triedFallback = false;
   img.addEventListener("error", () => {
+    if (!triedFallback && sources.fallback) {
+      triedFallback = true;
+      img.src = sources.fallback;
+      return;
+    }
     img.remove();
     box.append(artifactNode("span", "art-glyph", artifactGlyph(item)));
-  }, { once: true });
+  });
   box.append(img);
   return box;
 }
@@ -846,6 +1110,7 @@ function artifactArchiveButton(item) {
 
 function renderArtifactCard(item, tile) {
   const wrap = artifactNode("div", "art-tile");
+  if (typeof setFileLinkBase === "function") setFileLinkBase(wrap, (item && item.base) || "");
   wrap.dataset.tile = artifactTile(tile);
   const card = artifactNode("button", "art-card");
   card.type = "button";
@@ -869,6 +1134,7 @@ function renderArtifactCard(item, tile) {
 
 function renderArtifactRow(item) {
   const row = artifactNode("div", "art-row");
+  if (typeof setFileLinkBase === "function") setFileLinkBase(row, (item && item.base) || "");
   row.dataset.artifactId = String(item.id);
   row.append(artifactPreview(item, false));
   const open = artifactNode("button", "art-row-open");
@@ -1000,14 +1266,254 @@ async function loadArtifacts(opts) {
   }
 }
 
+// Document viewers live in the detail dialog: markdown is rendered to escaped
+// HTML, PDF is fetched to a Blob URL so the attachment header does not force a
+// download, and a clear fallback + Download link covers any failure.
+function artifactViewerNode(kind, item) {
+  const mark = kind === "pdf" ? "art-viewer-pdf" : (kind === "text" ? "art-viewer-text" : "art-viewer-markdown markdown");
+  const box = artifactNode("div", "art-viewer " + mark);
+  box.setAttribute("data-art-viewer", kind);
+  box.setAttribute("role", "region");
+  box.setAttribute("aria-label", (kind === "pdf" ? "PDF" : kind === "text" ? "Text" : "Markdown") + " preview: " + artifactTitle(item));
+  return box;
+}
+
+function artifactViewerShowFallback(box, item, message) {
+  box.classList.add("art-viewer-failed");
+  box.replaceChildren(artifactNode("p", "art-viewer-note", message));
+  const href = artifactDownloadUrl(item), gone = Boolean(item && item.gone);
+  if (href && !gone) {
+    const link = artifactNode("a", "art-viewer-dl", "Download");
+    link.href = href; link.setAttribute("download", ""); box.append(link);
+  }
+  const dl = gone && typeof $ === "function" ? $("#art-modal-download") : null;
+  const modal = dl && typeof $ === "function" ? $("#art-modal") : null;
+  if (dl && modal && modal.classList.contains("open")) dl.hidden = true;
+}
+
+function artifactViewerPdf(box, item, blobUrl) {
+  box.replaceChildren();
+  const frame = document.createElement("iframe");
+  frame.className = "art-pdf-frame"; frame.title = "PDF preview: " + artifactTitle(item);
+  frame.src = blobUrl;
+  frame.addEventListener("error", () => {
+    if (box.isConnected === false) return;
+    artifactViewerShowFallback(box, item,
+      "This PDF cannot be embedded in this browser. Use Download to open it.");
+  });
+  box.append(frame);
+}
+
+function artifactViewerStart(item, kind, box, st) {
+  const v = st || artifactViewer;
+  const url = artifactDownloadUrl(item);
+  if (!url) {
+    artifactViewerShowFallback(box, item,
+      "Inline preview is unavailable for this artifact.");
+    return;
+  }
+  v.abort = typeof AbortController === "function" ? new AbortController() : null;
+  const seq = v.seq, controller = v.abort;
+  box.replaceChildren(artifactNode("p", "art-viewer-note",
+    kind === "pdf" ? "Loading PDF…" : (kind === "text" ? "Loading file…" : "Loading document…")));
+  const options = { headers: headers() };
+  if (controller) options.signal = controller.signal;
+  fetch(url, options).then((res) => {
+    if (!res || !res.ok) {
+      if (typeof fileViewerError === "function") return fileViewerError(res);
+      throw new Error("HTTP " + (res ? res.status : 0));
+    }
+    return kind === "pdf" ? res.blob() : res.text();
+  }).then((payload) => {
+    if (seq !== v.seq || box.isConnected === false) return;
+    if (kind === "pdf") {
+      if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        throw new Error("blob URLs unavailable");
+      }
+      v.blobUrl = URL.createObjectURL(payload);
+      artifactViewerPdf(box, item, v.blobUrl);
+    } else if (kind === "text" && typeof fileViewerText === "function") {
+      fileViewerText(box, item, payload);
+    } else {
+      box.innerHTML = artifactMarkdownHtml(String(payload || ""));
+    }
+  }).catch((err) => {
+    if (seq !== v.seq || box.isConnected === false) return;
+    if (err && err.name === "AbortError") return;
+    if (item && item.file_path && typeof fileViewerHandleError === "function")
+      return fileViewerHandleError(box, item, err, artifactViewerShowFallback);
+    artifactViewerShowFallback(box, item,
+      kind === "pdf" ? "The PDF could not be loaded inline. Use Download to open it."
+                     : "The document could not be loaded inline. Use Download to open it.");
+  });
+}
+
+// Larger artifact dialog: same markdown/PDF viewers and a zoomable image
+// stage, with its own viewer session so the drawer preview stays intact.
+const ARTIFACT_ZOOM_MIN = 0.1;
+const ARTIFACT_ZOOM_MAX = 8;
+let artifactZoomState = null;
+let artifactModalTrigger = null;
+function artifactZoomSet(scale) {
+  const z = artifactZoomState;
+  if (!z || !z.img) return;
+  const next = Math.min(ARTIFACT_ZOOM_MAX, Math.max(ARTIFACT_ZOOM_MIN,
+    Number(scale) || 1));
+  z.zoom = next;
+  z.img.style.width = Math.max(1, Math.round(z.naturalW * next)) + "px";
+  z.img.style.height = Math.max(1, Math.round(z.naturalH * next)) + "px";
+  const val = $("#art-zoom-val"), out = $("#art-zoom-out"), fit = $("#art-zoom-fit");
+  if (val) val.textContent = Math.round(next * 100) + "%";
+  if (out) out.disabled = next <= ARTIFACT_ZOOM_MIN + 1e-6;
+  if (fit) fit.disabled = Math.abs(next - z.fit) < 0.005;
+  if (z.stage) z.stage.classList.toggle("zoomed", next > z.fit + 0.005);
+}
+function artifactZoomBy(factor) {
+  if (artifactZoomState) artifactZoomSet(artifactZoomState.zoom * (Number(factor) || 1));
+}
+function artifactZoomFit() {
+  const z = artifactZoomState;
+  if (!z || !z.img) return;
+  const stage = z.stage || {};
+  const sw = stage.clientWidth || 800, sh = stage.clientHeight || 600;
+  z.fit = Math.min(1, sw / (z.naturalW || sw), sh / (z.naturalH || sh)) || 1;
+  artifactZoomSet(z.fit);
+}
+function artifactZoomBind(stage) {
+  stage.addEventListener("wheel", (ev) => {
+    if (!artifactZoomState) return;
+    const dy = Math.max(-200, Math.min(200, Number(ev.deltaY) || 0));
+    if (!dy) return;
+    if (ev.preventDefault) ev.preventDefault();
+    artifactZoomBy(Math.pow(1.002, -dy));
+  }, { passive: false });
+  let drag = null;
+  stage.addEventListener("pointerdown", (ev) => {
+    const z = artifactZoomState;
+    if (!z || z.zoom <= z.fit + 0.005) return;
+    drag = { x: Number(ev.clientX) || 0, y: Number(ev.clientY) || 0,
+             l: stage.scrollLeft || 0, t: stage.scrollTop || 0 };
+    stage.classList.add("dragging");
+  });
+  stage.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    stage.scrollLeft = drag.l - ((Number(ev.clientX) || 0) - drag.x);
+    stage.scrollTop = drag.t - ((Number(ev.clientY) || 0) - drag.y);
+  });
+  const end = () => { drag = null; stage.classList.remove("dragging"); };
+  stage.addEventListener("pointerup", end);
+  stage.addEventListener("pointercancel", end);
+}
+function artifactModalImage(item) {
+  const stage = artifactNode("div", "art-zoom-stage");
+  stage.tabIndex = 0;
+  stage.setAttribute("role", "group");
+  stage.setAttribute("aria-label", "Zoomable image: " + artifactTitle(item));
+  const sources = artifactPreviewSources(item);
+  const img = document.createElement("img");
+  img.className = "art-zoom-img";
+  img.alt = artifactTitle(item);
+  img.draggable = false;
+  let triedFallback = false;
+  const failed = () => {
+    if (stage.isConnected === false) return;
+    artifactZoomState = null;
+    const bar = $("#art-zoom");
+    if (bar) bar.hidden = true;
+    if (item && item.file_path && typeof fileViewerImageFailed === "function" &&
+        fileViewerImageFailed(stage, item, artifactViewerShowFallback)) return;
+    stage.replaceChildren(artifactNode("span", "art-glyph", artifactGlyph(item)));
+  };
+  const ready = () => {
+    if (stage.isConnected === false) return;
+    const nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+    if (!nw || !nh) return;
+    artifactZoomState = { stage, img, naturalW: nw, naturalH: nh, fit: 1, zoom: 1 };
+    artifactZoomBind(stage);
+    artifactZoomFit();
+  };
+  img.addEventListener("error", () => {
+    if (!triedFallback && sources.fallback) {
+      triedFallback = true;
+      img.src = sources.fallback;
+      return;
+    }
+    failed();
+  });
+  img.addEventListener("load", ready);
+  stage.append(img);
+  if (!sources.src) { failed(); return stage; }
+  img.src = sources.src;
+  if (img.complete && img.naturalWidth) ready();
+  return stage;
+}
+function artifactDialogOpen(item, trigger) {
+  const modal = $("#art-modal"), body = $("#art-modal-body");
+  if (!item || !modal || !body) return;
+  artifactModalTrigger = trigger || document.activeElement || null;
+  artifactViewerReset(artifactModalViewer);
+  artifactZoomState = null;
+  body.replaceChildren();
+  if (typeof setFileLinkBase === "function") setFileLinkBase(body, (item && item.base) || "");
+  const title = $("#art-modal-title");
+  if (title) title.textContent = artifactTitle(item);
+  const kind = artifactDocKind(item);
+  const zoomable = !kind && Boolean(artifactPreviewSources(item).src);
+  const zoom = $("#art-zoom");
+  if (zoom) zoom.hidden = !zoomable;
+  if (item.fallback_message) {
+    artifactViewerShowFallback(body, item, String(item.fallback_message));
+  } else if (kind) {
+    const viewer = artifactViewerNode(kind, item);
+    body.append(viewer);
+    artifactViewerStart(item, kind, viewer, artifactModalViewer);
+  } else if (zoomable) {
+    body.append(artifactModalImage(item));
+  } else {
+    body.append(artifactPreview(item, true));
+  }
+  const dl = $("#art-modal-download"), href = artifactDownloadUrl(item);
+  if (dl) { dl.hidden = !href || Boolean(item.gone); if (href) dl.href = href; }
+  modal.classList.add("open");
+  const close = $("#art-modal-close");
+  if (close) close.focus();
+}
+function artifactDialogClose() {
+  const modal = $("#art-modal");
+  if (!modal || !modal.classList.contains("open")) return;
+  modal.classList.remove("open");
+  artifactViewerReset(artifactModalViewer);
+  artifactZoomState = null;
+  const body = $("#art-modal-body"), zoom = $("#art-zoom");
+  if (body) body.replaceChildren(); if (zoom) zoom.hidden = true;
+  const trigger = artifactModalTrigger;
+  artifactModalTrigger = null;
+  if (trigger && trigger.isConnected) trigger.focus();
+}
+
 function openArtifact(item) {
   if (!item) return;
   artifactFocus = document.activeElement;
+  artifactViewerReset();
   const body = $("#art-drawer-body");
   body.replaceChildren();
+  if (typeof setFileLinkBase === "function") setFileLinkBase(body, (item && item.base) || "");
   const title = artifactNode("h2", "", artifactTitle(item));
   title.id = "art-drawer-title";
-  body.append(title, artifactPreview(item, true));
+  const kind = artifactDocKind(item);
+  let viewer = null;
+  if (kind) {
+    viewer = artifactViewerNode(kind, item);
+    body.append(title, viewer);
+  } else {
+    body.append(title, artifactPreview(item, true));
+  }
+  const view = artifactNode("button", "art-view-open", "View");
+  view.type = "button";
+  view.title = "Open in a larger window";
+  view.setAttribute("aria-label", "View " + artifactTitle(item) + " in a larger window");
+  view.onclick = () => artifactDialogOpen(item, view);
+  body.append(view);
   const facts = artifactNode("dl", "art-facts");
   const fact = (label, value, cls) => {
     facts.append(artifactNode("dt", "", label), artifactNode("dd", cls || "", String(value)));
@@ -1033,12 +1539,19 @@ function openArtifact(item) {
   try {
     history.replaceState(null, "", "#artifacts/" + encodeURIComponent(item.id));
   } catch (e) { /* file:// or blocked history: the drawer still works */ }
+  if (viewer) artifactViewerStart(item, kind, viewer);
 }
 
 function closeArtifact() {
   const drawer = $("#art-drawer");
   if (!drawer || !drawer.classList.contains("open")) return;
+  const modal = $("#art-modal");
+  if (modal && modal.classList.contains("open")) {
+    artifactDialogClose();
+    return;
+  }
   drawer.classList.remove("open");
+  artifactViewerReset();
   const body = $("#art-drawer-body");
   if (body) body.replaceChildren();
   if (artifactFocus && artifactFocus.isConnected) artifactFocus.focus();
@@ -1079,6 +1592,19 @@ function initArtifacts() {
   const close = $("#art-close");
   if (close) close.onclick = closeArtifact;
   drawer.querySelectorAll("[data-art-close]").forEach((el) => { el.onclick = closeArtifact; });
+  const modal = $("#art-modal");
+  if (modal) {
+    const modalClose = $("#art-modal-close");
+    if (modalClose) modalClose.onclick = artifactDialogClose;
+    modal.querySelectorAll("[data-art-modal-close]")
+      .forEach((el) => { el.onclick = artifactDialogClose; });
+  }
+  const zoomIn = $("#art-zoom-in");
+  if (zoomIn) zoomIn.onclick = () => artifactZoomBy(1.25);
+  const zoomOut = $("#art-zoom-out");
+  if (zoomOut) zoomOut.onclick = () => artifactZoomBy(0.8);
+  const zoomFit = $("#art-zoom-fit");
+  if (zoomFit) zoomFit.onclick = artifactZoomFit;
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && drawer.classList.contains("open")) closeArtifact();
   });
@@ -1087,57 +1613,8 @@ function initArtifacts() {
 // History panel: done items, newest first, capped like the inbox. The data is
 // the existing read-only GET /api/messages?state=done (full rows, so
 // completed_at/updated_at are available); no new endpoint is needed.
-// Review rows lead the History panel, clearly above the completions, and are
-// never mixed into them: the done list filters on state == "done" only.
-function renderReviewSection(box, rows) {
-  if (!rows.length) return;
-  const head = document.createElement("div");
-  head.className = "review-head";
-  head.textContent = "Review";
-  const hint = document.createElement("span");
-  hint.className = "dim";
-  hint.textContent = "no reply needed · press Done";
-  head.append(hint);
-  head.append(reviewClearButton(rows.map((m) => m.id)));
-  box.append(head);
-  const list = document.createElement("ul");
-  list.className = "q-list";
-  list.id = "review-list";
-  rows.forEach((m) => {
-    const li = document.createElement("li");
-    li.className = "q-item";
-    const title = document.createElement("span");
-    title.className = "t";
-    title.textContent = m.subject;
-    const meta = document.createElement("span");
-    meta.className = "q-meta";
-    const state = document.createElement("span");
-    state.className = "badge user_review";
-    state.textContent = "user_review";
-    meta.append(state);
-    if (m.agent) {
-      const agent = document.createElement("span");
-      agent.textContent = "→ " + m.agent;
-      meta.append(agent);
-    }
-    if (m.created_at) {
-      const when = document.createElement("span");
-      stampAgo(when, m.created_at, " ago");
-      meta.append(when);
-    }
-    const duration = historyDurationNode(historyRowSeconds(m));
-    if (duration) meta.append(duration);
-    if (m.id) meta.append(reviewDoneButton(m.id));
-    li.append(title, meta);
-    if (m.id) {
-      li.setAttribute("data-history-msg", m.id);
-      li.onclick = () => openMessage(m.id, { trigger: li });
-    }
-    list.append(li);
-  });
-  box.append(list);
-}
-
+// The done list filters on state == "done" only; pending reviews live in the
+// Interact Review tab (desktop/split) and the mobile Waiting view.
 function historyPrefs() {
   if (!state.history.prefs) state.history.prefs = loadHistoryPrefs();
   return state.history.prefs;
@@ -1253,34 +1730,60 @@ function historyDurationNode(seconds) {
   el.title = "Total run time";
   return el;
 }
-// The row payload may not carry timing yet; the panel remembers what the
+function historyStatNode(className, text, title) {
+  if (!text) return null;
+  const el = document.createElement("span");
+  el.className = className;
+  el.textContent = text;
+  if (title) el.title = title;
+  return el;
+}
+// Expansion is keyed by message id in state-based memory, so a filter repaint
+// rebuilds a row still expanded instead of collapsing it.
+function historyExpandedIds() {
+  if (!state.history.expanded) state.history.expanded = new Set();
+  return state.history.expanded;
+}
+// The row payload may not carry totals yet; the panel remembers what the
 // message read resolved for each message id and reuses it across repaints.
 function historyTimingCache() {
   if (!state.history.timing) state.history.timing = {};
   return state.history.timing;
 }
-function historyRowSeconds(m) {
-  const known = historyRunSeconds(m);
-  if (known != null) return known;
-  const id = historyId(m);
+function historyCachedDetail(id) {
   if (!id) return null;
   const cache = state.history && state.history.timing;
   if (!cache || !Object.prototype.hasOwnProperty.call(cache, id)) return null;
-  return cache[id];
+  const entry = cache[id];
+  return entry && typeof entry === "object" ? entry : null;
+}
+function historyRowSeconds(m) {
+  const known = historyRunSeconds(m);
+  if (known != null) return known;
+  const entry = historyCachedDetail(historyId(m));
+  return entry && entry.seconds != null ? entry.seconds : null;
+}
+function historyRowTurns(m) {
+  const entry = historyCachedDetail(historyId(m));
+  return entry ? entry.turns : null;
+}
+function historyRowTokens(m) {
+  const entry = historyCachedDetail(historyId(m));
+  return entry ? entry.tokens : null;
 }
 const HISTORY_TIMING_CONCURRENCY = 4;
 const historyTimingPending = new Set();
 const historyTimingQueue = [];
 let historyTimingActive = 0;
-// Older history rows carry only the message id, so the panel fills the runtime
-// from the same message read the Result panel uses: bounded concurrency, one
-// read per message, and a miss stays hidden instead of retrying on repaint.
+// History rows carry no totals, so one bounded read per message fills the
+// details from the same message read the Result panel uses: duration, total
+// turns and total tokens, cached so a repaint never refetches and a miss stays
+// hidden.
 function historyFetchTimings(rows) {
   const cache = historyTimingCache();
   (Array.isArray(rows) ? rows : []).forEach((m) => {
     const id = historyId(m);
     if (!id) return;
-    if (historyRunSeconds(m) != null) return;
     if (Object.prototype.hasOwnProperty.call(cache, id)) return;
     if (historyTimingPending.has(id)) return;
     historyTimingPending.add(id);
@@ -1294,12 +1797,19 @@ function historyPumpTimings() {
     historyTimingActive += 1;
     api("/api/messages/" + encodeURIComponent(job.messageId))
       .then((data) => {
-        historyTimingCache()[job.messageId] =
-          historyRunSeconds({ run_id: job.runId, runs: data && data.runs });
+        const runs = data && data.runs;
+        const stats = historyMessageStats({ runs });
+        historyTimingCache()[job.messageId] = {
+          seconds: historyRunSeconds({ run_id: job.runId, runs }),
+          turns: stats.turns,
+          tokens: stats.tokens,
+        };
         historyApplyTiming(job.messageId);
       })
       .catch(() => {
-        historyTimingCache()[job.messageId] = null;
+        historyTimingCache()[job.messageId] = {
+          seconds: null, turns: null, tokens: null,
+        };
       })
       .finally(() => {
         historyTimingPending.delete(job.messageId);
@@ -1311,108 +1821,220 @@ function historyPumpTimings() {
 function historyApplyTiming(messageId) {
   const box = $("#history-rows");
   if (!box || typeof box.querySelectorAll !== "function") return;
-  const seconds = historyTimingCache()[messageId];
-  if (seconds == null) return;
-  box.querySelectorAll("li[data-history-msg]").forEach((li) => {
+  const entry = historyCachedDetail(messageId);
+  if (!entry) return;
+  box.querySelectorAll("li.q-item").forEach((li) => {
     if (li.getAttribute("data-history-msg") !== messageId) return;
-    const meta = li.querySelector(".q-meta");
-    if (!meta || meta.querySelector(".q-duration")) return;
-    const node = historyDurationNode(seconds);
-    if (!node) return;
-    const ref = meta.querySelector(".q-id") || meta.querySelector(".q-run") ||
-                meta.querySelector(".q-done");
-    if (ref) meta.insertBefore(node, ref);
-    else meta.append(node);
+    const details = li.querySelector(".q-details");
+    if (!details) return;
+    const ref = details.querySelector(".q-id") || details.querySelector(".q-done");
+    const add = (selector, node) => {
+      if (!node || details.querySelector(selector)) return;
+      if (ref) details.insertBefore(node, ref);
+      else details.append(node);
+    };
+    add(".q-duration", historyDurationNode(entry.seconds));
+    add(".q-turns", historyStatNode("q-turns",
+      historyTurnsText(entry.turns), "Total turns"));
+    add(".q-tokens", historyStatNode("q-tokens",
+      historyTokensText(entry.tokens), "Total tokens"));
   });
+}
+const HISTORY_MSG_SVG_NS = "http://www.w3.org/2000/svg";
+function historyMsgIcon() {
+  const svg = document.createElementNS(HISTORY_MSG_SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const path = document.createElementNS(HISTORY_MSG_SVG_NS, "path");
+  path.setAttribute("d", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z");
+  svg.appendChild(path);
+  return svg;
+}
+function historyFollowRunId(m) {
+  const direct = historyRunId(m);
+  if (direct) return direct;
+  const latest = historyLatestRun(m);
+  return latest ? String(latest.id || "").trim() : "";
+}
+function historyFollowIcon() {
+  const svg = document.createElementNS(HISTORY_MSG_SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const eye = document.createElementNS(HISTORY_MSG_SVG_NS, "path");
+  eye.setAttribute("d",
+    "M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z");
+  const pupil = document.createElementNS(HISTORY_MSG_SVG_NS, "circle");
+  pupil.setAttribute("cx", "12");
+  pupil.setAttribute("cy", "12");
+  pupil.setAttribute("r", "2.6");
+  svg.append(eye, pupil);
+  return svg;
+}
+// Following is a click, so the panel that shows the followed run comes
+// forward after openRun selects it.
+function historyRevealFollow() {
+  if (typeof selectDockPanel === "function") selectDockPanel("follow");
+  else if (typeof showPanel === "function") showPanel("follow");
+  const el = typeof panelEl === "function" ? panelEl("follow") : null;
+  if (el && typeof el.scrollIntoView === "function") {
+    try { el.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+  }
 }
 function historyRow(m) {
   const li = document.createElement("li");
   li.className = "q-item";
+  if (typeof setFileLinkBase === "function") {
+    setFileLinkBase(li, (m && m.link_base) || "");
+  }
   const label = historyLabel(m);
   const id = historyId(m);
+  const expanded = Boolean(id && historyExpandedIds().has(id));
+
+  // Collapsed rows show the subject (the disclosure control), finish clock
+  // and follow icon; every other field lives in the details block.
+  const head = document.createElement("div");
+  head.className = "q-history-head";
   const title = document.createElement("span");
   title.className = "t";
+  title.setAttribute("role", "button");
+  title.setAttribute("tabindex", "0");
+  title.setAttribute("aria-expanded", expanded ? "true" : "false");
+  title.setAttribute("aria-label",
+    (expanded ? "Hide details for " : "Show details for ") + label);
+  title.title = expanded ? "Hide details" : "Show details";
   title.textContent = label;
-  const meta = document.createElement("span");
-  meta.className = "q-meta";
-  const state = document.createElement("span");
-  state.className = "badge done";
-  state.textContent = m.state || "done";
+
+  const details = document.createElement("div");
+  details.className = "q-meta q-details";
+  if (id) details.id = "history-details-" + id;
+  details.hidden = !expanded;
+  if (id) title.setAttribute("aria-controls", details.id);
+  const toggleDetails = (ev) => {
+    // Toggling details must not also open the message detail.
+    if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+    const open = title.getAttribute("aria-expanded") !== "true";
+    title.setAttribute("aria-expanded", open ? "true" : "false");
+    title.setAttribute("aria-label",
+      (open ? "Hide details for " : "Show details for ") + label);
+    title.title = open ? "Hide details" : "Show details";
+    details.hidden = !open;
+    if (id) {
+      if (open) historyExpandedIds().add(id);
+      else historyExpandedIds().delete(id);
+    }
+  };
+  title.onclick = toggleDetails;
+  title.onkeydown = (ev) => {
+    if (!ev) return;
+    if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    toggleDetails(ev);
+  };
+
+  // Done is presumed in History, so only a different state earns a badge.
+  const stateText = String((m && m.state) || "").trim();
+  const badge = stateText && stateText !== "done"
+    ? document.createElement("span") : null;
+  if (badge) {
+    badge.className = "badge " + stateText;
+    badge.textContent = stateText;
+  }
+  const finishClock = historyClockText(m);
+  const clock = finishClock ? document.createElement("span") : null;
+  if (clock) {
+    clock.className = "q-history-clock";
+    clock.textContent = finishClock;
+  }
+  const runId = historyFollowRunId(m);
+  const follow = document.createElement("button");
+  follow.type = "button";
+  follow.className = "q-history-follow";
+  follow.appendChild(historyFollowIcon());
+  follow.title = runId ? "Follow task" : "No run to follow";
+  follow.setAttribute("aria-label",
+    runId ? "Follow task: " + label : "No run to follow: " + label);
+  follow.disabled = !runId;
+  if (runId) {
+    follow.onclick = (ev) => {
+      // Following opens the run panel; it must not toggle the details block.
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      if (typeof openRun === "function") {
+        Promise.resolve(openRun(runId, { trigger: follow })).catch(() => {});
+      }
+      historyRevealFollow();
+    };
+  }
+  head.append(title);
+  if (badge) head.append(badge);
+  if (clock) head.append(clock);
+  head.append(follow);
+
   const agent = document.createElement("span");
   agent.textContent = "→ " + (m.recipient || "?");
-  meta.append(state, agent);
+  details.append(agent);
   // Untagged work is the default today, so the chip is only there when the row
   // names a project; the project filter reads the same field.
   const project = historyProject(m);
   if (project) {
     const proj = document.createElement("span");
     proj.textContent = project;
-    meta.append(proj);
+    details.append(proj);
   }
   const when = document.createElement("span");
   const historyStamp = historyWhen(m);
   if (historyStamp) stampAgo(when, historyStamp, " ago");
   else when.textContent = "unknown time";
-  meta.append(when);
+  details.append(when);
   const duration = historyDurationNode(historyRowSeconds(m));
-  if (duration) meta.append(duration);
+  if (duration) details.append(duration);
+  const turns = historyStatNode("q-turns",
+    historyTurnsText(historyRowTurns(m)), "Total turns");
+  if (turns) details.append(turns);
+  const tokens = historyStatNode("q-tokens",
+    historyTokensText(historyRowTokens(m)), "Total tokens");
+  if (tokens) details.append(tokens);
   if (id) {
-    const ref = document.createElement("span");
+    const ref = document.createElement("button");
+    ref.type = "button";
     ref.className = "q-id";
-    ref.textContent = id;
-    meta.append(ref);
+    ref.classList.add("q-ref");
+    ref.appendChild(historyMsgIcon());
+    ref.title = label;
+    ref.setAttribute("aria-label", "Attach message to Send work");
+    ref.setAttribute("data-ref-id", id);
+    ref.setAttribute("aria-pressed", (state.sendRefs || []).some(
+      (row) => row && row.id === id) ? "true" : "false");
+    ref.onclick = (ev) => {
+      // The row still opens message detail; the icon is an attachment toggle,
+      // so its click must not reach the row handler.
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      const refs = toggleSendReference(id, label);
+      const on = Array.isArray(refs) &&
+        refs.some((row) => row && row.id === id);
+      ref.setAttribute("aria-pressed", on ? "true" : "false");
+    };
+    details.append(ref);
     li.title = label + " · " + id;
     li.setAttribute("data-history-msg", id);
   }
-  const runId = historyRunId(m);
-  if (runId) {
-    const run = document.createElement("button");
-    run.type = "button";
-    run.className = "q-run";
-    run.textContent = "run";
-    run.title = "Open " + runId;
-    run.setAttribute("data-run-id", runId);
-    run.onclick = (ev) => {
-      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-      openRun(runId, { trigger: run });
-    };
-    meta.append(run);
-  }
-  li.append(title, meta);
+  li.append(head, details);
   li.onclick = () => openMessage(m.id, { trigger: li });
   return li;
 }
 
-// Review rows come from the queue payload, the done rows from the history
-// read. Either read can land first, so the review block repaints on its own
-// whenever the queue payload changes instead of waiting for the next history
-// repaint: a page whose history read resolved first used to show no reviews
-// at all (the silent poll skips an unchanged page) until a full reload.
-function historyReviewNode(rows) {
-  const wrap = document.createElement("div");
-  wrap.id = "history-review";
-  wrap.className = "history-review";
-  wrap.setAttribute("data-sig", rows.map((m) => m.id).join(","));
-  renderReviewSection(wrap, rows);
-  return wrap;
-}
-function historyPaintReviews() {
-  const box = $("#history-rows") || $("#history");
-  if (!box || typeof box.querySelector !== "function") return;
-  const rows = reviewRows(state.queueRaw);
-  const sig = rows.map((m) => m.id).join(",");
-  const shown = box.querySelector("#history-review");
-  if (shown && shown.getAttribute("data-sig") === sig) return;
-  if (shown) shown.remove();
-  if (!rows.length) return;
-  // Review rows lead the panel, above every completed row.
-  box.insertBefore(historyReviewNode(rows), box.firstChild || null);
-  historyFetchTimings(rows);
-}
-
-// Painting is separate from reading, so the queue payload can repaint the
-// review rows without another history read; the project filter itself is
-// applied by the server and read again on change.
+// Painting is separate from reading, so a filter change repaints the done
+// rows without another history read; the project filter itself is applied by
+// the server and read again on change.
 function historyPaint() {
   const box = $("#history");
   if (!box) return;
@@ -1423,7 +2045,6 @@ function historyPaint() {
   const prefs = historyPrefs();
   const shownRows = historyProjectRows(history.rows, prefs.project);
   rowsBox.replaceChildren();
-  historyPaintReviews();
   if (!shownRows.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -1634,14 +2255,60 @@ async function loadOverview() {
       panelFailure("messages", err,
         unauthenticated ? "not authorized — open the panel with ?token=…" : "");
     }
+    syncVisiblePanels({ force: true });
   }
-  // Independent of /api/overview: the queue panel is useful on its own.
-  loadOutboxAcks();
-  loadQueue();
-  loadBacklog();
-  // A poll refreshes what is already on screen and never resets a paged view.
-  loadHistory({ silent: Boolean(state.history && state.history.rows.length) });
-  loadMetrics();
+  // Refresh only panels that are actually on screen: hidden workspaces do no
+  // network work on boot or on the overview poll.
+  syncVisiblePanels();
+}
+
+// One place decides which panel loaders run: the active workspace's painted
+// panels (or the selected mobile page). Cold loads never fetch History,
+// Metrics, Artifacts, Backlog, Queue, Project Services, PRs, Logs or Routines
+// when they are not on screen; opening one triggers its load.
+function syncVisiblePanels(opts) {
+  if (!(opts && opts.force) && !(state && state.overview)) return;
+  if (typeof document !== "undefined" && document && document.hidden) return;
+  const shown = (id) => (typeof panelOnScreen === "function" ? panelOnScreen(id) : false);
+  if (shown("outbox") && typeof loadOutboxAcks === "function") loadOutboxAcks();
+  if (shown("queue")) {
+    if (typeof loadQueue === "function") loadQueue();
+  } else if (typeof renderQueue === "function" && state.overview &&
+             typeof queueFromOverview === "function") {
+    // Keep the header totals without fetching the hidden Queue panel.
+    renderQueue(queueFromOverview(state.overview));
+  }
+  if (shown("backlog") && typeof loadBacklog === "function") loadBacklog();
+  if (shown("history") && typeof loadHistory === "function") {
+    loadHistory({ silent: Boolean(state.history && state.history.rows.length) });
+  }
+  if (shown("metrics") && typeof loadMetrics === "function") loadMetrics();
+  if (shown("artifacts") && typeof loadArtifacts === "function") {
+    loadArtifacts({ reset: true, silent: Boolean(state.artifacts && state.artifacts.items.length) });
+  }
+  if (shown("project-services") && typeof loadProjectServices === "function" &&
+      state.projectServices && !state.projectServices.data &&
+      !state.projectServices.loading && !state.projectServices.error) {
+    loadProjectServices();
+  }
+  if (shown("providers") && typeof loadProviders === "function" &&
+      state.providers && !state.providers.data && !state.providers.error) {
+    loadProviders();
+  }
+  if (shown("routines") && typeof loadRoutines === "function" &&
+      typeof routinesView !== "undefined" && !routinesView.data &&
+      !routinesView.loading && !routinesView.error) {
+    loadRoutines();
+  }
+  if (shown("logs") && typeof ensureLogsLoaded === "function") ensureLogsLoaded();
+  if (shown("tools") && typeof toolsEnsureLive === "function") toolsEnsureLive();
+  if (shown("notes") && typeof notesEnsureLoaded === "function") notesEnsureLoaded();
+  if (shown("compose")) {
+    if (typeof ensureSendProjectsLoaded === "function") ensureSendProjectsLoaded();
+    if (typeof ensureLowPowerLoaded === "function") ensureLowPowerLoaded();
+    if (typeof loadAnswers === "function") loadAnswers();
+  }
+  if (shown("prs") && typeof syncPrPoller === "function") syncPrPoller();
 }
 
 // ---- metrics panel -------------------------------------------------------
@@ -2005,7 +2672,16 @@ function renderMetrics(raw) {
   state.metrics.raw = raw;
   box.classList.remove("empty");
   box.innerHTML = "";
+  box.setAttribute("aria-busy", vm.warming ? "true" : "false");
   syncMetricsWindow(vm.days);
+  if (vm.warming) {
+    const loading = metricsText("div", "empty m-warming",
+      "Loading metrics for the last " + metricsDaysLabel(vm.days) + "…");
+    loading.id = "metrics-warming";
+    loading.setAttribute("role", "status");
+    box.appendChild(loading);
+    return;
+  }
   if (vm.empty) {
     const empty = metricsText("div", "empty",
       "No token usage recorded in the last " + metricsDaysLabel(vm.days) + ".");
@@ -2046,6 +2722,7 @@ function renderMetrics(raw) {
 function renderMetricsUnavailable(reason) {
   const box = $("#metrics");
   if (!box) return;
+  box.setAttribute("aria-busy", "false");
   box.innerHTML = "";
   const note = metricsText("div", "empty", "Metrics unavailable" +
     (reason ? " (" + reason + ")" : "") + ".");
@@ -2086,18 +2763,50 @@ function initMetricsWindow() {
     };
   });
 }
+// A warming payload is the server's bounded placeholder while the first
+// snapshot scans a large DB: its zero counts are not an empty window. Keep it
+// out of the 60s cache stamp and retry on a short timer until the real
+// payload arrives, then stop (no poll storm while winding down).
+const METRICS_WARM_RETRY_MS = 2500;
+let metricsWarmTimer = null;
+function clearMetricsWarmTimer() {
+  if (metricsWarmTimer != null) {
+    clearTimeout(metricsWarmTimer);
+    metricsWarmTimer = null;
+  }
+}
+function scheduleMetricsWarmRetry() {
+  if (metricsWarmTimer != null || document.hidden) return;
+  if (typeof panelPollTargets === "function" &&
+      panelPollTargets().indexOf("metrics") === -1) return;
+  metricsWarmTimer = setTimeout(() => {
+    metricsWarmTimer = null;
+    if (document.hidden) return;
+    if (typeof panelPollTargets === "function" &&
+        panelPollTargets().indexOf("metrics") === -1) return;
+    loadMetrics({ force: true });
+  }, METRICS_WARM_RETRY_MS);
+}
 async function loadMetrics(opts) {
   const force = opts === true || Boolean(opts && opts.force);
   const metrics = state.metrics;
   if (metrics.loading) return;
-  if (!force && metrics.raw && Date.now() - metrics.at < 60000) return;
+  if (!force && metrics.raw && !metrics.raw.warming &&
+      Date.now() - metrics.at < 60000) return;
+  clearMetricsWarmTimer();
   metrics.loading = true;
   try {
     const raw = await api("/api/metrics?days=" + metrics.days);
     metrics.raw = raw;
-    metrics.at = Date.now();
     metrics.error = "";
+    if (raw && raw.warming) {
+      // The placeholder is not fresh data: no 60s cache stamp, retry soon.
+      metrics.at = 0;
+    } else {
+      metrics.at = Date.now();
+    }
     renderMetrics(raw);
+    if (raw && raw.warming) scheduleMetricsWarmRetry();
   } catch (err) {
     metrics.error = err && err.message ? String(err.message) : "unavailable";
     renderMetricsUnavailable(metrics.error);
@@ -2106,3 +2815,379 @@ async function loadMetrics(opts) {
   }
 }
 
+// ---- panel auto-refresh -----------------------------------------------
+// The live panels poll the existing JSON endpoints instead of reloading; one
+// timer exists at a time and hidden browser tabs do no network work.
+// --8<-- panel-refresh:pure
+const PANEL_POLL_MS = 15000;
+let panelPoller = null;
+let panelPollKey = "";
+
+// Panels that are actually on screen and may be polled right now. Hidden
+// browser tabs do no network work at all.
+function panelPollTargets() {
+  if (document.hidden) return [];
+  const shown = (id) => (typeof panelOnScreen === "function"
+    ? panelOnScreen(id) : panelVisible(dock.hidden, id));
+  return ["artifacts", "metrics"].filter(shown);
+}
+
+function refreshPanels(opts) {
+  const force = Boolean(opts && opts.force);
+  const targets = panelPollTargets();
+  if (targets.indexOf("artifacts") !== -1) loadArtifacts({ reset: true, silent: true });
+  if (targets.indexOf("metrics") !== -1) loadMetrics({ force: force });
+}
+
+function stopPanelPoller() {
+  if (panelPoller != null) { clearInterval(panelPoller); panelPoller = null; }
+  if (typeof clearMetricsWarmTimer === "function") clearMetricsWarmTimer();
+}
+
+function startPanelPoller() {
+  stopPanelPoller();
+  panelPollKey = panelPollTargets().join(",");
+  if (!panelPollKey) return;
+  panelPoller = setInterval(refreshPanels, PANEL_POLL_MS);
+}
+
+// Call after any tab or mode change: only a different set of visible panels
+// restarts the timer, so ordinary renders do not reset the cadence.
+function syncPanelPoller() {
+  const key = panelPollTargets().join(",");
+  if (key === panelPollKey && (panelPoller != null || !key)) return;
+  if (!key) { panelPollKey = ""; stopPanelPoller(); return; }
+  startPanelPoller();
+}
+
+function initPanelRefresh() {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { stopPanelPoller(); return; }
+    startPanelPoller();
+    refreshPanels({ force: true });
+  });
+  window.addEventListener("focus", () => {
+    startPanelPoller();
+    refreshPanels({ force: true });
+  });
+  startPanelPoller();
+}
+// --8<-- end panel-refresh:pure
+
+// --8<-- follow-diff:pure
+const FOLLOW_DIFF_MAX_LINES = 400;
+const FOLLOW_DIFF_OLD_KEYS = ["old_str", "old_string", "oldText", "old_text", "old",
+  "old_content", "before", "search", "find"];
+const FOLLOW_DIFF_NEW_KEYS = ["new_str", "new_string", "newText", "new_text", "new",
+  "new_content", "after", "replace", "replacement"];
+const FOLLOW_DIFF_BODY_KEYS = ["content", "file_text", "contents", "text", "code", "body"];
+function followDiffSplit(text) {
+  const s = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+  if (!s) return [];
+  const lines = s.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+function followCapDiffLines(lines) {
+  if (lines.length <= FOLLOW_DIFF_MAX_LINES) return lines;
+  const kept = lines.slice(0, FOLLOW_DIFF_MAX_LINES);
+  kept.push({ no: "", kind: "gap", text: "… " + (lines.length - FOLLOW_DIFF_MAX_LINES) + " more lines" });
+  return kept;
+}
+function followDiffLCS(a, b) {
+  const ops = [];
+  let start = 0, endA = a.length, endB = b.length;
+  while (start < endA && start < endB && a[start] === b[start]) {
+    ops.push({ kind: "same", text: a[start] }); start++;
+  }
+  const tail = [];
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    tail.unshift({ kind: "same", text: a[endA - 1] }); endA--; endB--;
+  }
+  const n = endA - start, m = endB - start;
+  if (n && m && n * m <= 160000) {
+    const dp = [];
+    for (let i = 0; i <= n; i++) dp.push(new Array(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = a[start + i] === b[start + j]
+          ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[start + i] === b[start + j]) {
+        ops.push({ kind: "same", text: a[start + i] }); i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ kind: "del", text: a[start + i++] });
+      } else {
+        ops.push({ kind: "add", text: b[start + j++] });
+      }
+    }
+    while (i < n) ops.push({ kind: "del", text: a[start + i++] });
+    while (j < m) ops.push({ kind: "add", text: b[start + j++] });
+  } else {
+    for (let i = start; i < endA; i++) ops.push({ kind: "del", text: a[i] });
+    for (let j = start; j < endB; j++) ops.push({ kind: "add", text: b[j] });
+  }
+  return ops.concat(tail);
+}
+function followTextDiff(oldText, newText, startLine) {
+  const oldLines = followDiffSplit(oldText), newLines = followDiffSplit(newText);
+  const left = [], right = [];
+  let oldNo = Math.max(1, Number(startLine) || 1), newNo = oldNo, added = 0, removed = 0;
+  followDiffLCS(oldLines, newLines).forEach((op) => {
+    if (op.kind === "same") {
+      left.push({ no: oldNo++, kind: "context", text: op.text });
+      right.push({ no: newNo++, kind: "context", text: op.text });
+    } else if (op.kind === "del") {
+      left.push({ no: oldNo++, kind: "removed", text: op.text }); removed++;
+    } else {
+      right.push({ no: newNo++, kind: "added", text: op.text }); added++;
+    }
+  });
+  if (!left.length && !right.length) return null;
+  return { oldLines: followCapDiffLines(left), newLines: followCapDiffLines(right), added, removed };
+}
+function followPatchDiff(text) {
+  const raw = followDiffSplit(text);
+  const left = [], right = [];
+  let oldNo = 1, newNo = 1, added = 0, removed = 0, saw = false, inHunk = false;
+  const gap = () => {
+    if (!saw) return;
+    if (left.length) left.push({ no: "", kind: "gap", text: "⋯" });
+    if (right.length) right.push({ no: "", kind: "gap", text: "⋯" });
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const line = raw[i];
+    const nums = /^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@/.exec(line);
+    if (nums) {
+      gap(); oldNo = Number(nums[1]); newNo = Number(nums[2]); inHunk = true; continue;
+    }
+    if (/^@@/.test(line)) { gap(); inHunk = true; continue; }
+    if (/^\*\*\* /.test(line)) {
+      if (/^\*\*\* (?:Add File:|Update File:|Delete File:|Move to:)/.test(line)) gap();
+      if (/^\*\*\* End Patch/.test(line)) inHunk = false;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+")) {
+      right.push({ no: newNo++, kind: "added", text: line.slice(1) }); added++; saw = true;
+    } else if (line.startsWith("-")) {
+      left.push({ no: oldNo++, kind: "removed", text: line.slice(1) }); removed++; saw = true;
+    } else if (line.startsWith(" ")) {
+      const body = line.slice(1);
+      left.push({ no: oldNo++, kind: "context", text: body });
+      right.push({ no: newNo++, kind: "context", text: body }); saw = true;
+    }
+  }
+  if (!saw) return null;
+  return { oldLines: followCapDiffLines(left), newLines: followCapDiffLines(right), added, removed };
+}
+function followEditDiffObject(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const patchKeys = ["patch", "diff", "input", "patch_text"];
+  for (let i = 0; i < patchKeys.length; i++) {
+    if (typeof obj[patchKeys[i]] === "string" && obj[patchKeys[i]].trim()) {
+      const parsed = followPatchDiff(obj[patchKeys[i]]);
+      if (parsed) return parsed;
+    }
+  }
+  let oldText = null, newText = null, oldKey = "", newKey = "";
+  for (let i = 0; i < FOLLOW_DIFF_OLD_KEYS.length; i++) {
+    if (typeof obj[FOLLOW_DIFF_OLD_KEYS[i]] === "string") {
+      oldText = obj[FOLLOW_DIFF_OLD_KEYS[i]]; oldKey = FOLLOW_DIFF_OLD_KEYS[i]; break;
+    }
+  }
+  for (let i = 0; i < FOLLOW_DIFF_NEW_KEYS.length; i++) {
+    if (typeof obj[FOLLOW_DIFF_NEW_KEYS[i]] === "string") {
+      newText = obj[FOLLOW_DIFF_NEW_KEYS[i]]; newKey = FOLLOW_DIFF_NEW_KEYS[i]; break;
+    }
+  }
+  if (oldText != null && newText != null && oldKey !== newKey) {
+    return followTextDiff(oldText, newText);
+  }
+  if (newText != null && oldText == null &&
+      /insert|add|create/i.test(String(obj.command || obj.kind || ""))) {
+    return followTextDiff("", newText, obj.insert_line || obj.line || 1);
+  }
+  if (oldText == null && newText == null) {
+    const named = obj.path || obj.file_path || obj.file || obj.filename;
+    for (let i = 0; i < FOLLOW_DIFF_BODY_KEYS.length; i++) {
+      const key = FOLLOW_DIFF_BODY_KEYS[i];
+      if (typeof obj[key] === "string" && (obj[key] || named)) {
+        const parsed = followTextDiff("", obj[key], 1);
+        if (parsed) return parsed;
+      }
+    }
+  }
+  return null;
+}
+function followEditDiff(args) {
+  let obj = args;
+  if (typeof obj === "string") {
+    const text = obj.trim();
+    if (!text) return null;
+    if (text[0] === "{" || text[0] === "[") {
+      try { obj = JSON.parse(text); } catch (e) { return null; }
+    } else {
+      return followPatchDiff(text);
+    }
+  }
+  if (Array.isArray(obj)) {
+    const patch = followPatchDiff(obj.map((v) => typeof v === "string" ? v : "").join("\n"));
+    return patch || null;
+  }
+  if (!obj || typeof obj !== "object") return null;
+  if (Array.isArray(obj.changes) && obj.changes.length) {
+    const left = [], right = [];
+    let added = 0, removed = 0, saw = false;
+    for (let i = 0; i < obj.changes.length; i++) {
+      const change = obj.changes[i];
+      const part = typeof change === "string"
+        ? followPatchDiff(change) : followEditDiffObject(change);
+      if (!part) continue;
+      if (saw) {
+        if (left.length) left.push({ no: "", kind: "gap", text: "⋯" });
+        if (right.length) right.push({ no: "", kind: "gap", text: "⋯" });
+      }
+      part.oldLines.forEach((l) => { if (l.kind !== "gap") left.push(l); });
+      part.newLines.forEach((l) => { if (l.kind !== "gap") right.push(l); });
+      added += part.added; removed += part.removed; saw = true;
+    }
+    if (!saw) return null;
+    return { oldLines: followCapDiffLines(left), newLines: followCapDiffLines(right), added, removed };
+  }
+  return followEditDiffObject(obj);
+}
+// --8<-- end follow-diff:pure
+
+// --8<-- follow-model-call:dom
+// In-flight model-call spinner rows, paired by turnId when present else seq;
+// thinking/call-end/assistant/tool events and terminal status remove them.
+const followModelCalls = { runId: "", active: [], pending: null };
+
+function followCallTurnId(ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const raw = d.turnId !== undefined ? d.turnId : (d.turn_id !== undefined ? d.turn_id : d.turn);
+  return raw == null ? "" : followCollapseSpace(raw);
+}
+
+function followCallKey(ev) {
+  const turnId = followCallTurnId(ev);
+  if (turnId) return "turn:" + turnId;
+  const seq = ev && ev.seq != null ? String(ev.seq) : "";
+  return seq ? "seq:" + seq : "anon";
+}
+
+function followModelCallsLive() {
+  const status = String(followActivity.status || "").trim().toLowerCase();
+  if (!status) return true;
+  return followStatusInfo(status).cls === "running";
+}
+
+function followDetachCallNode(node) {
+  if (!node) return;
+  const parent = node.parentNode;
+  if (parent && typeof parent.removeChild === "function") {
+    try { parent.removeChild(node); } catch (e) { /* already detached */ }
+  } else {
+    node.hidden = true;
+  }
+}
+
+function followDropModelCalls(match) {
+  const kept = [];
+  (followModelCalls.active || []).forEach((entry) => {
+    if (!match || match(entry)) followDetachCallNode(entry.node);
+    else kept.push(entry);
+  });
+  followModelCalls.active = kept;
+}
+
+function followSyncModelCalls() {
+  const runId = String(followActivity.runId || "");
+  if (followModelCalls.runId !== runId) {
+    followModelCalls.runId = runId;
+    followModelCalls.active = [];
+    followModelCalls.pending = null;
+  }
+  if (!followModelCallsLive()) followDropModelCalls(null);
+}
+
+function followMatchModelCall(ev) {
+  const active = followModelCalls.active || [];
+  if (!active.length) return null;
+  const turnId = followCallTurnId(ev);
+  if (turnId) {
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i].turnId === turnId) return active[i];
+    }
+    return null;
+  }
+  return active[active.length - 1];
+}
+
+function followThinkingText(ev) {
+  const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  const raw = d.content !== undefined ? d.content
+    : (d.text !== undefined ? d.text : d.thinking);
+  return String(raw == null ? "" : raw).trim();
+}
+
+function followNoteModelCall(ev) {
+  if (!ev || !ev.type) return;
+  const t = String(ev.type);
+  followSyncModelCalls();
+  if (t === "model.call_start") {
+    const key = followCallKey(ev);
+    if (!followModelCallsLive()) { followModelCalls.pending = null; return; }
+    followDropModelCalls((entry) => entry.key === key);
+    followModelCalls.pending = {
+      key: key,
+      turnId: followCallTurnId(ev),
+      seq: ev.seq != null ? ev.seq : null,
+    };
+    return;
+  }
+  followModelCalls.pending = null;
+  if (t === "assistant.reasoning" || t === "assistant.thought_delta" ||
+      t === "assistant.reasoning_delta") {
+    if (!followThinkingText(ev)) return;
+    const match = followMatchModelCall(ev);
+    if (match) followDropModelCalls((entry) => entry === match);
+    return;
+  }
+  if (t === "model.call_finished" || t === "model.call_failure") {
+    const match = followMatchModelCall(ev);
+    if (match) followDropModelCalls((entry) => entry === match);
+    return;
+  }
+  if (t === "model.call_final_result") {
+    followDropModelCalls(null);
+    return;
+  }
+  if (/^(assistant\.|tool\.)|^result$/.test(t)) followDropModelCalls(null);
+}
+
+function followModelCallStartNode(ev) {
+  const pending = followModelCalls.pending;
+  followModelCalls.pending = null;
+  if (!pending || pending.key !== followCallKey(ev)) return null;
+  const row = document.createElement("div");
+  row.className = "ev model-call running";
+  if (row.setAttribute) {
+    row.setAttribute("role", "status");
+    row.setAttribute("aria-live", "polite");
+    row.setAttribute("aria-label", "Waiting for model response");
+  }
+  const spinner = followElement("span", "ev-model-spinner");
+  if (spinner.setAttribute) spinner.setAttribute("aria-hidden", "true");
+  row.appendChild(spinner);
+  row.appendChild(followElement("span", "ev-model-label", "Waiting for model…"));
+  followModelCalls.active.push({
+    key: pending.key, turnId: pending.turnId, seq: pending.seq, node: row,
+  });
+  return row;
+}
+// --8<-- end follow-model-call:dom

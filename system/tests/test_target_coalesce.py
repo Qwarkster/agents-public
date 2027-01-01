@@ -15,15 +15,38 @@ FRONTEND_BODY = (
     "Restart the home :8787 panel to a7a672d; the tabs scroll fix is on main. "
     "Confirm the served page contains box.classList.remove(\"empty\")."
 )
+# The Lantern Phase 1 approved-plan boilerplate: 'serve' inside llama-server,
+# ':20' inside the timestamp, and the date prefix of the artifact id all looked
+# like a deployment target before 2027-01-01.
+LANTERN_BOILERPLATE = (
+    "Deliver the Lantern Phase 1 slice. Approved plan: optional loopback "
+    "llama-server in phase 3. Observe the window opening 2027-01-01T05:20:49Z "
+    "and record art-20270101-b5baf0 as the artifact. Do not merge; open a "
+    "reviewable PR with tests."
+)
 
 
 class TargetCoalesceTests(OrgTestCase):
-    def send(self, sender: str, subject: str, body: str, message_type: str = "task") -> str:
+    def send(
+        self,
+        sender: str,
+        subject: str,
+        body: str,
+        message_type: str = "task",
+        refs: dict | None = None,
+    ) -> str:
+        payload = {
+            "to": "main",
+            "from": sender,
+            "type": message_type,
+            "subject": subject,
+            "body": body,
+        }
+        if refs is not None:
+            payload["refs"] = refs
         return inbox.enqueue(
             self.conn,
-            Envelope.from_dict(
-                {"to": "main", "from": sender, "type": message_type, "subject": subject, "body": body}
-            ),
+            Envelope.from_dict(payload),
             self.mailbox,
             ["main"],
         )
@@ -81,6 +104,65 @@ class TargetCoalesceTests(OrgTestCase):
         )
         self.assertIsNone(inbox.restart_target("no deployment here"))
         self.assertIsNone(inbox.restart_target("restart the panel on :8787"))
+
+    def test_boilerplate_is_not_a_restart_target(self) -> None:
+        # 'serve' (llama-server), ':20' (timestamp) and '20270101' (artifact id)
+        # must not add up to a deployment target.
+        self.assertIsNone(inbox.restart_target(LANTERN_BOILERPLATE, "lantern"))
+        self.assertIsNone(
+            inbox.restart_target(f"Restart llama-server.\n\n{LANTERN_BOILERPLATE}", "lantern")
+        )
+
+    def test_four_digit_site_and_commit_sha_is_a_restart_target(self) -> None:
+        self.assertEqual(
+            inbox.restart_target("fast-forward the panel on :8787 to 614102c", "agents"),
+            {"project": "agents", "site": "8787", "sha": "614102c"},
+        )
+        self.assertEqual(
+            inbox.restart_target("deploy office port 18787 at a7a672d"),
+            {"project": "", "site": "18787", "sha": "a7a672d"},
+        )
+
+    def test_gated_sibling_tasks_with_shared_boilerplate_stay_queued(self) -> None:
+        first = self.send("main", "Lantern Phase 1A", LANTERN_BOILERPLATE)
+        gated = [
+            self.send(
+                "main",
+                f"Lantern Phase 1 chain link {index}",
+                LANTERN_BOILERPLATE,
+                refs={"depends_on": [f"msg:{first}"]},
+            )
+            for index in range(2, 5)
+        ]
+        self.assertEqual(self.message_row(first)["state"], "queued")
+        for message_id in gated:
+            row = self.message_row(message_id)
+            self.assertEqual(row["state"], "queued")
+            self.assertIsNone(row["cancel_reason"])
+        self.assertEqual(self.states(), ["queued", "queued", "queued", "queued"])
+
+    def test_ungated_task_is_not_coalesced_into_gated_peer(self) -> None:
+        gated = self.send(
+            "main",
+            "Restart home :8787 to a7a672d",
+            PM_BODY,
+            refs={"depends_on": ["pr:Qwarkster/agents#1"]},
+        )
+        ungated = self.send("main", "Restart home :8787 to a7a672d now", PM_BODY)
+        self.assertEqual(self.message_row(gated)["state"], "queued")
+        self.assertEqual(self.message_row(ungated)["state"], "queued")
+        self.assertEqual(self.states(), ["queued", "queued"])
+
+    def test_chain_apply_link_is_not_coalesced(self) -> None:
+        first = self.send("main", "Lantern Phase 1A", LANTERN_BOILERPLATE)
+        link = self.send(
+            "main",
+            "Lantern Phase 1 chain apply link",
+            LANTERN_BOILERPLATE,
+            refs={"chain_apply": first},
+        )
+        self.assertEqual(self.message_row(first)["state"], "queued")
+        self.assertEqual(self.message_row(link)["state"], "queued")
 
 
 if __name__ == "__main__":

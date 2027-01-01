@@ -106,7 +106,10 @@ Rules:
   `state.json`, `journal/YYYY-MM-DD.md` and `briefs/`. The parsed
   `facts.md.parsed.json` cache lives under `runtime/cache/memory/`. Scratch
   patches, completion emails, reports, evidence and deploy outputs belong in
-  `agents/<agent>/artifacts/` or `runtime/artifacts/`.
+  `agents/<agent>/artifacts/` or `runtime/artifacts/`, never at the checkout
+  root: an untracked root-level path can block `checkout_guard.recover()` and
+  `agentsctl update` (root-level `artifacts/` is tolerated and flagged by
+  `./agentsctl health`).
 - `agents/<name>/memory/journal/` — append-only, written by the supervisor after each run.
 - `agents/<name>/memory/facts.md` — durable, curated facts for that agent.
 - `shared/memory/` — org-wide facts and decisions, readable by everyone.

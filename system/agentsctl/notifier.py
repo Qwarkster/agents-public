@@ -24,7 +24,7 @@ NETWORK_TIMEOUT = 10.0
 # Watermark for ``alert_once``; runtime/ so it never shows up as code drift.
 ALERTS_FILE = "health-alerts.json"
 
-DEFAULT_EVENTS = {"done", "user_review", "needs_input", "failed", "report", "escalation"}
+DEFAULT_EVENTS = {"done", "user_review", "user_answer", "needs_input", "failed", "report", "escalation"}
 
 
 @dataclass
@@ -320,6 +320,7 @@ _ACTION_PREFIXES = (
     "Reply to this email with the decision;",
     "Review it with `agentsctl show ",
     "Review only; no reply needed.",
+    "Answer ready; no reply needed.",
     "Retry with `agentsctl retry ",
     "No action needed. Ticket ",
 )

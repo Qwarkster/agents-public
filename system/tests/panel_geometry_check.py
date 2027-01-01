@@ -34,6 +34,11 @@ system/agentsctl/static/index.html in headless Chromium at 1440x900,
     needs_input message lights the Respond tab with a short ask up front and
     the full details collapsed, mirroring the cue in the header when Send work
     is hidden.
+  * Interact sharing a Box with another panel computes the same member slice
+    (delta < 1px) at flex and 30/40/50 pinned widths, fills the band alone in
+    a Box, keeps the dock-band height unboxed and pinned, and scrolls long
+    content inside its .panel-body while the head stays pinned. Run just this
+    fixture with --only-interact.
 
 Chromium comes from $PANEL_CHROMIUM or the Playwright cache; without a browser
 the check skips (exit 0) instead of failing a host that has none.
@@ -418,6 +423,13 @@ setTimeout(function () {
     out.composeTabs = Array.prototype.map.call(
       document.querySelectorAll("#compose-tabs [data-compose-tab]"),
       function (el) { return el.dataset.composeTab; });
+    // Resting state: nothing waiting, so only New is offered in the header.
+    out.restingTabs = Array.prototype.filter.call(
+      document.querySelectorAll("#compose-tabs [data-compose-tab]"),
+      function (el) { return !el.hidden; }).map(function (el) {
+        return el.dataset.composeTab;
+      });
+    out.restingRespondHidden = !!document.querySelector("#compose-tab-respond").hidden;
     out.respondEmptyServed = !!document.querySelector("#respond-empty");
     var msg = { id: "msg_probe", state: "needs_input", subject: "Probe task",
                 body: "Long body text with background and links.", attempts: 1,
@@ -430,6 +442,7 @@ setTimeout(function () {
       result: { status: "blocked", summary: "Why it is blocked.",
                 explanation: "More explanation text.",
                 questions: ["Short ask? Detail after.", "Second question?"] } });
+    setComposeTab("respond");
     renderRespond();
     var tab = document.querySelector("#compose-tab-respond");
     var badge = document.querySelector("#respond-badge");
@@ -453,6 +466,23 @@ setTimeout(function () {
     hidePanel("compose");
     showPanel("compose");
     out.restoredCue = !!(add && add.classList.contains("needs"));
+    // Answering the last waiting item hides the tab at once and falls back
+    // to New, matching a fresh zero-waiting load (no lingering sent entry).
+    answeredMessages.set(msg.id, { text: "Answered.", attempts: 1 });
+    state.overview.messages = [];
+    renderRespond();
+    out.answeredTabHidden = tab.hidden;
+    out.answeredEntry = !!document.querySelector("#d-answer .answer-box.answered");
+    out.answeredActiveTab = composeTab;
+    out.answeredSendPaneShown = !document.querySelector("#compose-pane-send").hidden;
+    out.answeredRespondPaneHidden = document.querySelector("#compose-pane-respond").hidden;
+    answeredMessages.clear();
+    respondSelectedId = "";
+    respondSelectedMessage = null;
+    renderRespond();
+    out.droppedTabHidden = tab.hidden;
+    out.droppedActiveTab = composeTab;
+    out.droppedSendPaneShown = !document.querySelector("#compose-pane-send").hidden;
   } catch (e) { out.error = String(e && e.stack || e); }
   var pre = document.createElement("pre");
   pre.id = "scenario";
@@ -460,6 +490,321 @@ setTimeout(function () {
   document.body.appendChild(pre);
 }, 900);
 </script>"""
+
+
+# Interact (Send work) sharing a Box with another panel: the regression this
+# scenario pins is the 10px height delta that came from the composer having no
+# .panel-body and a stripped top padding while its siblings kept .panel's
+# padding and body chain. A single fixture covers the pair, pinned container
+# widths, Interact alone in a Box, unboxed Interact and its scroll chain.
+INTERACT_SEED = """<script>
+try { localStorage.setItem("agents.dock.v1", JSON.stringify({
+  rev: 3,
+  workspace: "w1",
+  order: ["queue", "inbox"],
+  placement: { queue: "w1", inbox: "w1", compose: "w1" },
+  boxes: ["box1", "box2"],
+  boxPlacement: { box1: "w1", box2: "w1" },
+  boxAt: { box1: 0, box2: 1 },
+  boxParent: { queue: "box1", compose: "box1", inbox: "box2" },
+  hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} }
+})); } catch (e) {}
+</script>"""
+
+INTERACT_SCENARIO = r"""
+<script>
+setTimeout(function () {
+  var out = {errors: [], states: {}};
+  function n(v) { return Math.round(v * 100) / 100; }
+  function rect(el) {
+    var b = el.getBoundingClientRect();
+    return {x: n(b.x), y: n(b.y), w: n(b.width), h: n(b.height),
+            right: n(b.right), bottom: n(b.bottom)};
+  }
+  function shown(el) {
+    if (!el) return false;
+    var cs = getComputedStyle(el);
+    var b = el.getBoundingClientRect();
+    return cs.display !== "none" && cs.visibility !== "hidden" &&
+           b.width > 1 && b.height > 1;
+  }
+  function members(box) {
+    if (!box) return [];
+    return Array.prototype.filter.call(
+      box.querySelectorAll(".box-body > .panel, .box-body > .composer"),
+      shown).map(function (el) {
+        return {id: el.dataset.panel || el.dataset.dock || el.id,
+                rect: rect(el), paddingTop: getComputedStyle(el).paddingTop};
+      });
+  }
+  function bandOf(main) {
+    var cs = getComputedStyle(main);
+    return {w: n(main.clientWidth - parseFloat(cs.paddingLeft) -
+                 parseFloat(cs.paddingRight)),
+            h: n(main.clientHeight - parseFloat(cs.paddingTop) -
+                 parseFloat(cs.paddingBottom)),
+            gap: parseFloat(cs.columnGap) || 0};
+  }
+  function snap(tag) {
+    var box = document.querySelector('#left .box[data-panel="box1"]');
+    var body = box ? box.querySelector(".box-body") : null;
+    var main = document.querySelector("main");
+    var compose = document.querySelector("#compose-panel");
+    out.states[tag] = {
+      box: box && shown(box) ? rect(box) : null,
+      body: body && shown(body) ? rect(body) : null,
+      gap: body ? (parseFloat(getComputedStyle(body).rowGap) || 0) : 0,
+      members: members(box),
+      compose: compose && shown(compose) ? rect(compose) : null,
+      composeInBox: !!(compose && compose.closest(".box")),
+      band: bandOf(main),
+      overflowDoc: document.documentElement.scrollWidth -
+                   document.documentElement.clientWidth
+    };
+  }
+  function setWidth(id, value) {
+    var btn = document.querySelector(
+      '#left .box[data-panel="' + id + '"] [data-panel-width="' + id +
+      '"] [data-width="' + value + '"]');
+    if (!btn) throw new Error("no width button " + id + "=" + value);
+    btn.click();
+  }
+  try {
+    snap("pair-flex");
+    ["30", "40", "50"].forEach(function (pct) {
+      setWidth("box1", pct);
+      snap("box1-" + pct);
+    });
+    setWidth("box1", "flex");
+
+    // Long content must scroll inside Interact's own .panel-body while the
+    // head stays pinned above the scrollport.
+    var panel = document.querySelector("#compose-panel");
+    var paneBody = panel.querySelector(":scope > .panel-body");
+    var head = panel.querySelector(":scope > .panel-head");
+    var tall = document.createElement("div");
+    tall.style.height = "1600px";
+    document.querySelector("#compose-pane-send").appendChild(tall);
+    var headTopBefore = head ? n(head.getBoundingClientRect().top) : null;
+    var scrolled = false;
+    var scrollH = 0, clientH = 0, overflowY = "";
+    if (paneBody) {
+      overflowY = getComputedStyle(paneBody).overflowY;
+      scrollH = n(paneBody.scrollHeight);
+      clientH = n(paneBody.clientHeight);
+      paneBody.scrollTop = 500;
+      scrolled = paneBody.scrollTop > 0;
+    }
+    out.scroll = {
+      bodyFound: !!paneBody,
+      overflowY: overflowY,
+      scrollH: scrollH,
+      clientH: clientH,
+      scrolled: scrolled,
+      headTopBefore: headTopBefore,
+      headTopAfter: head ? n(head.getBoundingClientRect().top) : null,
+      panelScrollTop: n(panel.scrollTop),
+      panes: ["send", "respond", "review", "answer"].filter(function (t) {
+        return !!(paneBody && paneBody.querySelector("#compose-pane-" + t));
+      })
+    };
+    tall.remove();
+    if (paneBody) paneBody.scrollTop = 0;
+
+    // The four section tabs still toggle their panes through the wrapper.
+    var reviewTab = document.querySelector("#compose-tab-review");
+    if (reviewTab) reviewTab.hidden = false;
+    var toReview = typeof setComposeTab === "function" &&
+                   setComposeTab("review");
+    var reviewShown = !document.querySelector("#compose-pane-review").hidden;
+    var sendHidden = document.querySelector("#compose-pane-send").hidden;
+    var backToSend = typeof setComposeTab === "function" &&
+                     setComposeTab("send");
+    out.tabs = {toReview: !!toReview, reviewShown: reviewShown,
+                sendHidden: sendHidden, backToSend: !!backToSend,
+                sendShown: !document.querySelector("#compose-pane-send").hidden,
+                respondHidden: document.querySelector("#compose-pane-respond").hidden,
+                answerHidden: document.querySelector("#compose-pane-answer").hidden};
+
+    // Interact alone in a Box still fills the container body.
+    movePanelIntoBox("queue", "box2");
+    snap("alone");
+    // Closing the Box unboxes Interact back to its dock slot.
+    removeBox("box1");
+    snap("unboxed");
+    // A pinned width on unboxed Interact changes width only.
+    if (typeof applyPanelWidth === "function") {
+      applyPanelWidth("compose", "30");
+      snap("unboxed-30");
+      applyPanelWidth("compose", "flex");
+    }
+  } catch (e) { out.errors.push(String(e && e.stack || e)); }
+  var pre = document.createElement("pre");
+  pre.id = "interact";
+  pre.textContent = JSON.stringify(out);
+  document.body.appendChild(pre);
+}, 1200);
+</script>"""
+
+
+def check_interact_box(tag, data, desktop, failures):
+    """Interact in a Box computes the same slice as any sibling panel."""
+    if data.get("errors"):
+        failures.append("%s interact: probe error %r"
+                        % (tag, data["errors"]))
+        return ""
+    if not desktop:
+        # Mobile/stacked presentation is covered by the box/deck checks; this
+        # fixture only asserts the desktop flex/box geometry above.
+        return "stacked/mobile fixture booted"
+    states = data.get("states") or {}
+    pair = states.get("pair-flex")
+    if not pair or not pair.get("compose") or len(pair.get("members") or []) != 2:
+        failures.append("%s interact pair: fixture did not render a two-panel "
+                        "box (members %r)"
+                        % (tag, [m["id"] for m in (pair or {}).get(
+                            "members") or []]))
+        return ""
+    facts = []
+    ids = [m["id"] for m in pair["members"]]
+    if "compose" not in ids:
+        failures.append("%s interact pair: Interact is not a member (%r)"
+                        % (tag, ids))
+        return ""
+    base_h = pair["compose"]["h"] if pair.get("compose") else None
+    base_box_w = pair["box"]["w"]
+    base_box_h = pair["box"]["h"]
+
+    def check_pair(label, st):
+        members = st.get("members") or []
+        if len(members) != 2:
+            failures.append("%s %s: members %r" % (tag, label,
+                                                   [m["id"] for m in members]))
+            return
+        heights = [m["rect"]["h"] for m in members]
+        if max(heights) - min(heights) >= 1:
+            failures.append("%s %s: Interact and sibling heights differ %r "
+                            "(delta %r)" % (tag, label, heights,
+                                            max(heights) - min(heights)))
+        body = st.get("body")
+        if body:
+            filled = sum(heights) + st["gap"] * (len(heights) - 1)
+            if abs(filled - body["h"]) > 1:
+                failures.append("%s %s: stack fills %r of %r body"
+                                % (tag, label, filled, body["h"]))
+        for member in members:
+            if abs(member["rect"]["w"] - body["w"]) > 1:
+                failures.append("%s %s: %s width %r != body %r"
+                                % (tag, label, member["id"],
+                                   member["rect"]["w"], body["w"]))
+        compose_h = st["compose"]["h"]
+        if abs(compose_h - base_h) >= 1:
+            failures.append("%s %s: Interact height moved with width (%r -> "
+                            "%r)" % (tag, label, base_h, compose_h))
+        if abs(st["box"]["h"] - base_box_h) >= 1:
+            failures.append("%s %s: container height moved with width (%r -> "
+                            "%r)" % (tag, label, base_box_h, st["box"]["h"]))
+
+    check_pair("pair-flex", pair)
+    band = pair["band"]["w"]
+    gap = pair["band"].get("gap", 12)
+    for pct in ("30", "40", "50"):
+        st = states.get("box1-" + pct)
+        if not st:
+            failures.append("%s box1-%s: state missing" % (tag, pct))
+            continue
+        check_pair("box1-" + pct, st)
+        if st["box"]:
+            want = (int(pct) / 100.0) * band - gap / 2
+            if abs(st["box"]["w"] - want) > 1.5:
+                failures.append("%s box1-%s: width %r, expected %r"
+                                % (tag, pct, st["box"]["w"], want))
+            if pct != "50" and st["box"]["w"] >= base_box_w - 1:
+                failures.append("%s box1-%s: pinned width did not shrink the "
+                                "container (%r vs %r)"
+                                % (tag, pct, st["box"]["w"], base_box_w))
+    facts.append("pair heights %r" % [m["rect"]["h"]
+                                      for m in pair["members"]])
+    facts.append("pinned heights %r" % [
+        [m["rect"]["h"] for m in (states.get("box1-" + p) or {}).get(
+            "members") or []] for p in ("30", "40", "50")])
+
+    alone = states.get("alone") or {}
+    alone_members = alone.get("members") or []
+    alone_body = alone.get("body")
+    if [m["id"] for m in alone_members] != ["compose"]:
+        failures.append("%s alone: Box members %r, expected Interact alone"
+                        % (tag, [m["id"] for m in alone_members]))
+    elif not alone_body or abs(alone_members[0]["rect"]["h"] -
+                               alone_body["h"]) > 1:
+        failures.append("%s alone: Interact %r does not fill the %r body"
+                        % (tag, (alone_members[0]["rect"]["h"]
+                                 if alone_members else None),
+                           alone_body and alone_body["h"]))
+    else:
+        facts.append("alone fills body %r" % alone_members[0]["rect"]["h"])
+
+    unboxed = states.get("unboxed") or {}
+    compose = unboxed.get("compose")
+    if not compose or unboxed.get("composeInBox"):
+        failures.append("%s unboxed: Interact did not return to its dock slot"
+                        % tag)
+    elif abs(compose["h"] - unboxed["band"]["h"]) > 1:
+        failures.append("%s unboxed: Interact height %r != dock band %r"
+                        % (tag, compose["h"], unboxed["band"]["h"]))
+    else:
+        facts.append("unboxed band height %r" % compose["h"])
+    pinned = states.get("unboxed-30") or {}
+    pcompose = pinned.get("compose")
+    if pcompose and compose:
+        if abs(pcompose["h"] - compose["h"]) > 1:
+            failures.append("%s unboxed-30: pinned width moved height (%r -> "
+                            "%r)" % (tag, compose["h"], pcompose["h"]))
+        if pcompose["w"] >= compose["w"] - 1:
+            failures.append("%s unboxed-30: pinned width did not shrink (%r "
+                            "vs %r)" % (tag, pcompose["w"], compose["w"]))
+        else:
+            facts.append("pinned width %r height %r"
+                         % (pcompose["w"], pcompose["h"]))
+    scroll = data.get("scroll") or {}
+    if not scroll.get("bodyFound"):
+        failures.append("%s scroll: Interact has no .panel-body scrollport"
+                        % tag)
+    else:
+        if scroll.get("overflowY") not in ("auto", "scroll"):
+            failures.append("%s scroll: panel-body overflow-y %r"
+                            % (tag, scroll.get("overflowY")))
+        if scroll.get("scrollH", 0) <= scroll.get("clientH", 0):
+            failures.append("%s scroll: tall content did not overflow "
+                            "(scrollH %r <= clientH %r)"
+                            % (tag, scroll.get("scrollH"),
+                               scroll.get("clientH")))
+        if not scroll.get("scrolled"):
+            failures.append("%s scroll: panel-body did not scroll" % tag)
+        if scroll.get("headTopAfter") is None or abs(
+                scroll["headTopAfter"] - scroll["headTopBefore"]) > 1:
+            failures.append("%s scroll: head moved while the pane scrolled "
+                            "(%r -> %r)" % (tag, scroll.get("headTopBefore"),
+                                            scroll.get("headTopAfter")))
+        if len(scroll.get("panes") or []) != 4:
+            failures.append("%s scroll: panes outside the scroll body %r"
+                            % (tag, scroll.get("panes")))
+        facts.append("scroll body %r/%r head fixed"
+                     % (scroll.get("scrollH"), scroll.get("clientH")))
+    tabs = data.get("tabs") or {}
+    for key, label in (("toReview", "review tab did not switch"),
+                       ("reviewShown", "review pane stayed hidden"),
+                       ("sendHidden", "New pane stayed visible on Review"),
+                       ("backToSend", "New tab did not switch back"),
+                       ("sendShown", "New pane stayed hidden"),
+                       ("respondHidden", "Respond pane leaked on New"),
+                       ("answerHidden", "Answer pane leaked on New")):
+        if not tabs.get(key):
+            failures.append("%s tabs: %s" % (tag, label))
+    if pair.get("overflowDoc", 0) > 1:
+        failures.append("%s interact: horizontal overflow %r"
+                        % (tag, pair.get("overflowDoc")))
+    return "; ".join(facts)
 
 
 def measure(browser, page, size, marker="geom", budget=6000):
@@ -929,6 +1274,8 @@ def check_result_reveal(tag, data, desktop, failures):
         ("orphanBoxDropped", True, "container that held only Result survives"),
         ("resultNotInOrder", True, "retired result id survives in dock.order"),
         ("composeTabs", ["send", "respond"], "Send work tabs missing"),
+        ("restingTabs", ["send"], "resting Interact header shows an empty tab"),
+        ("restingRespondHidden", True, "Respond tab is shown with nothing waiting"),
         ("respondEmptyServed", True, "Respond empty state is not served"),
         ("tabNeeds", True, "Respond tab does not demand attention"),
         ("tabCurrent", "true", "Respond tab lacks aria-current"),
@@ -940,6 +1287,14 @@ def check_result_reveal(tag, data, desktop, failures):
         ("hasAnswerForm", True, "answer textarea missing"),
         ("hiddenCue", True, "header cue missing when Send work is hidden"),
         ("restoredCue", False, "header cue stuck after Send work is shown"),
+        ("answeredTabHidden", True, "Respond tab stayed after the last answer"),
+        ("answeredEntry", False, "Answer sent entry survived the hidden tab"),
+        ("answeredActiveTab", "send", "panel did not fall back to New after the last answer"),
+        ("answeredSendPaneShown", True, "New pane stayed hidden after the last answer"),
+        ("answeredRespondPaneHidden", True, "Respond pane stayed on screen after the last answer"),
+        ("droppedTabHidden", True, "Respond tab stayed after the sent entry"),
+        ("droppedActiveTab", "send", "panel did not fall back to New"),
+        ("droppedSendPaneShown", True, "New pane stayed hidden after fallback"),
     )
     for key, want, why in expect:
         got = data.get(key)
@@ -955,12 +1310,14 @@ def check_result_reveal(tag, data, desktop, failures):
     cue = data.get("cue") or ""
     if "1 waiting" not in cue:
         failures.append("%s respond: cue text is %r" % (tag, cue))
-    return ("retired result gone=%s orphanDropped=%s tabs=%r ask=%r "
-            "detailsOpen=%s hiddenCue=%s restoredCue=%s"
+    return ("retired result gone=%s orphanDropped=%s tabs=%r resting=%r "
+            "answeredTabHidden=%s fallback=%r ask=%r detailsOpen=%s "
+            "hiddenCue=%s restoredCue=%s"
             % (data.get("resultPanelGone"), data.get("orphanBoxDropped"),
-               data.get("composeTabs"), data.get("ask"),
-               data.get("detailsOpen"), data.get("hiddenCue"),
-               data.get("restoredCue")))
+               data.get("composeTabs"), data.get("restingTabs"),
+               data.get("answeredTabHidden"), data.get("droppedActiveTab"),
+               data.get("ask"), data.get("detailsOpen"),
+               data.get("hiddenCue"), data.get("restoredCue")))
 
 
 def find_chromium():
@@ -1002,7 +1359,22 @@ def main():
     write_page(source, WIDTH_SEED, WIDTH_SCENARIO, width_page)
     reveal_page = os.path.join(workdir, "reveal.html")
     write_page(source, REVEAL_SEED, REVEAL_SCENARIO, reveal_page)
+    interact_page = os.path.join(workdir, "interact.html")
+    write_page(source, INTERACT_SEED, INTERACT_SCENARIO, interact_page)
     failures = []
+    only_interact = "--only-interact" in sys.argv[1:]
+    if only_interact:
+        for size in ("1440,900", "1280,720"):
+            interact = measure(browser, interact_page, size, "interact", 8000)
+            evidence = check_interact_box(size, interact, True, failures)
+            print("interact %s: %s" % (size, evidence))
+        if failures:
+            for line in failures:
+                print("FAIL:", line)
+            return 1
+        print("ok: Interact shares a Box at equal member heights and keeps "
+              "its dock band, pinned width, scrolling body and all four panes")
+        return 0
     for size in SIZES:
         data = measure(browser, page, size)
         desktop = data["vw"] > 900
@@ -1017,6 +1389,9 @@ def main():
         reveal = measure(browser, reveal_page, size, "scenario", 8000)
         reveal_evidence = check_result_reveal(size, reveal, desktop, failures)
         print("  RESPOND EVIDENCE " + reveal_evidence)
+        interact = measure(browser, interact_page, size, "interact", 8000)
+        interact_evidence = check_interact_box(size, interact, desktop, failures)
+        print("  INTERACT EVIDENCE " + interact_evidence)
     if failures:
         for line in failures:
             print("FAIL:", line)

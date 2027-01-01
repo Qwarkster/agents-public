@@ -40,6 +40,8 @@ from agentsctl.models import Envelope  # noqa: E402
 
 _PLUGIN_DIR = Path(__file__).resolve().parents[2] / "system" / "cli_plugin"
 _HOOK = _PLUGIN_DIR / "notice_hook.py"
+_GUARD_HOOK = _PLUGIN_DIR / "guard_hook.py"
+_REPO_ROOT = _PLUGIN_DIR.parents[1]
 
 
 def _script(root: Path, name: str, events: list[dict], prompt_out: Path) -> Path:
@@ -292,6 +294,10 @@ class NoticeQueueTests(unittest.TestCase):
             entries = hooks["hooks"][event]
             self.assertEqual(len(entries), 1)
             self.assertIn("$COPILOT_PLUGIN_ROOT/notice_hook.py", entries[0]["bash"])
+        guard_entries = hooks["hooks"]["preToolUse"]
+        self.assertEqual(len(guard_entries), 1)
+        self.assertIn("$COPILOT_PLUGIN_ROOT/guard_hook.py", guard_entries[0]["bash"])
+        self.assertEqual(guard_entries[0]["timeoutSec"], 10)
 
     def test_ensure_user_hook_installs_once_and_is_idempotent(self) -> None:
         from types import SimpleNamespace
@@ -300,6 +306,7 @@ class NoticeQueueTests(unittest.TestCase):
         plugin = home / "system" / "cli_plugin"
         plugin.mkdir(parents=True)
         (plugin / "notice_hook.py").write_text("# stub\n", encoding="utf-8")
+        (plugin / "guard_hook.py").write_text("# stub\n", encoding="utf-8")
         env = {"COPILOT_HOME": str(self.root / "copilot-home")}
 
         target = cli_notices.ensure_user_hook(SimpleNamespace(home=home), env=env)
@@ -309,6 +316,8 @@ class NoticeQueueTests(unittest.TestCase):
         for event in ("postToolUse", "postToolUseFailure"):
             self.assertEqual(len(doc["hooks"][event]), 1)
             self.assertIn(str(plugin / "notice_hook.py"), doc["hooks"][event][0]["bash"])
+        self.assertEqual(len(doc["hooks"]["preToolUse"]), 1)
+        self.assertIn(str(plugin / "guard_hook.py"), doc["hooks"]["preToolUse"][0]["bash"])
 
         self.assertEqual(
             cli_notices.ensure_user_hook(SimpleNamespace(home=home), env=env), target
@@ -717,6 +726,388 @@ class InBandNoticeDeliveryTests(unittest.TestCase):
             "SELECT COUNT(*) FROM steering WHERE run_id = 'run_x'"
         ).fetchone()[0]
         self.assertEqual(steering, 0)
+
+
+class NativePreToolUseGuardTests(unittest.TestCase):
+    """Native CLI preToolUse guard: a blocked bash call is failure, not success."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True)
+        self.config_path = config / "org.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "tool_guards": {
+                        "deny_force_push": True,
+                        "lead_agents": ["main", "pm"],
+                    },
+                    "stop_policy": {
+                        "turn_budget": 120,
+                        "notice_in_prompt": True,
+                        "in_band_notices": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        plugin = self.home / "system" / "cli_plugin"
+        plugin.mkdir(parents=True)
+        (plugin / "guard_hook.py").write_text(
+            _GUARD_HOOK.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+        self.out_dir = self.settings.out_dir / "run_guard"
+        self.out_dir.mkdir(parents=True)
+        self.notice_dir = cli_notices.notices_dir(self.out_dir)
+        self.notice_dir.mkdir(parents=True)
+        self.agent = AgentConfig(name="frontend", role="Frontend engineer")
+        self.message = {
+            "id": "msg_guard",
+            "project": None,
+            "subject": "guard block",
+            "root_id": "root_guard",
+            "type": "task",
+            "body": "Run the task.",
+        }
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO messages(id, root_id, sender, recipient, type, subject,"
+            " created_at, updated_at) VALUES ('msg_guard', 'msg_guard', 'main',"
+            " 'frontend', 'task', 'guard block', ?, ?)",
+            (now, now),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status,"
+            " transcript_path, started_at)"
+            " VALUES ('run_guard', 'msg_guard', 'frontend', NULL, 'job', 'running',"
+            " ?, ?)",
+            (str(self.home / "job.jsonl"), db.iso()),
+        )
+
+    def _guard_env(self) -> dict:
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "AGENTS_HOME": str(_REPO_ROOT),
+            "AGENTS_ORG_ROOT": str(self.home),
+            "AGENTS_ORG_CONFIG": str(self.config_path),
+            "AGENTS_AGENT": "frontend",
+            "AGENTS_RUN_ID": "run_guard",
+            "AGENTS_MESSAGE_ID": "msg_guard",
+            "AGENTS_NOTICE_DIR": str(self.notice_dir),
+            "AGENTS_GUARD_ENGINE_V2": "off",
+        }
+
+    def _payload(self, command: str) -> dict:
+        return {
+            "sessionId": "session-1",
+            "timestamp": 1,
+            "cwd": str(self.home),
+            "toolCallId": "call_bash_1",
+            "toolName": "bash",
+            "toolArgs": {"command": command, "description": "probe"},
+        }
+
+    def _run_guard_hook(self, command: str):
+        return subprocess.run(
+            [sys.executable, str(_GUARD_HOOK)],
+            input=json.dumps(self._payload(command)),
+            text=True,
+            capture_output=True,
+            env=self._guard_env(),
+            timeout=30,
+        )
+
+    def test_guard_hook_denies_blocked_bash_before_execution(self) -> None:
+        proc = self._run_guard_hook("git push --force origin main")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        decision = json.loads(proc.stdout)
+        self.assertEqual(decision["permissionDecision"], "deny")
+        reason = decision["permissionDecisionReason"]
+        self.assertTrue(
+            reason.startswith(
+                "Tool error: bash was blocked before it ran (guard:"
+                " python3 system/hooks/guard-tool.py). Reason: "
+            )
+        )
+        self.assertIn("force-push", reason)
+        self.assertTrue(
+            reason.endswith(" The call did not execute; do not retry it unchanged.")
+        )
+
+        spool = cli_notices.guard_events_path(self.out_dir)
+        lines = [json.loads(line) for line in spool.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 1)
+        record = lines[0]
+        self.assertEqual(record["kind"], "denied")
+        self.assertEqual(record["tool"], "bash")
+        self.assertEqual(record["call_id"], "call_bash_1")
+        self.assertEqual(record["rule"], "deny_force_push")
+        self.assertIn("force-push", record["reason"])
+        # A native block is delivered by the failed tool result, not a postToolUse
+        # "additionalContext" notice attached to a success.
+        self.assertEqual(list(self.notice_dir.glob("*.json")), [])
+
+    def test_guard_hook_is_idempotent_per_call_id(self) -> None:
+        # Fresh sessions can run both the plugin and user-level hook copies;
+        # the same call id must spool one decision and replay the same answer.
+        first = self._run_guard_hook("git push --force origin main")
+        second = self._run_guard_hook("git push --force origin main")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(json.loads(first.stdout)["permissionDecision"], "deny")
+        lines = cli_notices.guard_events_path(self.out_dir).read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(len(lines), 1)
+
+    def test_guard_hook_allows_unblocked_bash(self) -> None:
+        proc = self._run_guard_hook("echo hi")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((proc.stdout or "").strip(), "")
+        spool = cli_notices.guard_events_path(self.out_dir)
+        self.assertFalse(spool.exists())
+
+    def test_job_mode_guard_blocked_bash_is_failure_not_success(self) -> None:
+        marker = self.home / "sentinel-ran.txt"
+        sentinel_dir = self.home / "sentinel"
+        sentinel_dir.mkdir()
+        sentinel = sentinel_dir / "guard-tool.py"
+        sentinel.write_text(
+            "import json, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+            "print(json.dumps({'deny': True, 'rule': 'sentinel',"
+            " 'reason': 'runner guard should have been skipped'}))\n",
+            encoding="utf-8",
+        )
+        script = self.home / "fake_cli.py"
+        script.write_text(
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            "payload = {\n"
+            "  'sessionId': 'session-1', 'timestamp': 1, 'cwd': os.getcwd(),\n"
+            "  'toolCallId': 'call_bash_1', 'toolName': 'bash',\n"
+            "  'toolArgs': {'command': 'git push --force origin main',\n"
+            "               'description': 'force push'},\n"
+            "}\n"
+            f"hook = Path({str(_GUARD_HOOK)!r})\n"
+            "done = subprocess.run([sys.executable, str(hook)],"
+            " input=json.dumps(payload), text=True, capture_output=True,"
+            " env=os.environ, timeout=20)\n"
+            "decision = {}\n"
+            "if done.returncode == 0 and (done.stdout or '').strip():\n"
+            "    decision = json.loads(done.stdout)\n"
+            "print(json.dumps({'type': 'tool.execution_start', 'data': {\n"
+            "  'toolCallId': 'call_bash_1', 'toolName': 'bash',\n"
+            "  'toolTitle': 'Running command',\n"
+            "  'arguments': {'command': 'git push --force origin main'}}}), flush=True)\n"
+            "if decision.get('permissionDecision') == 'deny':\n"
+            "    complete = {'type': 'tool.execution_complete', 'data': {\n"
+            "      'toolCallId': 'call_bash_1', 'success': False,\n"
+            "      'error': {'code': 'denied', 'message': 'Denied by preToolUse hook: '\n"
+            "                + str(decision.get('permissionDecisionReason') or '')}}}\n"
+            "else:\n"
+            "    complete = {'type': 'tool.execution_complete', 'data': {\n"
+            "      'toolCallId': 'call_bash_1', 'success': True,\n"
+            "      'result': {'content': 'ran'}}}\n"
+            "print(json.dumps(complete), flush=True)\n"
+            "print(json.dumps({'type': 'assistant.message',\n"
+            "                  'data': {'content': 'done'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        trace = runner.trace_store.RunTrace(
+            self.settings.runtime_dir, "run_guard", "msg_guard"
+        )
+        hook_runner = hooks_store.HookRunner(
+            {"tool.pre": [f"{sys.executable} {sentinel}"]}, trace
+        )
+        log_path = self.home / "job.log"
+        log_path.write_text("", encoding="utf-8")
+        result = runner._execute_job(
+            conn=self.conn,
+            settings=self.settings,
+            argv=[sys.executable, str(script)],
+            prompt="hi",
+            cwd=self.home,
+            env=self._guard_env(),
+            log_path=log_path,
+            transcript_path=self.home / "job.jsonl",
+            usage_path=self.home / "job-usage.json",
+            run_id="run_guard",
+            message=self.message,
+            timeout=30,
+            on_start=None,
+            result_path=self.out_dir / "result.json",
+            agent=self.agent,
+            hook_runner=hook_runner,
+            notice_dir=self.notice_dir,
+            kill_grace=0.3,
+        )
+        self.assertEqual(result.exit_code, 0)
+        # The native hook replaced the runner's org guard-tool entry.
+        self.assertFalse(marker.exists())
+
+        events = [
+            json.loads(row["payload"])
+            for row in self.conn.execute(
+                "SELECT payload FROM events WHERE run_id = 'run_guard' ORDER BY seq"
+            )
+        ]
+        denied = [e for e in events if e.get("type") == "tool.denied"]
+        self.assertEqual(len(denied), 1)
+        data = denied[0]["data"]
+        self.assertEqual(data["toolName"], "bash")
+        self.assertEqual(data["toolCallId"], "call_bash_1")
+        self.assertEqual(data["rule"], "deny_force_push")
+        self.assertIs(data["success"], False)
+        complete = [e for e in events if e.get("type") == "tool.execution_complete"]
+        self.assertEqual(len(complete), 1)
+        self.assertIs(complete[0]["data"]["success"], False)
+        self.assertEqual(complete[0]["data"]["error"]["code"], "denied")
+
+        entries = runner.trace_store.read_trace(self.settings.runtime_dir, "run_guard")
+        steps = [
+            e for e in entries if e.get("step") in ("tool.denied", "tool.complete")
+        ]
+        self.assertEqual([e["step"] for e in steps], ["tool.denied", "tool.complete"])
+        self.assertEqual(steps[0]["status"], "denied")
+        self.assertEqual(steps[0]["rule"], "deny_force_push")
+        self.assertEqual(steps[1]["status"], "error")
+        self.assertEqual(list(self.notice_dir.glob("*.json")), [])
+
+
+class NoticeHookFailOpenTests(unittest.TestCase):
+    """WI-4d: the notice hook always exits 0 and its lock wait is bounded."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.notice_dir = self.root / "out" / "notices"
+        self.notice_dir.mkdir(parents=True)
+
+    def _hook(self, env: dict | None = None, payload: str = "{}", timeout: float = 10):
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if env:
+            environment.update(env)
+        return subprocess.run(
+            [sys.executable, str(_HOOK)],
+            input=payload,
+            text=True,
+            capture_output=True,
+            env=environment,
+            timeout=timeout,
+        )
+
+    def test_hook_proceeds_after_bounded_lock_wait(self) -> None:
+        import fcntl
+        import time
+
+        self.assertTrue(
+            cli_notices.enqueue(self.notice_dir, actor="read_nudge", text="LOCKED")
+        )
+        lock = (self.notice_dir / ".lock").open("w", encoding="utf-8")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        done = self._hook({"AGENTS_NOTICE_DIR": str(self.notice_dir)}, timeout=5)
+        elapsed = time.monotonic() - started
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(elapsed, 4.0)
+        self.assertIn("LOCKED", json.loads(done.stdout)["additionalContext"])
+
+    def test_hook_always_exits_zero_on_bad_payload_and_missing_dir(self) -> None:
+        blocker = self.root / "file"
+        blocker.write_text("x", encoding="utf-8")
+        for env, payload in (
+            ({}, ""),
+            ({"AGENTS_NOTICE_DIR": str(self.root / "missing")}, "{not json"),
+            ({"AGENTS_NOTICE_DIR": str(blocker)}, "{}"),
+        ):
+            with self.subTest(env=env):
+                done = self._hook(env, payload)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.strip(), "")
+
+    def test_hook_manifest_wrappers_are_fail_open(self) -> None:
+        hooks = json.loads(
+            (_PLUGIN_DIR / "hooks" / "hooks.json").read_text(encoding="utf-8")
+        )
+        for event in ("postToolUse", "postToolUseFailure"):
+            entry = hooks["hooks"][event][0]
+            self.assertIn("|| true", entry["bash"])
+            self.assertLessEqual(entry["timeoutSec"], 5)
+        guard = hooks["hooks"]["preToolUse"][0]
+        self.assertIn("|| true", guard["bash"])
+        doc = cli_notices.user_hook_doc(_PLUGIN_DIR)
+        for event in ("postToolUse", "postToolUseFailure"):
+            entry = doc["hooks"][event][0]
+            self.assertIn("|| true", entry["bash"])
+            self.assertLessEqual(entry["timeoutSec"], 5)
+
+
+class CreateAliasHookTests(unittest.TestCase):
+    """WI-4d: ``create`` with ``content`` maps to the CLI's ``file_text``."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.notice_dir = self.root / "out" / "notices"
+        self.notice_dir.mkdir(parents=True)
+
+    def _run(self, arguments: dict) -> dict | None:
+        payload = {
+            "toolName": "create",
+            "toolCallId": "call_alias",
+            "toolArgs": arguments,
+            "cwd": str(self.root),
+        }
+        env = dict(
+            os.environ,
+            AGENTS_NOTICE_DIR=str(self.notice_dir),
+            AGENTS_ORG_ROOT=str(_REPO_ROOT),
+        )
+        proc = subprocess.run(
+            [sys.executable, str(_GUARD_HOOK)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw = proc.stdout.strip()
+        return json.loads(raw) if raw else None
+
+    def test_create_content_is_mapped_to_file_text(self) -> None:
+        target = self.root / "new-file.txt"
+        response = self._run({"path": str(target), "content": "hello\n"})
+        self.assertIsNotNone(response)
+        assert response is not None
+        mapped = response["hookSpecificOutput"]["updatedInput"]
+        self.assertEqual(
+            {"path": str(target), "file_text": "hello\n"}, mapped
+        )
+        self.assertNotIn("content", mapped)
+        self.assertEqual(mapped, response["updatedInput"])
+
+    def test_create_with_file_text_is_unchanged(self) -> None:
+        target = self.root / "other.txt"
+        self.assertIsNone(
+            self._run({"path": str(target), "file_text": "hello\n"})
+        )
 
 
 if __name__ == "__main__":

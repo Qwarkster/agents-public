@@ -1539,6 +1539,8 @@ class BashReadGuardTests(unittest.TestCase):
 
     def _run(self, command: str, config: str | None = None) -> dict | None:
         env = dict(os.environ, AGENTS_ORG_ROOT=str(self.org_root))
+        # Pin the baseline read cap: a host AGENTS_EXPANSION_PROFILE raises it to 16 KB.
+        env.pop("AGENTS_EXPANSION_PROFILE", None)
         if config is not None:
             env["AGENTS_ORG_CONFIG"] = config
         proc = subprocess.run(
@@ -1851,6 +1853,168 @@ class ResultCheckpointTests(unittest.TestCase):
         self.assertEqual(failures["by_class"]["already_exists"], 1)
         self.assertEqual(failures["by_class"]["result_checkpoint"], 1)
         self.assertEqual(failures["tool_total"], 2)
+
+
+class Round2TranscriptGuardTests(unittest.TestCase):
+    """Round-2 transcript tooling fixes: bodies, gh api, force push, kill."""
+
+    GITHUB_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.org_root = self.tmp / "org"
+        self.org_root.mkdir()
+
+    def _run(self, event: dict) -> dict | None:
+        env = dict(os.environ, AGENTS_ORG_ROOT=str(self.org_root))
+        proc = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=json.dumps(event),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+    def _shell(self, command: str, agent: str = "ops") -> dict | None:
+        return self._run(
+            {
+                "event": "tool.pre",
+                "tool": "shell",
+                "agent": agent,
+                "arguments": {"command": command},
+                "cwd": str(self.tmp),
+            }
+        )
+
+    # WI-3b: heredoc/redirect body written and sent in the same command.
+    def test_allow_heredoc_body_sent_in_same_command(self) -> None:
+        body = self.tmp / "pr-body.md"
+        command = (
+            f"cat > {body} <<'EOF'\n"
+            "clean body\n"
+            "EOF\n"
+            f"gh pr create --title x --body-file {body}"
+        )
+        self.assertIsNone(self._shell(command))
+
+    def test_deny_secret_in_heredoc_body_sent_in_same_command(self) -> None:
+        body = self.tmp / "pr-body.md"
+        command = (
+            f"cat > {body} <<'EOF'\n"
+            f"token {self.GITHUB_TOKEN}\n"
+            "EOF\n"
+            f"gh pr create --title x --body-file {body}"
+        )
+        denial = self._shell(command)
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_outbound_secrets")
+        self.assertIn("github token shape", denial["reason"])
+        self.assertNotIn(self.GITHUB_TOKEN, denial["reason"])
+
+    def test_allow_stdin_heredoc_body_same_command(self) -> None:
+        command = "gh pr create --title x --body-file - <<'EOF'\nclean\nEOF"
+        self.assertIsNone(self._shell(command))
+
+    def test_uninspectable_body_denial_names_path_and_tmpdir_fix(self) -> None:
+        missing = self.tmp / "missing.md"
+        denial = self._shell(f"gh pr create --title x --body-file {missing}")
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        reason = denial["reason"]
+        self.assertIn(str(missing), reason)
+        self.assertIn("absent or unreadable at pre-hook time", reason)
+        self.assertIn("separate bash call", reason)
+        self.assertIn("$TMPDIR (runtime/tmp), not /tmp", reason)
+
+    # WI-3c: gh api merge false positives on uninspectable --input.
+    def test_allow_non_merge_gh_api_patch_with_unreadable_input(self) -> None:
+        missing = self.tmp / "body.json"
+        self.assertIsNone(
+            self._shell(
+                f"gh api -X PATCH repos/Qwarkster/agents/pulls/1825 --input {missing}"
+            )
+        )
+
+    def test_allow_branch_protection_put_with_unreadable_input(self) -> None:
+        missing = self.tmp / "protection.json"
+        self.assertIsNone(
+            self._shell(
+                "gh api --method PUT repos/Qwarkster/agents/branches/main/protection"
+                f" --input {missing}"
+            )
+        )
+
+    def test_deny_merge_endpoint_with_unreadable_input_names_endpoint(self) -> None:
+        missing = self.tmp / "merge.json"
+        denial = self._shell(
+            "gh api --method PUT repos/Qwarkster/agents/pulls/1080/merge"
+            f" --input {missing}"
+        )
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_pr_merge_non_lead")
+        self.assertIn("/pulls/1080/merge", denial["reason"])
+
+    def test_deny_graphql_merge_with_unreadable_input_names_endpoint(self) -> None:
+        missing = self.tmp / "merge.graphql"
+        denial = self._shell(f"gh api graphql --input {missing}")
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_pr_merge_non_lead")
+        self.assertIn("graphql", denial["reason"])
+
+    def test_allow_graphql_read_query_from_input_file(self) -> None:
+        path = self.tmp / "read.json"
+        path.write_text('{"query": "query { viewer { login } }"}', encoding="utf-8")
+        self.assertIsNone(self._shell(f"gh api graphql --input {path}"))
+
+    # WI-3d: force-push policy alignment.
+    def test_deny_leading_plus_refspec_names_memory_key_and_workaround(self) -> None:
+        denial = self._shell(
+            "git push origin +HEAD:refs/heads/agent/ops/transcript-tooling-round2-guard"
+        )
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_force_push")
+        reason = denial["reason"]
+        self.assertIn("force-push", reason)
+        self.assertIn("org.force-push-forbidden-use-merge-commit", reason)
+        self.assertIn("git merge origin/main", reason)
+        self.assertIn("merge commit", reason)
+
+    def test_allow_plain_push_and_deny_force_with_lease(self) -> None:
+        self.assertIsNone(self._shell("git push origin HEAD"))
+        denial = self._shell("git push --force-with-lease origin agent/ops/x")
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_force_push")
+
+    # WI-3e: kill of same-script pid variable / pidfile.
+    def test_allow_kill_of_job_pid_variable_in_same_script(self) -> None:
+        self.assertIsNone(
+            self._shell("server & pid=$!; curl -s localhost; kill $pid")
+        )
+
+    def test_allow_kill_of_pidfile_variable_and_cat(self) -> None:
+        self.assertIsNone(self._shell("pid=$(cat /tmp/srv.pid); kill \"$pid\""))
+        self.assertIsNone(self._shell("kill $(cat /tmp/srv.pid)"))
+
+    def test_deny_unknown_kill_variable_with_improved_hint(self) -> None:
+        denial = self._shell("kill $UNKNOWN_PID")
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_kill_non_numeric_pid")
+        reason = denial["reason"]
+        self.assertIn("numeric PID", reason)
+        self.assertIn("separate call", reason)
+        self.assertIn("pidfile", reason)
 
 
 if __name__ == "__main__":

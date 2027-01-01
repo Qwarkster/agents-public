@@ -12,7 +12,8 @@ runner stage decisions:
   questions or message bodies), so a host-day shadow can compare without
   flipping behaviour.
 * ``on``: the pure stages in :mod:`agentsctl.runner_stages_v2` decide; a v2
-  exception falls back to the legacy decision.
+  exception falls back to the legacy decision and appends one bounded
+  ``router_fallback`` line to ``runtime/usage/shadow/router_fallback.jsonl``.
 
 The router is the only place the flag is read; no ``org.json`` key is added and
 the legacy stages stay in the tree until a later retire PR.
@@ -115,7 +116,18 @@ def decide(
     except Exception as exc:  # shadow never changes the delivered decision
         error = type(exc).__name__
     if mode == MODE_ON:
-        return legacy_call() if error else candidate
+        if not error:
+            return candidate
+        shadow.record_router_fallback(
+            home,
+            router="runner",
+            shadow_stage=STAGE,
+            error=error,
+            agent=agent,
+            run_id=run_id,
+            op=op,
+        )
+        return legacy_call()
     legacy_value = legacy_call()
     record = shadow_record(
         step=step,

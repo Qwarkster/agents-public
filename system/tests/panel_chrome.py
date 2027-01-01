@@ -89,9 +89,14 @@ def run(browser, args, timeout=120):
         profile = tempfile.mkdtemp(prefix="panel-chrome-")
         args.append("--user-data-dir=" + profile)
     cmd = [browser] + chrome_flags() + args
+    # A set DISPLAY makes --single-process headless Chrome hang on the
+    # Playwright 131 headless_shell (the home host exports DISPLAY=:0), so
+    # run headless children without it.
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+                            start_new_session=True, env=env)
     try:
         out, err = proc.communicate(timeout=timeout)
         rc = proc.returncode

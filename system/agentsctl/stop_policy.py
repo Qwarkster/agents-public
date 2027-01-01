@@ -43,6 +43,10 @@ TASK_BUDGET = "task_budget"
 EXTERNAL_SIGTERM = "external_sigterm"
 EXTERNAL_SIGKILL = "external_sigkill"
 OOM = "oom"
+#: Not a signal death: the run was suspended or stopped for a queued supervisor
+#: restart and resumes in the same session. Stored in ``runs.stop_cause`` and
+#: ``result.json`` for restart-interrupted runs so they are not read as failures.
+RESTART = "restart"
 
 STOP_CAUSES: tuple[str, ...] = (
     SUPERVISOR_TIMEOUT,
@@ -411,13 +415,32 @@ class TurnBudget:
     The budget also tracks in-flight subagents, turns and tool calls so a
     ``turn_budget`` stop can emit terminal closure for everything that was
     still running instead of leaving a tool spinner open.
+
+    ``seed`` (plus the subagent seed fields) lets a resumed run continue the
+    cumulative count of a task that a supervisor restart or operator pause
+    suspended; see :func:`prior_resumed_turns`. A normal run seeds nothing and
+    behaves exactly as before.
     """
 
-    def __init__(self, turns: int) -> None:
+    def __init__(
+        self,
+        turns: int,
+        seed: int = 0,
+        *,
+        seed_subagent_turns: int = 0,
+        seed_subagent_turns_by_agent: dict[str, int] | None = None,
+    ) -> None:
         self.limit = max(0, int(turns or 0))
-        self.count = 0
-        self.subagent_turns = 0
+        self.count = max(0, int(seed or 0))
+        self.subagent_turns = max(0, int(seed_subagent_turns or 0))
         self.subagent_turns_by_agent: dict[str, int] = {}
+        for agent_key, value in (seed_subagent_turns_by_agent or {}).items():
+            try:
+                number = int(value or 0)
+            except (TypeError, ValueError):
+                number = 0
+            if number > 0:
+                self.subagent_turns_by_agent[str(agent_key)] = number
         self._turn_start_seen = False
         self._open_subagents: dict[str, dict] = {}
         self._open_turns: list[dict] = []
@@ -615,6 +638,97 @@ class TurnBudget:
         return payload
 
 
+#: Run statuses whose observed turns carry into a resumed run of the same
+#: message. ``restarted`` is the supervisor-restart contract and ``paused`` is
+#: the operator pause/resume path; both resume the same task/session.
+RESUMED_TURN_STATUSES: tuple[str, ...] = ("restarted", "paused")
+
+
+def _prior_resumed_run_ids(
+    conn, message_id: str, excluding_run_id: str | None
+) -> list[str]:
+    if conn is None or not message_id:
+        return []
+    sql = "SELECT id FROM runs WHERE message_id = ? AND status IN (?, ?)"
+    params: list[object] = [str(message_id), *RESUMED_TURN_STATUSES]
+    if excluding_run_id:
+        sql += " AND id != ?"
+        params.append(str(excluding_run_id))
+    sql += " ORDER BY started_at, id"
+    try:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+    except Exception:
+        return []
+    run_ids: list[str] = []
+    for row in rows:
+        try:
+            value = row[0]
+        except Exception:
+            continue
+        if value:
+            run_ids.append(str(value))
+    return run_ids
+
+
+def _stored_turn_event(row_type: str, payload, agent_id) -> dict:
+    event: object = None
+    if payload:
+        try:
+            event = json.loads(payload)
+        except (TypeError, ValueError):
+            event = None
+    if not isinstance(event, dict):
+        event = {}
+    event["type"] = str(row_type or "")
+    if agent_id and event_agent_id(event) is None:
+        event = {**event, "agentId": str(agent_id)}
+    return event
+
+
+def prior_resumed_turns(
+    conn, message_id: str, *, excluding_run_id: str | None = None
+) -> dict:
+    """Cumulative turns already observed by restarted/paused runs of a task.
+
+    Seeds the resumed run's :class:`TurnBudget` from durable ``events`` rows of
+    earlier suspended runs of the same message, never from in-memory state, so
+    the count survives the supervisor process restart itself. Each prior run is
+    folded with the same ``observe`` rules as a live run: only main-agent turns
+    count, subagent turns stay separate, and a CLI build without turn
+    boundaries keeps the ``assistant.message`` fallback. Scoped to one message,
+    so normal runs (no prior restarted/paused run) and child tasks are no-ops.
+
+    Returns ``{"turns", "subagent_turns", "subagent_turns_by_agent"}``; a
+    database read error counts as zero and never fails a run.
+    """
+    seed: dict = {"turns": 0, "subagent_turns": 0, "subagent_turns_by_agent": {}}
+    for prior_run_id in _prior_resumed_run_ids(conn, message_id, excluding_run_id):
+        try:
+            rows = conn.execute(
+                "SELECT type, payload, agent_id FROM events"
+                " WHERE run_id = ? AND type IN ('assistant.turn_start', 'assistant.message')"
+                " ORDER BY seq",
+                (prior_run_id,),
+            ).fetchall()
+        except Exception:
+            continue
+        counter = TurnBudget(1_000_000_000)
+        for row in rows:
+            try:
+                row_type = str(row[0] or "")
+                payload = row[1]
+                agent_id = row[2]
+            except Exception:
+                continue
+            counter.observe(_stored_turn_event(row_type, payload, agent_id))
+        seed["turns"] += counter.count
+        seed["subagent_turns"] += counter.subagent_turns
+        by_agent = seed["subagent_turns_by_agent"]
+        for agent_key, value in counter.subagent_turns_by_agent.items():
+            by_agent[agent_key] = by_agent.get(agent_key, 0) + value
+    return seed
+
+
 def signal_signum(exit_code: int | None) -> int | None:
     """Return the fatal signal behind an exit code, or None for a plain exit.
 
@@ -681,6 +795,8 @@ def graceful_stop(
     signal_fn,
     sleep=time.sleep,
     clock=time.monotonic,
+    alive_fn=None,
+    kill_wait_seconds: float = 5.0,
 ) -> dict[int, str]:
     """Run the one-SIGTERM / grace / SIGKILL ladder over ``procs``.
 
@@ -688,20 +804,35 @@ def graceful_stop(
     injected (``runner.terminate_process`` in production) so the ladder can be
     tested without real processes. The grace window is bounded on the wall
     clock and is never allowed to exceed the caller's (lease-clamped) value.
+
+    ``alive_fn`` lets the caller include surviving process-group members (the
+    node wrapper can exit before its native child). After SIGKILL the ladder
+    waits a bounded ``kill_wait_seconds`` for those members to die, so a
+    supervisor restart cannot resume the same session while the old Copilot
+    child still holds its lock.
     """
     procs = list(procs)
+    alive = alive_fn if alive_fn is not None else (lambda proc: proc.poll() is None)
     causes: dict[int, str] = {}
     for proc in procs:
         signal_fn(proc.pid, signal.SIGTERM)
         causes[proc.pid] = EXTERNAL_SIGTERM
     deadline = clock() + max(0, int(grace_seconds))
-    while procs and any(proc.poll() is None for proc in procs):
+    while procs and any(alive(proc) for proc in procs):
         remaining = deadline - clock()
         if remaining <= 0:
             break
         sleep(min(0.1, remaining))
     for proc in procs:
-        if proc.poll() is None:
+        if alive(proc):
             signal_fn(proc.pid, signal.SIGKILL)
             causes[proc.pid] = EXTERNAL_SIGKILL
+    wait = max(0.0, float(kill_wait_seconds or 0.0))
+    if wait:
+        kill_deadline = clock() + wait
+        while procs and any(alive(proc) for proc in procs):
+            remaining = kill_deadline - clock()
+            if remaining <= 0:
+                break
+            sleep(min(0.1, remaining))
     return causes

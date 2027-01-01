@@ -6,7 +6,7 @@ Its data comes from the checked-in read-only sources:
 
 * ``org/CAPABILITIES.md`` (the role index),
 * ``agents/<name>/CAPABILITIES.md`` (each full capability sheet),
-* ``system/agentsctl/tool_recipes.json`` (the 24 tool recipes).
+* ``system/agentsctl/tool_recipes.json`` (the 30 tool recipes).
 
 The bundled snapshot paints immediately; when the panel server is reachable,
 one ``GET /api/tools`` refreshes roles, sheet text and recipes live from the
@@ -931,7 +931,7 @@ class ToolsRenderedTests(unittest.TestCase):
         self.assertTrue(report["appShown"])
         self.assertTrue(report["hasTab"], "mobile shell lost its tab bar")
         self.assertIn("Home", report["tabText"])
-        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["tabs"], ["home", "queue", "info", "waiting", "send"])
         self.assertTrue(report["page"])
         self.assertTrue(report["inView"])
         self.assertTrue(report["noHOverflow"])

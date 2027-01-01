@@ -10,6 +10,10 @@ or failed tool call it claims any notices the runner queued under
 ``../notice_deliveries.jsonl`` and prints one ``{"additionalContext": "..."}``
 object. With no notices (or no env) it prints nothing and exits 0, so the tool
 result is unchanged and a crashed hook never blocks a tool.
+
+Fail-open contract: every path exits 0, the lock wait is bounded (an atomic
+rename already makes claiming safe, so a lock timeout proceeds without the
+lock), and the plugin/user hook command wraps the script with ``|| true``.
 """
 
 from __future__ import annotations
@@ -21,6 +25,9 @@ import time
 from pathlib import Path
 
 MAX_CONTEXT_BYTES = 8000
+#: Longest wait for the notice-dir lock; lock contention must not hang a hook.
+LOCK_TIMEOUT_SECONDS = 1.0
+LOCK_POLL_SECONDS = 0.02
 
 
 def _notice_dir() -> Path | None:
@@ -101,6 +108,35 @@ def _record_delivery(directory: Path, items: list[dict]) -> None:
         pass
 
 
+def _claim_lock(directory: Path, timeout: float = LOCK_TIMEOUT_SECONDS):
+    """Best-effort lock with a bounded wait; None means proceed without it."""
+    try:
+        import fcntl
+    except Exception:
+        return None
+    try:
+        handle = open(directory / ".lock", "w")
+    except Exception:
+        return None
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(LOCK_POLL_SECONDS)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+    return None
+
+
 def main() -> int:
     # Consume the hook payload first so the CLI never blocks on a full pipe,
     # even when there is nothing to deliver.
@@ -111,17 +147,7 @@ def main() -> int:
     directory = _notice_dir()
     if directory is None:
         return 0
-    lock = None
-    try:
-        import fcntl
-
-        lock = open(directory / ".lock", "w")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        except OSError:
-            pass
-    except Exception:
-        lock = None
+    lock = _claim_lock(directory)
     try:
         items = _claim(directory)
         if not items:
@@ -144,4 +170,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit(0)

@@ -148,6 +148,45 @@ class GracefulStopTests(unittest.TestCase):
         self.assertEqual(stubborn.signals, [15, 9])
 
 
+    def test_group_alive_is_killed_and_waited_after_grace(self) -> None:
+        clock = [0.0]
+
+        class GroupProc:
+            pid = 301
+
+            def __init__(self):
+                self.signals: list[int] = []
+                self.killed_at: float | None = None
+
+            def poll(self):
+                return -15 if 15 in self.signals else None
+
+            def signal(self, sig: int) -> None:
+                self.signals.append(sig)
+                if sig == 9:
+                    self.killed_at = clock[0]
+
+            def alive(self) -> bool:
+                if self.poll() is None:
+                    return True
+                return self.killed_at is None or clock[0] < self.killed_at + 2.0
+
+        proc = GroupProc()
+        result = stop_policy.graceful_stop(
+            [proc],
+            3,
+            signal_fn=lambda pid, sig: proc.signal(sig),
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            clock=lambda: clock[0],
+            alive_fn=lambda p: p.alive(),
+            kill_wait_seconds=5,
+        )
+        self.assertEqual(proc.signals, [15, 9])
+        self.assertEqual(result[301], stop_policy.EXTERNAL_SIGKILL)
+        self.assertGreaterEqual(clock[0], 5.0)
+        self.assertLessEqual(clock[0], 8.0)
+
+
 class RunsFailedSplitTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -225,6 +264,43 @@ class FinalizeStoppedRunsTests(unittest.TestCase):
             data = json.loads((settings.out_dir / "run_x" / "result.json").read_text())
             self.assertEqual(data["status"], "failed")
             self.assertEqual(data["stop_cause"], stop_policy.EXTERNAL_SIGKILL)
+            conn.close()
+
+    def test_restart_finalizes_as_restarted_with_restart_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(home=Path(tmp), file_env={}, env={})
+            settings.ensure_dirs()
+            conn = db.connect(settings.db_path)
+            db.init_db(conn)
+            now = db.iso()
+            conn.execute(
+                "INSERT INTO messages(id, root_id, sender, recipient, type, subject, state,"
+                " created_at, updated_at) VALUES ('msg_r', 'msg_r', 'test', 'ops', 'task',"
+                " 'subject', 'running', ?, ?)",
+                (now, now),
+            )
+            conn.execute(
+                "INSERT INTO runs(id, message_id, agent, status, pid, started_at)"
+                " VALUES ('run_r', 'msg_r', 'ops', 'running', 4243, ?)",
+                (now,),
+            )
+            conn.commit()
+            closed = supervisor.finalize_stopped_runs(
+                settings, {4243: stop_policy.EXTERNAL_SIGTERM}, restart=True
+            )
+            self.assertEqual(closed, 1)
+            run = conn.execute("SELECT status, stop_cause FROM runs WHERE id = 'run_r'").fetchone()
+            self.assertEqual(run["status"], "restarted")
+            self.assertEqual(run["stop_cause"], stop_policy.RESTART)
+            message = conn.execute(
+                "SELECT state, attempts FROM messages WHERE id = 'msg_r'"
+            ).fetchone()
+            self.assertEqual(message["state"], "queued")
+            self.assertEqual(message["attempts"], 0)
+            data = json.loads((settings.out_dir / "run_r" / "result.json").read_text())
+            self.assertEqual(data["status"], "restarted")
+            self.assertEqual(data["stop_cause"], stop_policy.RESTART)
+            self.assertTrue(data["checkpoint"])
             conn.close()
 
 

@@ -1,14 +1,18 @@
-"""SI-126: one post-tool nudge from repeated bash file reads to ``view``.
+"""SI-126: post-tool nudges from repeated bash file reads to ``view``/``grep``.
 
 Agents often answer a question with a cluster of bash reads
 (``sed -n`` -> ``grep`` -> ``sed -n``) where one ``view`` call on the same
 file would do. This module counts *consecutive* bash read calls and returns a
-single hint on the second one; a non-read tool (``view``, an edit, a test
-command) resets the count, so a one-off read never produces a hint.
+hint on the second one; a non-read tool (``view``, an edit, a test command)
+resets the count, so a one-off read never produces a hint.
 
-The hint is advisory and injected after a tool completes. Detection is
-deliberately narrow: only bash commands whose first meaningful verb reads a
-file count, and an in-place ``sed``/``perl`` or a write redirect never does.
+A single one-shot hint was ignored most of the time, so the observer allows a
+few hints per run (``max_hints=3``) with a turn cooldown (``cooldown_turns=1``
+when the stream carries ``turnId``): at most one hint per turn, and the read
+cluster resets after each hint. The hint is advisory and injected after a tool
+completes. Detection is deliberately narrow: only bash commands whose first
+meaningful verb reads a file count, and an in-place ``sed``/``perl`` or a write
+redirect never does.
 """
 
 from __future__ import annotations
@@ -16,11 +20,11 @@ from __future__ import annotations
 import json
 import re
 
-#: One line, shown to the model once per run.
+#: Hint text; points at the ``view`` slice tool and the native ``grep`` tool.
 NUDGE = (
-    "Read cluster: second bash file read in a row. Use the `view` tool instead "
-    "(with `view_range` for a slice): one call returns the file with line "
-    "numbers and saves steps."
+    "Read cluster: repeated bash file reads in a row. Prefer the `view` tool "
+    "with `view_range` for `view(path, view_range)` slices, or the `grep` tool "
+    "for searches: one call returns the file with line numbers and saves steps."
 )
 
 #: Verbs that read rather than mutate. ``sed``/``grep`` are the observed case;
@@ -97,19 +101,50 @@ def is_read_command(command: str) -> bool:
 
 
 class ReadNudge:
-    """Count consecutive bash reads and emit at most ``max_hints`` hints."""
+    """Count consecutive bash reads and emit bounded, cooldown-spaced hints."""
 
-    def __init__(self, threshold: int = 2, max_hints: int = 1) -> None:
+    def __init__(
+        self,
+        threshold: int = 2,
+        max_hints: int = 3,
+        cooldown_turns: int = 1,
+    ) -> None:
         self.threshold = max(2, int(threshold))
         self.max_hints = max(0, int(max_hints))
+        self.cooldown_turns = max(0, int(cooldown_turns))
         self.consecutive = 0
         self.hints = 0
+        self.turns_seen = 0
+        self._turn_key: object | None = None
+        self._last_hint_turn: int | None = None
+
+    def _note_turn(self, data: dict) -> None:
+        """Track distinct turns so a hint cannot repeat within one turn."""
+        key = data.get("turnId")
+        if key is None:
+            key = data.get("turn")
+        if key is None or key == "":
+            return
+        if self._turn_key is None:
+            self._turn_key = key
+            self.turns_seen = 1
+        elif key != self._turn_key:
+            self._turn_key = key
+            self.turns_seen += 1
+
+    def _cooldown_ready(self) -> bool:
+        if self._last_hint_turn is None:
+            return True
+        if self._turn_key is None:
+            return True
+        return self.turns_seen - self._last_hint_turn >= self.cooldown_turns
 
     def observe_start(self, event: dict, tool_names: dict[str, str], pending: dict[str, bool]) -> None:
         """Remember whether a starting tool call is a bash file read."""
         if not isinstance(event, dict) or event.get("type") != "tool.execution_start":
             return
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        self._note_turn(data)
         call_id = data.get("toolCallId") or data.get("tool_call_id")
         if not call_id:
             return
@@ -123,10 +158,11 @@ class ReadNudge:
     def observe_complete(
         self, event: dict, tool_names: dict[str, str], pending: dict[str, bool]
     ) -> str | None:
-        """Return the single nudge once the threshold is reached, else None."""
+        """Return the nudge once the threshold is reached, else None."""
         if not isinstance(event, dict) or event.get("type") != "tool.execution_complete":
             return None
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        self._note_turn(data)
         call_id = data.get("toolCallId") or data.get("tool_call_id")
         is_read = pending.pop(str(call_id), False) if call_id else False
         if not is_read and call_id:
@@ -138,7 +174,15 @@ class ReadNudge:
             self.consecutive = 0
             return None
         self.consecutive += 1
-        if self.consecutive >= self.threshold and self.hints < self.max_hints:
+        if (
+            self.consecutive >= self.threshold
+            and self.hints < self.max_hints
+            and self._cooldown_ready()
+        ):
             self.hints += 1
+            self._last_hint_turn = (
+                self.turns_seen if self._turn_key is not None else None
+            )
+            self.consecutive = 0
             return NUDGE
         return None

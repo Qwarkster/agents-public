@@ -37,7 +37,13 @@ GUARD = ROOT / "system" / "hooks" / "guard-tool.py"
 
 FIXED_NOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
 
-FORCE_PUSH_REASON = "force-push is forbidden: it can rewrite a shared branch"
+FORCE_PUSH_REASON = (
+    "force-push is forbidden: it can rewrite a shared branch; any --force,"
+    " --force-with-lease, -f or a leading '+' force refspec such as"
+    " +HEAD:refs/heads/x is denied. Use a merge commit instead:"
+    " `git merge origin/main` into your branch and push without force"
+    " (shared memory key org.force-push-forbidden-use-merge-commit)"
+)
 
 
 def _org_root_reason(root: str, subcommand: str = "commit") -> str:
@@ -180,6 +186,24 @@ class DenialAggregationTests(unittest.TestCase):
             data = metrics.snapshot(conn, days=7)
         self.assertEqual(data["denials"], {"total": 0, "by_rule": {}})
         self.assertIn("denials: 0  (total=0)", metrics.render_table(data))
+
+
+class RestartedRunMetricTests(unittest.TestCase):
+    def test_restarted_run_is_not_counted_as_a_failure(self) -> None:
+        conn = _connect()
+        _run(conn, "r_fail", status="failed", minutes_ago=60, error="worker lost")
+        _run(conn, "r_restart", status="restarted", minutes_ago=60)
+        with mock.patch.object(db, "utcnow", return_value=FIXED_NOW):
+            data = metrics.snapshot(conn, days=7)
+        self.assertEqual(data["runs"]["by_status"].get("restarted"), 1)
+        self.assertEqual(data["runs"]["by_status"].get("failed"), 1)
+        self.assertEqual(data["failures"]["total"], 1)
+        self.assertEqual(data["failures"]["by_class"]["worker_lost"], 1)
+        agent = next(item for item in data["agents"] if item["name"] == "main")
+        self.assertEqual(agent["runs"], 2)
+        self.assertEqual(agent["failed"], 1)
+        project = next(item for item in data["projects"] if item["project"] == "demo")
+        self.assertEqual(project["failed"], 1)
 
 
 class TurnRetryMetricTests(unittest.TestCase):

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agentsctl import cli, db, metrics, project_report  # noqa: E402
+from agentsctl import (  # noqa: E402
+    cli,
+    db,
+    metrics,
+    metrics_v2,
+    project_report,
+    shadow,
+)
 from agentsctl.config import Settings  # noqa: E402
 
 
@@ -274,6 +282,93 @@ class ProjectReportTests(unittest.TestCase):
             payload["notes_index"], str(self.delve / "notes" / "README.md")
         )
         self.assertEqual([row["number"] for row in payload["open_prs"]], [21])
+
+    @contextlib.contextmanager
+    def _metrics_flag(self, value: str | None):
+        env = dict(os.environ)
+        if value is None:
+            env.pop("AGENTS_METRICS_V2", None)
+        else:
+            env["AGENTS_METRICS_V2"] = value
+        with mock.patch.dict(os.environ, env, clear=True):
+            yield
+
+    def test_report_snapshot_is_legacy_when_flag_off_or_unset(self) -> None:
+        expected_spend = self._seed()
+        for value in (None, "off"):
+            with self.subTest(flag=value), self._metrics_flag(value):
+                with mock.patch.object(
+                    metrics_v2,
+                    "snapshot",
+                    side_effect=AssertionError("v2 should not run"),
+                ):
+                    code, out, err = self._run(
+                        "--project", "delve", "--json",
+                        gh=self._fake_gh([], []),
+                    )
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(
+                    payload["spend_7d"]["est_usd"], expected_spend
+                )
+
+    def test_report_snapshot_uses_v2_when_flag_on(self) -> None:
+        expected_spend = self._seed()
+        with self._metrics_flag("on"):
+            with mock.patch.object(
+                metrics_v2, "snapshot", wraps=metrics_v2.snapshot
+            ) as v2_snapshot:
+                code, out, err = self._run(
+                    "--project", "delve", "--json",
+                    gh=self._fake_gh([], []),
+                )
+                self.assertEqual(code, 0, err)
+                self.assertTrue(v2_snapshot.called)
+                payload = json.loads(out)
+                self.assertEqual(
+                    payload["spend_7d"]["est_usd"], expected_spend
+                )
+            code, text, err = self._run(
+                "--project", "delve", gh=self._fake_gh([], [])
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{self.delve} project=delve", text)
+        self.assertIn(f"7d_spend=${expected_spend:.4f}", text)
+        self._assert_cited(text)
+
+    def test_report_snapshot_is_legacy_in_shadow_mode(self) -> None:
+        expected_spend = self._seed()
+        with self._metrics_flag("shadow"):
+            with mock.patch.object(
+                metrics_v2, "snapshot", wraps=metrics_v2.snapshot
+            ) as v2_snapshot:
+                code, out, err = self._run(
+                    "--project", "delve", "--json",
+                    gh=self._fake_gh([], []),
+                )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(v2_snapshot.called)
+        payload = json.loads(out)
+        self.assertEqual(payload["spend_7d"]["est_usd"], expected_spend)
+        records = shadow.read_records(
+            self.settings.home, shadow.STAGE_METRICS_V2
+        )
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["matched"])
+
+    def test_report_snapshot_falls_back_to_legacy_on_v2_error(self) -> None:
+        expected_spend = self._seed()
+        with self._metrics_flag("on"):
+            with mock.patch.object(
+                metrics_v2, "snapshot", side_effect=RuntimeError("boom")
+            ):
+                code, out, err = self._run(
+                    "--project", "delve", "--json",
+                    gh=self._fake_gh([], []),
+                )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["spend_7d"]["est_usd"], expected_spend)
 
 
 if __name__ == "__main__":

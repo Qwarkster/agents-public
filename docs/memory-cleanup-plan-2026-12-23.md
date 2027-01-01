@@ -19,7 +19,7 @@ Execution evidence lives in `runtime/artifacts/memory-cleanup-2026-12-23/`:
 ## 1. Stray files under `agents/*/memory` (move, never delete)
 
 `agents/*/memory` is gitignored and listed in `retention.never_remove`
-(`system/config/org.json:1123-1131`), so prune never reclaims anything there. It
+(`system/config/org.json:1047-1056`), so prune never reclaims anything there. It
 holds durable memory only: `facts.md`, `human_answers.json`, `state.json`,
 `journal/YYYY-MM-DD.md` and `briefs/`; the parsed `facts.md.parsed.json` cache
 lives under `runtime/cache/memory/`. Move each other item with `mv` to the agent's
@@ -44,7 +44,7 @@ nothing was deleted. Verification after the moves: `find agents/*/memory -maxdep
 1 -type f` lists `facts.md`, `human_answers.json` and `state.json`, plus six
 legacy `facts.md.parsed.json` cache strays (`clerk`, `generalist`, `implementer`,
 `researcher`, `scout`, `triage`). Under the new layout the parsed cache lives in
-`runtime/cache/memory/` (`memory.py:1464-1479`), and `memory.py:1579` unlinks the
+`runtime/cache/memory/` (`memory.py:1462-1478`), and `memory.py:1591` unlinks the
 legacy file the next time that agent parses facts. No patches, completion emails,
 reports, evidence or deploy outputs remain under `agents/*/memory`; the artifacts
 directories are still gitignored and excluded from the repo.
@@ -81,7 +81,7 @@ approval separately authorizes it.** After human approval:
 3. Backfill `expires_at` from `updated_at` + 90 days on every timestamped status
    row, never with direct SQLite `UPDATE`; cited rows still get a TTL because
    garden keeps a row cited by a live ticket or in-progress backlog row
-   (`memory.py:1731-1770`).
+   (`memory.py:1971-1991`).
 4. If the approval separately authorizes removal, remove only uncited keys with
    `./agentsctl memory forget --key <key>` one per key (or `--keys-file` if ops
    ships it), never with direct SQLite `DELETE`.
@@ -120,7 +120,7 @@ under the approval as recorded in section 2, not in the planning run;
 
 `agents/main/memory/human_answers.json` holds 75 candidates / 35 KB (oldest
 2026-11-21); `memory.human_answers` shows only the last 3 entries (max 3 entries,
-1,800 bytes, `system/config/org.json:1089-1094`). **Decision: archive the full
+1,800 bytes, `system/config/org.json:1009-1014`). **Decision: archive the full
 snapshot, then trim `candidates` to the newest 10 after human approval**, keeping
 the prompt-visible entries and a small margin; do not rewrite it in this run.
 Archive path: `runtime/artifacts/memory-cleanup-2026-12-23/main-human_answers.json`.

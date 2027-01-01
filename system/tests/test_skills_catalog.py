@@ -117,7 +117,7 @@ class CheckedInCatalogTests(unittest.TestCase):
             for skill in agent.skills:
                 linked.setdefault(skill, []).append(agent_name)
         self.assertEqual(sorted(shared), sorted(linked))
-        self.assertEqual(12, len(shared))
+        self.assertEqual(14, len(shared))
         for name, path in shared.items():
             with self.subTest(skill=name):
                 triggers = prompts.skill_triggers(path)
@@ -305,7 +305,8 @@ class LinkedSharedSkillTests(unittest.TestCase):
             prompt,
         )
         self.assertIn(
-            "read `shared/skills/programming/python-test-slice/SKILL.md`",
+            "loaded via the `skill` tool; if not loaded,"
+            " read `shared/skills/programming/python-test-slice/SKILL.md`",
             prompt,
         )
         self.assertNotIn("LINKED SKILL BODY", prompt)

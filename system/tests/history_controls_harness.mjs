@@ -1,16 +1,15 @@
 // Boot the real panel script in a small DOM and drive the History controls.
 //
-// The regression this covers: the History panel paints review (user_review)
-// rows from the /api/queue payload but its done rows from /api/messages. The
-// panel starts both reads at boot, and a queue read that landed after the
-// history read used to leave the review rows unpainted: the silent poll skips
-// a page whose ids did not change, so nothing repainted them until a reload.
-// The control handlers then repainted from whatever the queue payload held.
+// The History panel shows completed work only: bytes come from /api/messages
+// (state=done), while pending user_review rows live in the Interact Review tab
+// and the mobile Waiting view. The panel starts both the history and queue
+// reads at boot; a queue payload update must never inject a review block,
+// review rows, or Done/Clear reviews controls into History.
 //
-// The harness holds the queue answer, lets the history answer paint, then
-// releases the queue and requires the review rows to appear with no reload
-// and no control change. It then changes the range control and requires the
-// done rows to be refetched in place with the review rows still on screen.
+// The harness holds the queue answer, lets the history answer paint its done
+// rows, then releases the queue and requires History to stay done-only. It
+// then drives the filter controls and requires the done rows to be refetched
+// in place with no review block appearing.
 //
 // Usage: node system/tests/history_controls_harness.mjs [path/to/index.html]
 import fs from "fs";
@@ -206,12 +205,18 @@ function pick(id) {
   if (!real.has(id)) real.set(id, new Node("div"));
   return real.get(id);
 }
-// The controls the script reads, plus the two containers it paints.
+// The controls the script reads, plus the two containers it paints and the
+// Send-work form the History msg-id buttons attach messages to.
 ["history", "history-rows", "history-q", "history-range", "history-agent",
  "history-project", "history-dates", "history-from", "history-to",
- "history-reset", "history-status"].forEach(pick);
+ "history-reset", "history-status", "send", "send-refs",
+ "send-priority"].forEach(pick);
 pick("history-q").value = "";
 pick("history-range").value = "all";
+let resetCount = 0;
+pick("send").reset = () => { resetCount += 1; };
+pick("send").querySelector = (sel) =>
+  (sel === "#send-priority" ? pick("send-priority") : null);
 // The markup gives both dropdowns their blank first option; mirror that so
 // filling them keeps the same option list a browser would show.
 ["history-agent", "history-project"].forEach((id) => {
@@ -233,6 +238,7 @@ const document = {
   querySelectorAll: () => [],
   getElementById: (id) => (real.has(id) ? real.get(id) : stub()),
   createElement: (tag) => new Node(tag),
+  createElementNS: (ns, tag) => new Node(tag),
   createTextNode: (text) => ({ nodeValue: String(text), textContent: String(text) }),
   addEventListener: () => {},
   body,
@@ -242,6 +248,16 @@ const document = {
 };
 
 const store = new Map();
+// History lives off workspace 1 by default and panel loads are deferred until a
+// panel is on screen: seed a layout that paints History on the active workspace.
+store.set("agents.dock.v1", JSON.stringify({
+  rev: 8, workspace: "w1",
+  order: ["history", "queue", "inbox"],
+  placement: { history: "w1", queue: "w1", inbox: "w1" },
+  boxes: ["box1"], boxPlacement: { box1: "w1" },
+  boxParent: { history: "box1", queue: "box1", inbox: "box1" },
+  hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} },
+}));
 const mediaQuery = (query) => ({
   matches: false,
   media: String(query),
@@ -270,6 +286,17 @@ const DONE = [
   { id: "msg_c1", state: "done", subject: "gamma untagged", recipient: "ops",
     project: null, run_id: null, completed_at: hours(100) },
 ];
+// Each message read carries the run telemetry the expanded details show:
+// turns, token spend and run timing. msg_c1 has no runs, so its duration,
+// turns and tokens stay hidden.
+const RUNS = {
+  msg_a1: [{ id: "run_a1", started_at: hours(1.05), ended_at: hours(1),
+    turns: 7, usage: { running_total: 4321 } }],
+  msg_a2: [{ id: "run_a2", started_at: hours(48.05), ended_at: hours(48),
+    turns: 4, usage: { running_total: 2000 } }],
+  msg_b1: [{ id: "run_b1", started_at: hours(72.02), ended_at: hours(72),
+    turns: 2, tokens: { inputTokens: 1000, outputTokens: 500 } }],
+};
 const QUEUE = {
   agents: [{ name: "ops", items: [
     { id: "msg_r1", state: "user_review", subject: "review me",
@@ -280,6 +307,12 @@ const calls = [];
 let releaseQueue = null;
 function payload(url) {
   const u = String(url);
+  const single = /^\/api\/messages\/([^/?#]+)$/.exec(u);
+  if (single) {
+    const id = decodeURIComponent(single[1]);
+    const message = DONE.find((m) => m.id === id) || null;
+    return { message, runs: RUNS[id] || [] };
+  }
   if (u.startsWith("/api/messages")) {
     const q = /[?&]q=([^&]*)/.exec(u);
     const from = /[?&]from=([^&]*)/.exec(u);
@@ -317,9 +350,33 @@ function respond(url) {
   return { ok: true, status: 200,
            json: () => Promise.resolve(payload(url)) };
 }
-const ctxFetch = (url) => {
+const posted = [];
+let postFails = false;
+let formEntries = [["to", "ops"], ["type", "task"], ["priority", "normal"],
+                   ["subject", "s"], ["body", "b"], ["project", ""]];
+function HarnessFormData() {}
+HarnessFormData.prototype.entries = function () { return formEntries.slice(); };
+const alerts = [];
+const ctxFetch = (url, opts) => {
   const u = String(url);
   calls.push(u);
+  if (opts && opts.method === "POST") {
+    const body = JSON.parse((opts && opts.body) || "{}");
+    posted.push({ url: u, body });
+    if (u === "/api/messages" && postFails) {
+      return Promise.resolve({
+        ok: false, status: 500,
+        json: () => Promise.resolve({ error: "send failed" }),
+      });
+    }
+    if (u === "/api/messages") {
+      return Promise.resolve({
+        ok: true, status: 201,
+        json: () => Promise.resolve({ id: "msg_new", message: {} }),
+      });
+    }
+    return Promise.resolve(respond(u));
+  }
   if (u.startsWith("/api/queue")) {
     // Held until the history answer has painted, which is the boot ordering
     // that used to drop the review rows.
@@ -342,11 +399,11 @@ const ctx = {
   history: { replaceState: () => {} },
   fetch: ctxFetch,
   URL, URLSearchParams, JSON, Math, Number, String, Object, Array, Boolean, Date,
-  Set, Map, Error, FormData, Promise, RegExp, isNaN, parseInt, parseFloat,
-  encodeURIComponent, decodeURIComponent, setTimeout, clearTimeout,
+  Set, Map, Error, FormData: HarnessFormData, Promise, RegExp, isNaN, parseInt,
+  parseFloat, encodeURIComponent, decodeURIComponent, setTimeout, clearTimeout,
   setInterval, clearInterval,
   EventSource: function () { this.close = () => {}; this.addEventListener = () => {}; },
-  alert: () => {},
+  alert: (message) => { alerts.push(String(message)); },
   console,
 };
 ctx.globalThis = ctx;
@@ -370,8 +427,20 @@ ctx.openMessage = (id) => {
   opened.push(["message", id]);
   return Promise.resolve();
 };
+// Following-panel reveal and the 24h clock are recorded for the row checks.
+const followedPanels = [];
+ctx.selectDockPanel = (id) => { followedPanels.push(id); return true; };
+ctx.panelEl = () => null;
+function hhmm(iso) {
+  const d = new Date(Date.parse(iso));
+  return String(d.getHours()).padStart(2, "0") + ":" +
+    String(d.getMinutes()).padStart(2, "0");
+}
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+// `const state` is a top-level lexical binding in the vm script, not a ctx
+// property; read the live reference ids through the same context.
+const refsOf = () => vm.runInContext("state.sendRefs.map((ref) => ref.id)", ctx);
 async function until(fn, budget = 8000) {
   const started = Date.now();
   while (Date.now() - started < budget) {
@@ -384,15 +453,29 @@ function rows() {
   return pick("history-rows").querySelectorAll("li.q-item")
     .map((li) => li.textContent.replace(/\s+/g, " ").trim());
 }
-function reviewRows() {
-  const block = pick("history-rows").querySelector("#history-review");
-  return block ? block.querySelectorAll("li.q-item")
-    .map((li) => li.textContent.replace(/\s+/g, " ").trim()) : [];
+function reviewBlock() {
+  return pick("history-rows").querySelector("#history-review");
+}
+function historyReviewRows() {
+  return pick("history-rows").querySelectorAll("li.q-item")
+    .filter((li) => String(li.textContent || "").includes("user_review"))
+    .map((li) => li.textContent.replace(/\s+/g, " ").trim());
 }
 function doneRows() {
   const list = pick("history-rows").querySelector("#history-list");
   return list ? list.querySelectorAll("li.q-item")
     .map((li) => li.textContent.replace(/\s+/g, " ").trim()) : [];
+}
+// Text a sighted reader sees in the collapsed row: hidden details are skipped.
+function visibleText(node) {
+  if (!node) return "";
+  if (node.hidden) return "";
+  if (!node.children) return String(node.textContent || "");
+  return String(node._text || "") + node.children.map(visibleText).join("");
+}
+function rowById(id) {
+  return pick("history-rows").querySelectorAll("li.q-item")
+    .find((li) => li.getAttribute("data-history-msg") === id) || null;
 }
 
 (async () => {
@@ -415,33 +498,360 @@ function doneRows() {
                   "match:", list && list.children[0] && list.children[0].matches(".q-item"));
   }
   if (!doneRows().length) problems.push("history never painted its first page");
-  if (reviewRows().length) {
-    problems.push("queue answer was not held: review rows painted too early");
+  if (reviewBlock() || historyReviewRows().length) {
+    problems.push("history painted review rows at boot");
   }
 
-  // 1b. A message row with a resolved run offers a run button that opens its
-  // timeline without also opening the message row.
+  // 1b. History rows carry no separate run badge or done badge; clicking the
+  // row opens the message detail (and its run) as before.
   const firstList = pick("history-rows").querySelector("#history-list");
-  const runBtn = firstList && firstList.querySelector("button.q-run");
-  if (!runBtn) {
-    problems.push("history row did not render a run link");
+  const runBadges = firstList ? firstList.querySelectorAll("button.q-run") : [];
+  if (runBadges.length) {
+    problems.push("history row still rendered a run badge: " + runBadges.length);
+  }
+  const doneBadges = firstList ? firstList.querySelectorAll(".badge.done") : [];
+  if (doneBadges.length) {
+    problems.push("done history rows still rendered a done badge: " + doneBadges.length);
+  }
+  const firstRow = firstList && firstList.querySelector("li.q-item");
+  if (!firstRow) {
+    problems.push("history row did not render for the click check");
   } else {
-    let stopped = false;
-    runBtn.onclick({ stopPropagation() { stopped = true; } });
-    if (!stopped) problems.push("run link did not stop the row click");
-    if (opened.length !== 1 || opened[0][0] !== "run" ||
-        opened[0][1] !== "run_a1" || !opened[0][2]) {
-      problems.push("run link did not open its run: " + JSON.stringify(opened));
+    firstRow.onclick();
+    if (opened.length !== 1 || opened[0][0] !== "message" ||
+        opened[0][1] !== "msg_a1") {
+      problems.push("row click did not open its message: " + JSON.stringify(opened));
     }
   }
 
-  // 2. Releasing the queue must populate the review rows in place. This is
-  // the reported regression: no reload and no control change happens here.
+  // 1c. The History msg id is a link-styled button: clicking it attaches the
+  // message to Send work without opening the detail (stopPropagation), chips
+  // paint under the body row, clicking again toggles it off, and the remove
+  // button drops one chip with its accessible label.
+  {
+    const refsBox = pick("send-refs");
+    const buttons = firstList ? firstList.querySelectorAll("button.q-id.q-ref") : [];
+    if (buttons.length !== 4) {
+      problems.push("history rows did not render an interactive msg id per row: " +
+                    buttons.length);
+    } else {
+      const idBtn = buttons[0];
+      if (idBtn.textContent !== "") {
+        problems.push("msg id button still rendered raw text: " +
+                      JSON.stringify(idBtn.textContent));
+      }
+      const icon = idBtn.querySelector("svg");
+      if (!icon || icon.tagName !== "SVG" || !icon.querySelector("path")) {
+        problems.push("msg id button missing its message-bubble icon");
+      }
+      if (String(idBtn.getAttribute("aria-label") || "").indexOf("Send work") === -1) {
+        problems.push("msg id button missing accessible label: " +
+                      JSON.stringify(idBtn.getAttribute("aria-label")));
+      }
+      if (idBtn.getAttribute("aria-pressed") !== "false") {
+        problems.push("msg id button aria-pressed started as " +
+                      JSON.stringify(idBtn.getAttribute("aria-pressed")));
+      }
+      if (String(idBtn.title || "").indexOf("alpha one") === -1) {
+        problems.push("msg id tooltip did not expose the subject: " +
+                      JSON.stringify(idBtn.title));
+      }
+      if (idBtn.type !== "button") {
+        problems.push("msg id control was not a type=button: " + idBtn.type);
+      }
+      const openedBefore = opened.length;
+      let stopped = false;
+      idBtn.onclick({ stopPropagation() { stopped = true; } });
+      if (!stopped) problems.push("msg id click did not stop propagation");
+      if (opened.length !== openedBefore) {
+        problems.push("msg id click opened message detail: " + JSON.stringify(opened));
+      }
+      if (idBtn.getAttribute("aria-pressed") !== "true") {
+        problems.push("msg id button aria-pressed did not turn true after attach");
+      }
+      if (refsBox.hidden) problems.push("Send references stayed hidden after adding");
+      let chips = refsBox.querySelectorAll(".send-ref");
+      if (chips.length !== 1 ||
+          chips[0].textContent.indexOf("msg_a1") === -1 ||
+          String(chips[0].title || "").indexOf("alpha one") === -1) {
+        problems.push("Send reference chip missing id/subject: " +
+                      JSON.stringify(chips.map((c) => [c.textContent, c.title])));
+      }
+      if (chips[0]) {
+        const remove = chips[0].querySelector("button.send-ref-remove");
+        if (!remove ||
+            remove.getAttribute("aria-label") !== "Remove reference msg_a1") {
+          problems.push("chip remove button missing its aria-label");
+        }
+      }
+      // Clicking the same msg id again toggles it off instead of duplicating.
+      idBtn.onclick({ stopPropagation() {} });
+      chips = refsBox.querySelectorAll(".send-ref");
+      if (!refsBox.hidden || chips.length !== 0) {
+        problems.push("re-clicking the msg id did not toggle the reference off");
+      }
+      if (idBtn.getAttribute("aria-pressed") !== "false") {
+        problems.push("msg id button aria-pressed did not return false after detach");
+      }
+      // Two distinct messages are allowed; removing one keeps the other.
+      idBtn.onclick({ stopPropagation() {} });
+      buttons[1].onclick({ stopPropagation() {} });
+      chips = refsBox.querySelectorAll(".send-ref");
+      if (chips.length !== 2) {
+        problems.push("two distinct references did not both render: " + chips.length);
+      }
+      const remove = chips[0] && chips[0].querySelector("button.send-ref-remove");
+      if (remove) {
+        let removeStopped = false;
+        remove.onclick({ stopPropagation() { removeStopped = true; } });
+        if (!removeStopped) problems.push("remove reference click did not stop propagation");
+      }
+      chips = refsBox.querySelectorAll(".send-ref");
+      if (chips.length !== 1 ||
+          chips[0].textContent.indexOf("msg_a2") === -1) {
+        problems.push("remove button did not drop only its chip: " +
+                      JSON.stringify(chips.map((c) => c.textContent)));
+      }
+      // Re-add msg_a1 so the later submit payload carries two references.
+      idBtn.onclick({ stopPropagation() {} });
+      if (refsBox.querySelectorAll(".send-ref").length !== 2) {
+        problems.push("re-adding a removed reference failed");
+      }
+    }
+  }
+
+  // 1d. Collapsed rows show the subject (the title toggles details), the
+  // finish clock (24h hh:mm) and a follow icon; done rows carry no done
+  // badge. The title opens details (recipient, project, timestamp, run
+  // duration, attach-ref, total turns and tokens) without navigating, the
+  // keyboard toggles too, the follow icon opens the run in Following without
+  // toggling details, and a message without run telemetry hides the missing
+  // stats instead of faking zeros.
+  {
+    const li = firstRow;
+    const head = li && li.querySelector(".q-history-head");
+    const title = head && head.querySelector(".t");
+    const details = li && li.querySelector(".q-details");
+    if (!head || !title) {
+      problems.push("history row missing its title disclosure control");
+    } else if (!details) {
+      problems.push("history row missing its details block");
+    } else {
+      if (li.querySelector("button.q-history-toggle")) {
+        problems.push("history row still rendered a disclosure arrow button");
+      }
+      if (title.getAttribute("role") !== "button" ||
+          title.getAttribute("tabindex") !== "0") {
+        problems.push("title is not a keyboard-accessible disclosure control: " +
+                      JSON.stringify([title.getAttribute("role"),
+                                      title.getAttribute("tabindex")]));
+      }
+      if (title.getAttribute("aria-expanded") !== "false") {
+        problems.push("row started expanded: " +
+                      JSON.stringify(title.getAttribute("aria-expanded")));
+      }
+      if (!String(title.getAttribute("aria-controls") || "")
+        .startsWith("history-details-")) {
+        problems.push("title did not point at the details block: " +
+                      JSON.stringify(title.getAttribute("aria-controls")));
+      }
+      if (String(title.getAttribute("aria-label") || "").indexOf("alpha one") === -1) {
+        problems.push("title accessible label missing subject: " +
+                      JSON.stringify(title.getAttribute("aria-label")));
+      }
+      if (!details.hidden) problems.push("details started visible");
+      const collapsed = visibleText(li);
+      if (!collapsed.includes("alpha one")) {
+        problems.push("collapsed row missing subject: " + collapsed);
+      }
+      if (collapsed.includes("done") || head.querySelector(".badge.done")) {
+        problems.push("collapsed done row rendered a done badge: " + collapsed);
+      }
+      const clock = head.querySelector(".q-history-clock");
+      if (!clock) {
+        problems.push("collapsed row missing its finish clock");
+      } else {
+        const expected = hhmm(DONE[0].completed_at);
+        if (!/^\d{2}:\d{2}$/.test(String(clock.textContent || "")) ||
+            clock.textContent !== expected) {
+          problems.push("finish clock wrong: " +
+                        JSON.stringify([clock.textContent, expected]));
+        }
+      }
+      const follow = head.querySelector("button.q-history-follow");
+      if (!follow || follow.type !== "button") {
+        problems.push("history row missing its follow icon button");
+      } else {
+        if (String(follow.title || "").indexOf("Follow task") === -1) {
+          problems.push("follow button missing its title: " +
+                        JSON.stringify(follow.title));
+        }
+        const followLabel = String(follow.getAttribute("aria-label") || "");
+        if (followLabel.indexOf("Follow task") === -1 ||
+            followLabel.indexOf("alpha one") === -1) {
+          problems.push("follow button missing its accessible label: " +
+                        JSON.stringify(followLabel));
+        }
+        const icon = follow.querySelector("svg");
+        if (!icon || icon.tagName !== "SVG" || !icon.querySelector("path")) {
+          problems.push("follow button missing its icon");
+        }
+        if (follow.disabled) {
+          problems.push("row with a run id disabled its follow button");
+        }
+      }
+      if (collapsed.includes("→") || collapsed.includes("agents") ||
+          collapsed.includes("ago")) {
+        problems.push("collapsed row leaked details: " + collapsed);
+      }
+      if (collapsed.includes("turn") || collapsed.includes("token")) {
+        problems.push("collapsed row showed turns or tokens: " + collapsed);
+      }
+      const readsBeforeExpand =
+        calls.filter((u) => u === "/api/messages/msg_a1").length;
+      const openedBefore = opened.length;
+      let stopped = false;
+      title.onclick({ stopPropagation() { stopped = true; } });
+      if (!stopped) problems.push("title click did not stop propagation");
+      if (opened.length !== openedBefore) {
+        problems.push("title click opened message detail: " +
+                      JSON.stringify(opened));
+      }
+      if (title.getAttribute("aria-expanded") !== "true" || details.hidden) {
+        problems.push("title click did not expand the row");
+      }
+      await until(() => Boolean(details.querySelector(".q-duration")) &&
+                       Boolean(details.querySelector(".q-turns")) &&
+                       Boolean(details.querySelector(".q-tokens")));
+      const durationText = (details.querySelector(".q-duration") || {}).textContent || "";
+      const turnsText = (details.querySelector(".q-turns") || {}).textContent || "";
+      const tokensText = (details.querySelector(".q-tokens") || {}).textContent || "";
+      if (durationText !== "3m 0s") {
+        problems.push("details duration wrong: " + JSON.stringify(durationText));
+      }
+      if (turnsText !== "7 turns") {
+        problems.push("details turns wrong: " + JSON.stringify(turnsText));
+      }
+      if (tokensText !== "4.3k tokens") {
+        problems.push("details tokens wrong: " + JSON.stringify(tokensText));
+      }
+      const expanded = visibleText(li);
+      for (const wanted of ["alpha one", "→ ops", "agents", "ago",
+                            "3m 0s", "7 turns", "4.3k tokens"]) {
+        if (!expanded.includes(wanted)) {
+          problems.push("expanded row missing " + JSON.stringify(wanted) + ": " +
+                        expanded);
+        }
+      }
+      if (expanded.includes("done")) {
+        problems.push("expanded done row rendered a done badge: " + expanded);
+      }
+      if (!details.querySelector("button.q-id.q-ref")) {
+        problems.push("expanded details missing the attach-ref button");
+      }
+      title.onclick({ stopPropagation() {} });
+      if (title.getAttribute("aria-expanded") !== "false" || !details.hidden) {
+        problems.push("title click did not collapse the row");
+      }
+      let keyStopped = false;
+      let keyPrevented = false;
+      title.onkeydown({ key: "Enter",
+        preventDefault() { keyPrevented = true; },
+        stopPropagation() { keyStopped = true; } });
+      if (!keyStopped || !keyPrevented) {
+        problems.push("title keyboard toggle did not consume the key");
+      }
+      if (title.getAttribute("aria-expanded") !== "true" || details.hidden) {
+        problems.push("title keyboard toggle did not reopen the row");
+      }
+      const followBtn = head.querySelector("button.q-history-follow");
+      if (followBtn && typeof followBtn.onclick === "function") {
+        const openedBeforeFollow = opened.length;
+        let followStopped = false;
+        followBtn.onclick({ stopPropagation() { followStopped = true; } });
+        if (!followStopped) problems.push("follow click did not stop propagation");
+        if (opened.length !== openedBeforeFollow + 1 ||
+            opened[openedBeforeFollow][0] !== "run" ||
+            opened[openedBeforeFollow][1] !== "run_a1") {
+          problems.push("follow click did not open its run: " +
+                        JSON.stringify(opened.slice(openedBeforeFollow)));
+        }
+        if (!followedPanels.includes("follow")) {
+          problems.push("follow click did not reveal the Following panel: " +
+                        JSON.stringify(followedPanels));
+        }
+        if (title.getAttribute("aria-expanded") !== "true" || details.hidden) {
+          problems.push("follow click toggled the details block");
+        }
+      }
+      if (calls.filter((u) => u === "/api/messages/msg_a1").length !==
+          readsBeforeExpand) {
+        problems.push("expanding refetched the cached message read");
+      }
+    }
+    await sleep(50);
+    const emptyRow = rowById("msg_c1");
+    if (!emptyRow) {
+      problems.push("untagged row without run telemetry did not render");
+    } else {
+      const emptyHead = emptyRow.querySelector(".q-history-head");
+      const emptyTitle = emptyHead && emptyHead.querySelector(".t");
+      if (!emptyTitle) {
+        problems.push("row without run telemetry missing its title control");
+      } else {
+        emptyTitle.onclick({ stopPropagation() {} });
+      }
+      const emptyDetails = emptyRow.querySelector(".q-details");
+      if (!emptyDetails || emptyDetails.hidden) {
+        problems.push("row without run telemetry did not expand");
+      } else if (emptyDetails.querySelector(".q-turns") ||
+                 emptyDetails.querySelector(".q-tokens") ||
+                 emptyDetails.querySelector(".q-duration")) {
+        problems.push("row without run telemetry painted missing stats");
+      }
+      const emptyFollow = emptyHead && emptyHead.querySelector("button.q-history-follow");
+      if (!emptyFollow || !emptyFollow.disabled) {
+        problems.push("row without a run did not disable its follow button");
+      } else if (String(emptyFollow.title || "").indexOf("No run to follow") === -1) {
+        problems.push("disabled follow button missing its tooltip: " +
+                      JSON.stringify(emptyFollow.title));
+      }
+      if (emptyTitle) emptyTitle.onclick({ stopPropagation() {} });
+    }
+  }
+
+  // 1e. A non-done state still earns its badge; the done rows above have none.
+  {
+    const failedReport = vm.runInContext(`(() => {
+      const li = historyRow({ id: "msg_f1", state: "failed", subject: "failed row",
+        recipient: "ops", run_id: "run_f1",
+        completed_at: "2027-01-01T12:00:00Z" });
+      const head = li.querySelector(".q-history-head");
+      const badge = head.querySelector(".badge");
+      return { text: badge ? badge.textContent : null,
+               cls: badge ? badge.className : "",
+               doneBadge: Boolean(head.querySelector(".badge.done")) };
+    })()`, ctx);
+    if (failedReport.text !== "failed" ||
+        !String(failedReport.cls || "").includes("failed") ||
+        failedReport.doneBadge) {
+      problems.push("non-done state badge wrong: " + JSON.stringify(failedReport));
+    }
+  }
+
+  // 2. Releasing the queue must not repaint anything into History: no review
+  // block, no user_review rows, and the done rows stay untouched.
   if (!releaseQueue) problems.push("no /api/queue read was attempted");
   else releaseQueue();
-  await until(() => reviewRows().length > 0);
-  if (!reviewRows().length) {
-    problems.push("review rows did not populate when /api/queue landed late");
+  await sleep(100);
+  if (reviewBlock() || historyReviewRows().length ||
+      rows().some((text) => text.includes("review me"))) {
+    problems.push("queue payload painted review rows into History: " +
+                  JSON.stringify(rows()));
+  }
+  if (!doneRows().length) {
+    problems.push("queue payload dropped the done rows: " +
+                  JSON.stringify(doneRows()));
   }
 
   // 2b. The project dropdown is fed by the server project facet, so it lists
@@ -492,14 +902,28 @@ function doneRows() {
     problems.push("clearing the project did not restore all rows: " +
                   JSON.stringify(doneRows()));
   }
-  const runLinks = pick("history-rows").querySelectorAll("button.q-run");
-  if (runLinks.length !== 3) {
-    problems.push("run links did not skip the row without run_id: " +
-                  runLinks.length);
+  // Expansion is remembered per message id, so the filter repaint that hid and
+  // restored msg_a1 keeps it expanded and its cached details intact.
+  {
+    const restored = rowById("msg_a1");
+    const restoredHead = restored && restored.querySelector(".q-history-head");
+    const restoredTitle = restoredHead && restoredHead.querySelector(".t");
+    const restoredDetails = restored && restored.querySelector(".q-details");
+    if (!restored || !restoredTitle || !restoredDetails ||
+        restoredTitle.getAttribute("aria-expanded") !== "true" ||
+        restoredDetails.hidden ||
+        !restoredDetails.querySelector(".q-turns") ||
+        !restoredDetails.querySelector(".q-tokens")) {
+      problems.push("expanded state did not survive the filter repaint");
+    }
+  }
+  const allRunBadges = pick("history-rows").querySelectorAll("button.q-run");
+  if (allRunBadges.length !== 0) {
+    problems.push("history rows rendered run badges: " + allRunBadges.length);
   }
 
-  // 3. A control change refetches the done rows in place and keeps the
-  // review rows on screen; nothing here reloads the page.
+  // 3. A control change refetches the done rows in place; nothing here
+  // reloads the page and no review block appears in History.
   const before = calls.length;
   pick("history-range").value = "24h";
   pick("history-range").dispatch("change");
@@ -510,8 +934,8 @@ function doneRows() {
     problems.push("range change did not repaint the done rows: " +
                   JSON.stringify(afterRange));
   }
-  if (!reviewRows().length) {
-    problems.push("range change dropped the review rows");
+  if (reviewBlock() || historyReviewRows().length) {
+    problems.push("range change painted review rows into History");
   }
 
   // 4. A query change refetches too, and the note counts the new rows.
@@ -525,15 +949,83 @@ function doneRows() {
     problems.push("query change did not repaint the matching rows: " +
                   JSON.stringify(searched));
   }
-  if (!reviewRows().length) {
-    problems.push("query change dropped the review rows");
+  if (reviewBlock() || historyReviewRows().length) {
+    problems.push("query change painted review rows into History");
+  }
+
+  // 5. Send work posts refs.referenced_messages with the current chips and
+  // clears them at the form reset only after a successful POST; a failed send
+  // keeps the chips so the user can retry.
+  {
+    const refsBox = pick("send-refs");
+    const submit = (pick("send").listeners.submit || [])[0];
+    if (!submit) {
+      problems.push("send submit handler was never wired");
+    } else {
+      const beforeState = refsOf();
+      const resetsBefore = resetCount;
+      const postedBefore = posted.length;
+      postFails = false;
+      await submit({ preventDefault() {}, target: pick("send") });
+      const sent = posted[postedBefore];
+      if (!sent || sent.url !== "/api/messages") {
+        problems.push("send did not POST /api/messages: " + JSON.stringify(sent));
+      } else {
+        const ids = (sent.body.refs || {}).referenced_messages || [];
+        if (ids.join(",") !== beforeState.join(",")) {
+          problems.push("POST refs.referenced_messages mismatch: " +
+                        JSON.stringify(ids) + " vs " + JSON.stringify(beforeState));
+        }
+        if (sent.body.subject !== "s" || sent.body.body !== "b") {
+          problems.push("send body changed: " + JSON.stringify(sent.body));
+        }
+      }
+      if (resetCount !== resetsBefore + 1) {
+        problems.push("successful send did not reset the form exactly once");
+      }
+      if (refsOf().length !== 0 || !refsBox.hidden ||
+          refsBox.querySelectorAll(".send-ref").length !== 0) {
+        problems.push("successful send did not clear the referenced list");
+      }
+
+      // Failed send: chips stay, form is not reset.
+      const currentBtn = pick("history-rows").querySelector("button.q-id.q-ref");
+      if (!currentBtn) {
+        problems.push("no history msg id button to re-add for the failure check");
+      } else {
+        currentBtn.onclick({ stopPropagation() {} });
+        const retryIds = refsOf();
+        const resetsBeforeFail = resetCount;
+        const postedBeforeFail = posted.length;
+        postFails = true;
+        await submit({ preventDefault() {}, target: pick("send") });
+        const failedPost = posted[postedBeforeFail];
+        if (!failedPost ||
+            ((failedPost.body.refs || {}).referenced_messages || []).join(",") !==
+              retryIds.join(",")) {
+          problems.push("retry POST did not carry the references: " +
+                        JSON.stringify(failedPost && failedPost.body));
+        }
+        if (resetCount !== resetsBeforeFail) {
+          problems.push("failed send reset the form");
+        }
+        if (refsOf().length !== retryIds.length || refsBox.hidden ||
+            refsBox.querySelectorAll(".send-ref").length !== retryIds.length) {
+          problems.push("failed send dropped the referenced list: " +
+                        JSON.stringify(refsOf()));
+        }
+        if (!alerts.length) problems.push("failed send did not surface the error");
+        postFails = false;
+        vm.runInContext("clearSendRefs()", ctx);
+      }
+    }
   }
 
   if (problems.length) {
     console.error("FAIL: history controls\n- " + problems.join("\n- "));
     process.exit(1);
   }
-  console.log("HISTORY OK: review rows painted from a late queue read, " +
-              "controls refetched in place");
+  console.log("HISTORY OK: done rows only (no review block), controls " +
+              "refetched in place, msg ids attach to Send work");
   process.exit(0);
 })();

@@ -179,6 +179,19 @@ class EmailHtmlTests(unittest.TestCase):
         self.assertNotIn(">Done</span>", html)
 
 
+    def test_user_answer_badge_is_distinct_from_review_and_done(self):
+        style = email_html.style_for("user_answer")
+        self.assertEqual(style["label"], "Answer")
+        self.assertNotEqual(style, email_html.style_for("user_review"))
+        self.assertNotEqual(style, email_html.style_for("done"))
+        text, html = email_html.render(
+            **{**BASE, "status": "user_answer", "subject": "[ANSWER] msg_1 Needs a read"}
+        )
+        self.assertEqual(text.splitlines()[0], "status: user_answer")
+        self.assertIn("badge st-user_answer", html)
+        self.assertIn(">Answer</span>", html)
+        self.assertIn(".badge.st-user_answer", html)
+
     def test_timestamp_renders_mbt_golden(self):
         # 16:13 UTC is 11:13 MBT for the same instant.
         stamp = email_html._timestamp("2026-11-26T16:13:00Z")

@@ -9,7 +9,9 @@
   ``runtime/usage/shadow/prompt_builder_v2.jsonl`` (message id, agent,
   request kind, baseline/v2 prompt and split hashes, byte sizes, matched bool
   and truncation names - never prompt text, memory values or message bodies).
-* ``on``: the pure v2 composer in :mod:`agentsctl.prompt_builder_v2` answers.
+* ``on``: the pure v2 composer in :mod:`agentsctl.prompt_builder_v2` answers;
+  a v2 exception returns the legacy prompt and appends one bounded
+  ``router_fallback`` line to ``runtime/usage/shadow/router_fallback.jsonl``.
 
 The router is the only place the flag is read; no ``org.json`` key is added and
 the legacy builder stays in the tree until a later retire PR.
@@ -22,7 +24,7 @@ import os
 from pathlib import Path
 
 from . import prompt_builder_v2, shadow
-from .prompts import CACHE_BREAKPOINT
+from .prompt_blocks import CACHE_BREAKPOINT
 
 ENV_FLAG = "AGENTS_PROMPT_BUILDER_V2"
 MODE_OFF = "off"
@@ -111,12 +113,15 @@ def decide(
     message_id: str = "",
     request_kind: str = "",
     env: dict | None = None,
+    budgets: dict[str, int] | None = None,
 ) -> str:
     """Route one composed prompt according to the default-off flag.
 
     ``blocks`` is a :class:`PromptBlocks` or a zero-arg callable returning one;
     a callable is only invoked after the flag says non-off, so the default path
-    never renders or composes the v2 blocks.
+    never renders or composes the v2 blocks. ``budgets`` optionally overrides
+    per-block byte budgets (for example ``prompt.preflight_bytes``) so the v2
+    composer matches the legacy block caps byte-for-byte.
     """
     mode = flag_mode(env)
     if mode == MODE_OFF:
@@ -125,12 +130,20 @@ def decide(
     candidate: prompt_builder_v2.PromptResult | None = None
     try:
         resolved = blocks() if callable(blocks) else blocks
-        candidate = prompt_builder_v2.compose(resolved)
+        candidate = prompt_builder_v2.compose(resolved, budgets)
     except Exception as exc:  # shadow never changes the delivered prompt
         error = type(exc).__name__
     if mode == MODE_ON:
         if candidate is not None and not error:
             return candidate.text
+        shadow.record_router_fallback(
+            home,
+            router="prompt",
+            shadow_stage=STAGE,
+            error=error or "EmptyCandidate",
+            agent=agent,
+            message_id=message_id,
+        )
         return legacy
     record = shadow_record(
         legacy=legacy,

@@ -1,7 +1,8 @@
 """Project-services control plane: allowlisted systemd unit status and actions.
 
 The registry (``projects.<slug>.services`` in ``system/config/org.json``) is an
-explicit allowlist of ``{id, label, unit}`` entries.  This module never accepts
+explicit allowlist of ``{id, label, unit}`` entries, optionally carrying the
+``port`` the service listens on.  This module never accepts
 an arbitrary unit or command: status and actions only address units registered
 for the named project, on the local site, and only through ``systemctl`` argv
 lists (no shell).  Office-owned projects are reported remote and are never
@@ -162,6 +163,9 @@ def _project_services(project: ProjectConfig, local: str, runner) -> dict:
         )
     services: list[dict] = []
     for raw in project.services:
+        port = raw.get("port") if isinstance(raw, dict) else None
+        if isinstance(port, bool) or not isinstance(port, int):
+            port = None
         try:
             service = {
                 "id": raw["id"],
@@ -169,7 +173,7 @@ def _project_services(project: ProjectConfig, local: str, runner) -> dict:
                 "unit": validate_service_unit(raw.get("unit"), "unit"),
             }
         except (KeyError, TypeError, ConfigError) as exc:
-            services.append({
+            entry = {
                 "id": str(raw.get("id") or ""),
                 "label": str(raw.get("label") or ""),
                 "unit": str(raw.get("unit") or ""),
@@ -179,12 +183,18 @@ def _project_services(project: ProjectConfig, local: str, runner) -> dict:
                 "load_state": None,
                 "controllable": False,
                 "detail": str(exc),
-            })
+            }
+            if port is not None:
+                entry["port"] = port
+            services.append(entry)
             continue
         if remote:
-            services.append(_status_entry(service, runner=runner, detail=reason, controllable=False))
+            entry = _status_entry(service, runner=runner, detail=reason, controllable=False)
         else:
-            services.append(_status_entry(service, runner=runner))
+            entry = _status_entry(service, runner=runner)
+        if port is not None:
+            entry["port"] = port
+        services.append(entry)
     return {
         "project": project.slug,
         "site": project.site,

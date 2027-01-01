@@ -162,6 +162,59 @@ class WorktreeLifecycleTests(LifecycleMixin, unittest.TestCase):
         self.assertEqual(report["queued"], 0)
         self.assertEqual(report["live_skipped"], 1)
 
+    def test_cleanup_drain_defers_while_an_unrelated_run_is_active(self) -> None:
+        path = self._worktree("agent/ops/queued")
+        self._message("msg-queued", "done", path, "agent/ops/queued")
+        with mock.patch.object(worktree, "gh_pr_for", return_value={}):
+            report = worktree.sweep_completed(self.conn, self.settings, self.org)
+        self.assertEqual(report["queued"], 1)
+
+        other = self._worktree("agent/ops/busy")
+        self._message("msg-busy", "running", other, "agent/ops/busy", running=True)
+
+        deferred = cleanup.drain(self.settings, self.conn)
+        self.assertEqual(deferred["processed"], 0)
+        self.assertEqual(deferred["deferred_active_runs"], 1)
+        self.assertTrue(path.exists())
+        self.assertEqual(len(cleanup.pending(self.settings)), 1)
+
+        self.conn.execute(
+            "UPDATE runs SET status = 'completed', ended_at = ? WHERE id = 'run_msg-busy'",
+            (db.iso(),),
+        )
+        self.conn.commit()
+        drained = cleanup.drain(self.settings, self.conn)
+        self.assertEqual(drained["done"], 1)
+        self.assertFalse(path.exists())
+        self.assertEqual(cleanup.pending(self.settings), [])
+
+    def test_supervisor_drain_defers_until_runs_finish(self) -> None:
+        from agentsctl.supervisor import Supervisor
+
+        path = self._worktree("agent/ops/sup-queued")
+        self._message("msg-sup-queued", "done", path, "agent/ops/sup-queued")
+        with mock.patch.object(worktree, "gh_pr_for", return_value={}):
+            worktree.sweep_completed(self.conn, self.settings, self.org)
+
+        other = self._worktree("agent/ops/sup-busy")
+        self._message("msg-sup-busy", "running", other, "agent/ops/sup-busy", running=True)
+        supervisor = Supervisor.__new__(Supervisor)
+        supervisor.settings = self.settings
+        supervisor._worktree_drain_at = 0.0
+        supervisor._active = 0
+        self.assertIsNone(supervisor._drain_worktree_requests(self.conn))
+        self.assertTrue(path.exists())
+
+        self.conn.execute(
+            "UPDATE runs SET status = 'completed', ended_at = ? WHERE id = 'run_msg-sup-busy'",
+            (db.iso(),),
+        )
+        self.conn.commit()
+        report = supervisor._drain_worktree_requests(self.conn)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["done"], 1)
+        self.assertFalse(path.exists())
+
     def test_dirty_worktree_keeps_changes_but_purges_build_output(self) -> None:
         path = self._worktree("agent/ops/dirty")
         target = path / "target" / "debug"
@@ -570,6 +623,52 @@ class StaleBuildCacheTests(LifecycleMixin, unittest.TestCase):
         self.assertGreater(summary["stale_cache_bytes"], 0)
         self.assertFalse(stale.exists())
         self.assertTrue(active.exists())
+
+
+class GitIdentityTests(LifecycleMixin, unittest.TestCase):
+    """WI-4c: project worktree setup sets a repo-local identity when unset."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        injected = {
+            key: os.environ.pop(key)
+            for key in list(os.environ)
+            if key.startswith(("GIT_CONFIG_", "GIT_AUTHOR_", "GIT_COMMITTER_"))
+        }
+        self.addCleanup(os.environ.update, injected)
+
+    def _config(self, path: Path, key: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(path), "config", "--local", "--get", key],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def test_worktree_setup_sets_identity_when_unset(self) -> None:
+        project = ProjectConfig(slug="demo", repo="example/demo", path=str(self.repo))
+        info = worktree.ensure(self.settings, project, "ops", {"id": "msg_identity"})
+        self.assertIsNotNone(info)
+        self.assertEqual("agentsctl", self._config(info.path, "user.name"))
+        self.assertEqual("agentsctl@localhost", self._config(info.path, "user.email"))
+
+    def test_worktree_setup_preserves_existing_identity(self) -> None:
+        for key, value in (("user.name", "Existing Name"), ("user.email", "existing@example.com")):
+            subprocess.run(
+                ["git", "-C", str(self.repo), "config", "--local", key, value],
+                capture_output=True,
+                check=True,
+            )
+        project = ProjectConfig(slug="demo", repo="example/demo", path=str(self.repo))
+        info = worktree.ensure(self.settings, project, "ops", {"id": "msg_existing"})
+        self.assertIsNotNone(info)
+        self.assertEqual("Existing Name", self._config(info.path, "user.name"))
+        self.assertEqual("existing@example.com", self._config(info.path, "user.email"))
+
+    def test_private_worktree_sets_identity_when_unset(self) -> None:
+        settings = Settings(home=self.repo, file_env={}, env={})
+        info = worktree.private(settings, "ops", "identity-task", base="main")
+        self.assertEqual("agentsctl", self._config(info.path, "user.name"))
+        self.assertEqual("agentsctl@localhost", self._config(info.path, "user.email"))
 
 
 class BuildCacheEnvTests(unittest.TestCase):

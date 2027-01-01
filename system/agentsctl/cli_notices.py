@@ -36,6 +36,10 @@ from pathlib import Path
 #: Filename of the user-level hook that mirrors the repo plugin.
 USER_HOOK_FILENAME = "agents-runner-notices.json"
 
+#: Per-run spool the native preToolUse guard hook appends decisions to.
+GUARD_EVENTS_FILENAME = "tool_guard_events.jsonl"
+GUARD_HOOK_MATCHER = "bash|run|shell|create|create_file"
+
 #: Hook text cap; the CLI concatenates additionalContext for all hooks and
 #: caps the combined value at 10 KB, so leave room for other hooks.
 MAX_CONTEXT_BYTES = 8000
@@ -73,21 +77,43 @@ def user_hook_path(env: dict | None = None) -> Path:
     return copilot_home(env) / "hooks" / USER_HOOK_FILENAME
 
 
+def guard_events_path(out_dir) -> Path:
+    """The per-run JSONL spool the native preToolUse guard hook appends to."""
+    return Path(out_dir) / GUARD_EVENTS_FILENAME
+
+
 def user_hook_doc(plugin: Path) -> dict:
-    """Hook document pointing at the repo-owned notice hook script."""
+    """Hook document pointing at the repo-owned plugin hook scripts.
+
+    Claude/Copilot CLI treats a failed ``preToolUse`` hook as deny (a timeout
+    lets the call run), so the wrappers end in ``|| true`` and notice hooks use
+    a short timeout. The notice hook itself always exits 0 with a bounded lock
+    wait; the guard hook's ``|| true`` keeps a crash fail-open too.
+    """
     hook = Path(plugin) / "notice_hook.py"
-    command = f"python3 {shlex.quote(str(hook))}"
-    return {
-        "version": 1,
-        "hooks": {
-            "postToolUse": [
-                {"type": "command", "bash": command, "timeoutSec": 10}
-            ],
-            "postToolUseFailure": [
-                {"type": "command", "bash": command, "timeoutSec": 10}
-            ],
-        },
+    command = f"python3 {shlex.quote(str(hook))} 2>/dev/null || true"
+    hooks: dict = {
+        "postToolUse": [
+            {"type": "command", "bash": command, "timeoutSec": 5}
+        ],
+        "postToolUseFailure": [
+            {"type": "command", "bash": command, "timeoutSec": 5}
+        ],
     }
+    guard_hook = Path(plugin) / "guard_hook.py"
+    if guard_hook.is_file():
+        guard_command = (
+            f"python3 {shlex.quote(str(guard_hook))} 2>/dev/null || true"
+        )
+        hooks["preToolUse"] = [
+            {
+                "type": "command",
+                "bash": guard_command,
+                "matcher": GUARD_HOOK_MATCHER,
+                "timeoutSec": 10,
+            }
+        ]
+    return {"version": 1, "hooks": hooks}
 
 
 def ensure_user_hook(settings, env: dict | None = None) -> Path | None:
@@ -175,6 +201,48 @@ class DeliveryTail:
         except OSError:
             return []
         # Only advance past complete lines: the hook may still be writing one.
+        end = data.rfind(b"\n")
+        if end < 0:
+            return []
+        chunk = data[: end + 1]
+        self._offset += len(chunk)
+        items: list[dict] = []
+        for raw in chunk.splitlines():
+            try:
+                doc = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(doc, dict):
+                items.append(doc)
+        return items
+
+
+class GuardEventTail:
+    """Incremental reader for the native preToolUse guard hook's spool.
+
+    The guard hook appends one JSON line per denial/route/approval before the
+    CLI emits ``tool.execution_start`` for that call id. The runner polls this
+    so ``tool.denied``, ``guard.routed`` and ``guard.approved`` keep landing in
+    the trace and events table without evaluating the guard twice.
+    """
+
+    def __init__(self, out_dir) -> None:
+        self.path = guard_events_path(out_dir)
+        self._offset = 0
+
+    def poll(self) -> list[dict]:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+        if size <= self._offset:
+            return []
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(self._offset)
+                data = handle.read()
+        except OSError:
+            return []
         end = data.rfind(b"\n")
         if end < 0:
             return []

@@ -31,13 +31,13 @@ OUT = os.path.join(ROOT, "system", "tests", "artifacts")
 SIZES = ("1440,900", "1280,720")
 
 PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox",
-          "outbox", "artifacts", "prs", "projects", "metrics", "history",
+          "outbox", "artifacts", "prs", "metrics", "history",
           "logs"]
 BOXES = {
     # Logs stays unboxed like the default seed, so it is an Add Panel chip -
     # the human's "Logs sits outside the menu" case.
     "box1": ("w1", ["follow", "active", "inbox", "outbox"]),
-    "box2": ("w2", ["artifacts", "prs", "projects"]),
+    "box2": ("w2", ["artifacts", "prs"]),
     "box3": ("w3", ["queue", "backlog", "metrics"]),
     "box4": ("w4", ["agents", "history"]),
 }

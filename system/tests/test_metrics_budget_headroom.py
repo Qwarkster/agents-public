@@ -1,9 +1,10 @@
 """SI-078: `agentsctl metrics budget` reports headroom, not just a band.
 
-The guard line names the cap actually in force (250M for
-`sched_self_improvement` after PR #564), so the JSON and the one-line reason
-carry used, remaining, cap, override cap, pct and the next rolling-window
-relief date. Exit codes stay 0 under/warn and 1 over.
+These tests cover `metrics budget` itself. The live guard carried a 250M
+`sched_self_improvement` cap after PR #564 until the 2026-12-31 human decision
+removed the budget segment (the command stays available standalone), so the
+JSON and the one-line reason carry used, remaining, cap, override cap, pct and
+the next rolling-window relief date. Exit codes stay 0 under/warn and 1 over.
 
 Run with:  python3 -m unittest system.tests.test_metrics_budget_headroom -v
 """

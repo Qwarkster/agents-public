@@ -9,7 +9,10 @@
   ``runtime/usage/shadow/guard_engine_v2.jsonl`` (tool name, rule ids, deny
   flags, matched bool - never arguments, reasons or file contents), so a
   host-day shadow comparison can run without flipping behaviour.
-* ``on``: the new rule engine ``system/agentsctl/guard_rules.py`` decides.
+* ``on``: the new rule engine ``system/agentsctl/guard_rules.py`` decides; a
+  v2 exception returns the legacy decision and appends one bounded
+  ``router_fallback`` line to ``runtime/usage/shadow/router_fallback.jsonl``
+  (router, exception class, agent only).
 
 The router is the only place the flag is read; no ``org.json`` key is added and
 the old guard stays in the tree until a later retire PR. The engine's
@@ -84,8 +87,19 @@ def decide(
     if mode == MODE_OFF:
         return legacy(event)
     rules = _rules_for(rules, config)
+    root = _home(rules, home)
     if mode == MODE_ON:
-        return guard_rules.evaluate(event, rules)
+        try:
+            return guard_rules.evaluate(event, rules)
+        except Exception as exc:
+            shadow.record_router_fallback(
+                root,
+                router="guard",
+                shadow_stage=STAGE,
+                error=type(exc).__name__,
+                agent=str(event.get("agent") or ""),
+            )
+            return legacy(event)
     legacy_decision = legacy(event)
     error = ""
     try:
@@ -103,7 +117,6 @@ def decide(
     }
     if error:
         record["error"] = error
-    root = _home(rules, home)
     if root is not None:
         shadow.write_record(root, STAGE, record)
     return legacy_decision

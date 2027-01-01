@@ -5,22 +5,25 @@ Run with: python3 -m unittest system.tests.test_scheduler_jobs -v
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "system"))
 
-from agentsctl import db, metrics_views, scheduler, selfcheck  # noqa: E402
-from agentsctl.config import AgentConfig, Org, Settings  # noqa: E402
+from agentsctl import db, metrics_views, scheduler, scheduler_job, selfcheck  # noqa: E402
+from agentsctl.config import AgentConfig, ConfigError, Org, Settings  # noqa: E402
 from agentsctl.supervisor import Supervisor  # noqa: E402
 
 
@@ -220,6 +223,274 @@ class BackgroundJobsTests(unittest.TestCase):
         self.assertEqual(count, 0)
 
 
+class BackgroundJobsRestartRequeueTests(unittest.TestCase):
+    """Shutdown restores the due slot of a zero-LLM job it kills in flight."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.settings = Settings(home=self.home, file_env={}, env={})
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+        self.org = Org(
+            agents={"ops": AgentConfig(name="ops", role="Ops")},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+        self.spec = {
+            "id": "sched_metrics_v2_shadow",
+            "job": "metrics-v2-shadow",
+            "agent": "ops",
+            "every": "15m",
+            "location": "home",
+            "enabled": True,
+            "priority": "low",
+        }
+        self.slot = datetime(2026, 12, 26, 16, 15, tzinfo=timezone.utc)
+        self.prev_last_run = "2026-12-26T16:00:00Z"
+        self.prev_deferred = db.dumps(
+            {"slot": "2026-12-26T16:00:00Z", "deferred_to": db.iso(self.slot)}
+        )
+        self.next_run = "2026-12-26T16:30:00Z"
+
+    def _insert_row(
+        self,
+        *,
+        next_run,
+        last_run,
+        deferred_json=None,
+        enabled=1,
+        schedule_id=None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO schedules(id, agent, spec_json, next_run, last_run, enabled, updated_at, deferred_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                schedule_id or self.spec["id"],
+                self.spec["agent"],
+                db.dumps(self.spec),
+                next_run,
+                last_run,
+                enabled,
+                db.iso(self.slot),
+                deferred_json,
+            ),
+        )
+
+    def _row(self, schedule_id=None):
+        return self.conn.execute(
+            "SELECT * FROM schedules WHERE id = ?",
+            (schedule_id or self.spec["id"],),
+        ).fetchone()
+
+    def _requeued_count(self) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'schedule.requeued'"
+        ).fetchone()["n"]
+
+    @staticmethod
+    def _sleep_command(seconds: float):
+        return [sys.executable, "-c", f"import time; time.sleep({seconds})"]
+
+    def test_stopped_inflight_job_restores_slot_and_fire_due_redispatches(self) -> None:
+        self._insert_row(
+            next_run=db.iso(self.slot),
+            last_run=self.prev_last_run,
+            deferred_json=self.prev_deferred,
+        )
+        jobs = scheduler.BackgroundJobs(self.settings, timeout=30, grace=1)
+        self.addCleanup(jobs.stop)
+        with mock.patch.object(
+            jobs, "_command", return_value=self._sleep_command(30)
+        ):
+            scheduler.fire_due(
+                self.conn,
+                self.org,
+                self.settings,
+                now=self.slot,
+                location="home",
+                job_runner=jobs.submit,
+            )
+        self.assertEqual(len(jobs.active()), 1)
+        advanced = self._row()
+        self.assertEqual(advanced["next_run"], self.next_run)
+        self.assertEqual(advanced["last_run"], db.iso(self.slot))
+        self.assertIsNone(advanced["deferred_json"])
+
+        jobs.stop()
+        self.assertEqual(jobs.active(), [])
+        restored = self._row()
+        self.assertEqual(restored["next_run"], db.iso(self.slot))
+        self.assertEqual(restored["last_run"], self.prev_last_run)
+        self.assertEqual(restored["deferred_json"], self.prev_deferred)
+        audit = self.conn.execute(
+            "SELECT target, detail_json FROM audit WHERE action = 'schedule.requeued'"
+        ).fetchone()
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit["target"], self.spec["id"])
+        detail = db.loads(audit["detail_json"], {})
+        self.assertEqual(detail["job"], "metrics-v2-shadow")
+        self.assertEqual(detail["slot"], db.iso(self.slot))
+
+        calls: list[tuple] = []
+
+        def runner(job, schedule_id, slot, fire_now):
+            calls.append((job, schedule_id, slot))
+            return {"async": True, "pid": 1}
+
+        scheduler.fire_due(
+            self.conn,
+            self.org,
+            self.settings,
+            now=self.slot + timedelta(minutes=1),
+            location="home",
+            job_runner=runner,
+        )
+        self.assertEqual(
+            calls, [("metrics-v2-shadow", self.spec["id"], db.iso(self.slot))]
+        )
+        self.assertEqual(self._row()["next_run"], self.next_run)
+
+    def test_empty_running_is_a_noop(self) -> None:
+        self._insert_row(
+            next_run=self.next_run,
+            last_run=db.iso(self.slot),
+        )
+        jobs = scheduler.BackgroundJobs(self.settings, timeout=5)
+        jobs.stop()
+        row = self._row()
+        self.assertEqual(row["next_run"], self.next_run)
+        self.assertEqual(row["last_run"], db.iso(self.slot))
+        self.assertEqual(self._requeued_count(), 0)
+
+    def test_completed_or_reaped_job_is_not_requeued(self) -> None:
+        self._insert_row(
+            next_run=self.next_run,
+            last_run=db.iso(self.slot),
+        )
+        jobs = scheduler.BackgroundJobs(self.settings, timeout=5)
+        self.addCleanup(jobs.stop)
+        requeue = {
+            "last_run": self.prev_last_run,
+            "deferred_json": None,
+            "advanced_next_run": self.next_run,
+            "advanced_deferred_json": None,
+        }
+        with mock.patch.object(
+            jobs,
+            "_command",
+            return_value=[sys.executable, "-c", "print('ok')"],
+        ):
+            jobs.submit(
+                "metrics-v2-shadow",
+                self.spec["id"],
+                db.iso(self.slot),
+                self.slot,
+                requeue=requeue,
+            )
+            proc = jobs._running[self.spec["id"]]["proc"]
+            self.assertEqual(proc.wait(timeout=5), 0)
+            jobs.stop()
+        row = self._row()
+        self.assertEqual(row["next_run"], self.next_run)
+        self.assertEqual(row["last_run"], db.iso(self.slot))
+        self.assertEqual(self._requeued_count(), 0)
+
+        # A job already reaped before shutdown is also left alone.
+        with mock.patch.object(
+            jobs,
+            "_command",
+            return_value=[sys.executable, "-c", "print('ok')"],
+        ):
+            jobs.submit(
+                "metrics-v2-shadow",
+                self.spec["id"],
+                db.iso(self.slot),
+                self.slot,
+                requeue=requeue,
+            )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and jobs.active():
+            jobs.reap(self.conn)
+            time.sleep(0.05)
+        self.assertEqual(jobs.active(), [])
+        jobs.stop()
+        self.assertEqual(self._row()["next_run"], self.next_run)
+        self.assertEqual(self._requeued_count(), 0)
+
+    def test_disabled_or_missing_row_is_a_safe_noop(self) -> None:
+        self._insert_row(
+            next_run=self.next_run,
+            last_run=db.iso(self.slot),
+            enabled=0,
+        )
+        jobs = scheduler.BackgroundJobs(self.settings, timeout=30, grace=1)
+        self.addCleanup(jobs.stop)
+        requeue = {
+            "last_run": self.prev_last_run,
+            "deferred_json": None,
+            "advanced_next_run": self.next_run,
+            "advanced_deferred_json": None,
+        }
+        with mock.patch.object(
+            jobs, "_command", return_value=self._sleep_command(30)
+        ):
+            jobs.submit(
+                "metrics-v2-shadow",
+                self.spec["id"],
+                db.iso(self.slot),
+                self.slot,
+                requeue=requeue,
+            )
+            jobs.submit(
+                "public-sync",
+                "sched_missing",
+                db.iso(self.slot),
+                self.slot,
+                requeue=requeue,
+            )
+        jobs.stop()
+        disabled = self._row()
+        self.assertEqual(disabled["enabled"], 0)
+        self.assertEqual(disabled["next_run"], self.next_run)
+        self.assertEqual(disabled["last_run"], db.iso(self.slot))
+        self.assertEqual(self._requeued_count(), 0)
+
+    def test_concurrently_changed_row_is_not_clobbered(self) -> None:
+        self._insert_row(
+            next_run=db.iso(self.slot),
+            last_run=self.prev_last_run,
+        )
+        jobs = scheduler.BackgroundJobs(self.settings, timeout=30, grace=1)
+        self.addCleanup(jobs.stop)
+        with mock.patch.object(
+            jobs, "_command", return_value=self._sleep_command(30)
+        ):
+            scheduler.fire_due(
+                self.conn,
+                self.org,
+                self.settings,
+                now=self.slot,
+                location="home",
+                job_runner=jobs.submit,
+            )
+        # Another writer moved the schedule past the slot while the job ran.
+        self.conn.execute(
+            "UPDATE schedules SET next_run = ?, last_run = ? WHERE id = ?",
+            ("2026-12-26T16:45:00Z", self.next_run, self.spec["id"]),
+        )
+        jobs.stop()
+        row = self._row()
+        self.assertEqual(row["next_run"], "2026-12-26T16:45:00Z")
+        self.assertEqual(row["last_run"], self.next_run)
+        self.assertEqual(self._requeued_count(), 0)
+
+
 class FireDueJobRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -324,6 +595,161 @@ class FireDueJobRunnerTests(unittest.TestCase):
             "SELECT detail_json FROM audit WHERE action = 'schedule.error'"
         ).fetchone()
         self.assertIn("spawn failed", db.loads(audit["detail_json"], {})["error"])
+
+    def test_busy_job_keeps_due_slot_armed_for_retry(self) -> None:
+        now = datetime(2026, 12, 26, 16, 15, tzinfo=timezone.utc)
+        self.conn.execute(
+            "INSERT INTO schedules(id, agent, spec_json, next_run, last_run, enabled, updated_at)"
+            " VALUES (?, ?, ?, ?, NULL, 1, ?)",
+            (
+                self.spec["id"],
+                self.spec["agent"],
+                db.dumps(self.spec),
+                db.iso(now),
+                db.iso(now),
+            ),
+        )
+        calls: list[str] = []
+
+        def runner(job, schedule_id, slot, fire_now):
+            calls.append(slot)
+            if len(calls) == 1:
+                return {"busy": True, "pid": 42}
+            return {"async": True, "pid": 43}
+
+        scheduler.fire_due(
+            self.conn, self.org, self.settings, now=now, location="home",
+            job_runner=runner,
+        )
+        row = self.conn.execute(
+            "SELECT next_run, last_run FROM schedules WHERE id = ?",
+            (self.spec["id"],),
+        ).fetchone()
+        # The busy dispatch did not start this slot: it stays due for a retry.
+        self.assertEqual(row["next_run"], db.iso(now))
+        self.assertIsNone(row["last_run"])
+        later = now + timedelta(seconds=20)
+        scheduler.fire_due(
+            self.conn, self.org, self.settings, now=later, location="home",
+            job_runner=runner,
+        )
+        self.assertEqual(calls, [db.iso(now), db.iso(now)])
+        row = self.conn.execute(
+            "SELECT next_run, last_run FROM schedules WHERE id = ?",
+            (self.spec["id"],),
+        ).fetchone()
+        self.assertEqual(row["next_run"], "2026-12-26T16:30:00Z")
+        self.assertEqual(row["last_run"], db.iso(now))
+
+
+class SchedulerJobConfigSkewTests(unittest.TestCase):
+    """Regression: checkout org.json ahead of running build cannot fail a job.
+
+    2026-12-29T15:00Z: the running supervisor build a16cf4e could not parse the
+    shared checkout org.json after 996aa8c added optional services[].port, so
+    sched_metrics_v2_shadow exited 1 with ConfigError and lost its canary slot
+    (runtime/logs/supervisor.log:312826-312827).
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        # The fixture temp dir can live under the org checkout (TMPDIR);
+        # bootstrap must not run checkout recovery against the live root.
+        self.settings = Settings(
+            home=self.home,
+            file_env={},
+            env={"AGENTS_BOOTSTRAP_CHECKOUT_GUARD": "0"},
+        )
+        self.settings.ensure_dirs()
+        self.org_path = self.settings.org_config_path
+        self.org_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_config(future=False)
+
+    def _write_config(self, *, future: bool) -> None:
+        service = {
+            "id": "minecraft-webui",
+            "label": "Minecraft Web UI",
+            "unit": "minecraft-webui.service",
+        }
+        if future:
+            # Stand-in for a schema key added by a newer checkout commit.
+            service["future_field"] = True
+        self.org_path.write_text(
+            json.dumps(
+                {
+                    "agents": {"main": {"role": "Chief of Staff"}},
+                    "projects": {"minecraft": {"services": [service]}},
+                    "schedules": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _touch(path: Path) -> None:
+        later = time.time() + 5
+        os.utime(path, (later, later))
+
+    def _run_job(self) -> tuple[int, Org | None, str]:
+        seen: list[Org] = []
+
+        def fake_run_job(job, conn, org, settings, **kwargs):
+            seen.append(org)
+            return {"ok": True}
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"AGENTS_ORG_CONFIG": "", "AGENTS_SCHEDULES_CONFIG": ""}
+        ), mock.patch.object(
+            scheduler_job.scheduler, "run_job", side_effect=fake_run_job
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = scheduler_job.main(
+                [
+                    "--home",
+                    str(self.home),
+                    "--job",
+                    "metrics-v2-shadow",
+                    "--schedule-id",
+                    "sched_metrics_v2_shadow",
+                    "--slot",
+                    "2026-12-29T15:00:00Z",
+                ]
+            )
+        return code, (seen[0] if seen else None), stderr.getvalue()
+
+    def test_inforce_snapshot_keeps_job_running_on_config_skew(self) -> None:
+        supervisor = Supervisor(self.settings, Org.load(self.org_path))
+        self.addCleanup(supervisor.close)
+        conn = supervisor.bootstrap()
+        self.addCleanup(conn.close)
+        snapshot = self.settings.inforce_org_config_path
+        self.assertTrue(snapshot.is_file())
+        self.assertEqual(0o600, snapshot.stat().st_mode & 0o777)
+        self.assertIn(
+            "main", json.loads(snapshot.read_text(encoding="utf-8"))["agents"]
+        )
+        self._write_config(future=True)
+        self._touch(self.org_path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(supervisor.reload_org_if_changed(conn))
+        with self.assertRaises(ConfigError):
+            Org.load(self.org_path)
+        code, loaded, stderr = self._run_job()
+        self.assertEqual(code, 0, stderr)
+        self.assertIsNotNone(loaded)
+        self.assertIn("main", loaded.agents)
+        self.assertIsNotNone(
+            conn.execute(
+                "SELECT detail_json FROM audit WHERE action = 'schedule.job'"
+            ).fetchone()
+        )
+
+    def test_fallback_requires_an_inforce_snapshot(self) -> None:
+        self._write_config(future=True)
+        with self.assertRaises(ConfigError):
+            self._run_job()
 
 
 class SelfcheckNonBlockingTests(unittest.TestCase):

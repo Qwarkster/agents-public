@@ -17,6 +17,7 @@ from unittest import mock
 
 from system.agentsctl import (
     cli,
+    fileview,
     finish,
     guard_rules,
     prompts,
@@ -203,6 +204,108 @@ class P2FinishTests(Fixture):
         with self.assertRaises(finish.FinishError):
             finish.parse_outbox("missing-pipes")
 
+    def test_summary_file_writes_summary_without_shell_quoting(self) -> None:
+        summary_path = self.root / "summary.md"
+        summary_path.write_text('line one\nline "two"\n', encoding="utf-8")
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done",
+            "--summary-file", str(summary_path), "--verify", "true",
+        ])
+        self.assertEqual(0, code, out + err)
+        data = json.loads(self.result_path.read_text(encoding="utf-8"))
+        self.assertEqual('line one\nline "two"', data["summary"])
+
+    def test_omitted_summary_preserves_existing_summary(self) -> None:
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--summary", "keep me",
+            "--verify", "old-cmd",
+        ])
+        self.assertEqual(0, code, out + err)
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--verify", "new-cmd",
+        ])
+        self.assertEqual(0, code, out + err)
+        data = json.loads(self.result_path.read_text(encoding="utf-8"))
+        self.assertEqual("keep me", data["summary"])
+        self.assertEqual("new-cmd", data["verify"])
+
+    def test_verify_only_updates_only_verify_fields(self) -> None:
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--summary", "kept",
+            "--verify", "old-cmd", "--artifact", "pr|https://x/1|a",
+            "--next-action", '{"to":"pm","type":"task","subject":"merge"}',
+        ])
+        self.assertEqual(0, code, out + err)
+        before = json.loads(self.result_path.read_text(encoding="utf-8"))
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--verify-only",
+            "--verify", "new-cmd",
+        ])
+        self.assertEqual(0, code, out + err)
+        data = json.loads(self.result_path.read_text(encoding="utf-8"))
+        self.assertEqual("kept", data["summary"])
+        self.assertEqual("new-cmd", data["verify"])
+        self.assertEqual("done", data["status"])
+        self.assertEqual(before["artifacts"], data["artifacts"])
+        self.assertEqual(before["next_actions"], data["next_actions"])
+
+    def test_from_json_merges_result_object(self) -> None:
+        doc = {
+            "status": "done",
+            "summary": "from json",
+            "verify": "true",
+            "artifacts": [{"type": "pr", "url": "https://x/2", "description": "d"}],
+            "next_actions": [{"to": "pm", "type": "task", "subject": "merge it"}],
+            "answer": {"body": "yes"},
+        }
+        json_path = self.root / "result-input.json"
+        json_path.write_text(json.dumps(doc), encoding="utf-8")
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--from-json", str(json_path),
+        ])
+        self.assertEqual(0, code, out + err)
+        data = json.loads(self.result_path.read_text(encoding="utf-8"))
+        self.assertEqual("from json", data["summary"])
+        self.assertEqual("https://x/2", data["artifacts"][0]["url"])
+        self.assertEqual("pm", data["next_actions"][0]["to"])
+        self.assertEqual({"body": "yes"}, data["answer"])
+        self.assertEqual("true", data["verify"])
+
+    def test_next_action_file_accepts_json_array(self) -> None:
+        actions_path = self.root / "actions.json"
+        actions_path.write_text(
+            json.dumps([
+                {"to": "pm", "type": "task", "subject": "a"},
+                {"to": "ops", "type": "task", "subject": "b"},
+            ]),
+            encoding="utf-8",
+        )
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--summary", "s",
+            "--verify", "true", "--next-action-file", str(actions_path),
+        ])
+        self.assertEqual(0, code, out + err)
+        data = json.loads(self.result_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            ["a", "b"], [item["subject"] for item in data["next_actions"]]
+        )
+
+    def test_verify_only_refuses_checkpoint_without_existing_result(self) -> None:
+        code, out, err = _capture([
+            "--home", str(self.home), "finish", "--run", self.run_id,
+            "--agent", "ops", "--status", "done", "--verify-only",
+            "--verify", "true",
+        ])
+        self.assertNotEqual(0, code)
+        self.assertIn("--verify-only needs an existing result.json", out + err)
+
 
 class P4OutboundBodyTests(Fixture):
     def test_guard_reads_body_file_through_tmpdir(self) -> None:
@@ -265,6 +368,21 @@ class P7ProjectPathCheckTests(Fixture):
         self.org_path.write_text(json.dumps(data), encoding="utf-8")
         check = selfcheck._check_project_paths(self.settings)
         self.assertTrue(check["ok"], check["detail"])
+
+
+class P3FileviewSandboxMessageTests(Fixture):
+    def test_outside_path_message_suggests_tmpdir_and_names_tmp_privacy(self) -> None:
+        with mock.patch.dict(
+            "os.environ", {"TMPDIR": str(self.home / "runtime" / "tmp")}
+        ):
+            with self.assertRaises(fileview.ViewError) as ctx:
+                fileview.read(self.settings, {"path": "/var/tmp/outbox-shot.png"}, self.org)
+        message = str(ctx.exception)
+        self.assertIn("/var/tmp/outbox-shot.png", message)
+        self.assertIn("$TMPDIR", message)
+        self.assertIn("runtime/tmp", message)
+        self.assertIn("agents/<agent>/artifacts/", message)
+        self.assertIn("private per bash call", message)
 
 
 if __name__ == "__main__":

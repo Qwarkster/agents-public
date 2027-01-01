@@ -12,7 +12,7 @@ We improve in small slices, keep what works, and drop what does not.
 | Piece | Where | Cadence |
 |---|---|---|
 | Tick | `system/config/org.json` → `sched_self_improvement` (`agent: main`, `every: 15m`) — **owned by the home site; office disables it in its local `AGENTS_ORG_CONFIG` registry** | every 15 minutes (home only), with up to 3 SI items in flight (pipeline depth 3) |
-| Guard | `./agentsctl work has-work --agent main --backlog-idle --backlog-max-in-progress 3 && ./agentsctl metrics budget --schedule sched_self_improvement --max-tokens 250000000 --days 7 --warn-at 0.8 --override-tokens 250000000 --escalate` | tick is skipped while `main` is busy, 3 SI items are `in_progress`, `sched_self_improvement` is not enabled at `every: 15m`, or the loop is over its 250M/7d token budget; the ready floor and contract citation are audited in the guard JSON |
+| Guard | `./agentsctl work has-work --agent main --backlog-idle --backlog-max-in-progress 3 && ./agentsctl canary-slot clear --span 180` | tick is skipped while `main` is busy, 3 SI items are `in_progress`, or `sched_self_improvement` is not enabled at `every: 15m`; the ready floor and contract citation are audited in the guard JSON. The 250M/7d token budget cap was removed by the 2026-12-31 human decision (msg_179876374038241ced7); the guard no longer chains `metrics budget` |
 | Backlog | this file, section **Backlog** | edited by the tick that picks or finishes an item |
 | Report | email to the human, one per completed item | on completion |
 
@@ -572,15 +572,19 @@ template, no transcript.
 Review pass template (one line, paste into the tick's delegation):
 
 > **Review pass**: `researcher` surveys feature gaps vs other agent tooling and writes a
-> cited findings doc → `ops` writes 3–6 `S` rows with `./agentsctl backlog add` →
+> cited findings doc → `ops` writes enough cited `S` rows to bring `ready` back to the
+> 25-ready floor (normally 25 from 0; a bounded pass may be larger than one small
+> batch) with `./agentsctl backlog add` →
 > `main` picks one next tick. **`main` never writes rows.**
 
 - Trigger: the tick finds no `ready` row (everything is `done`, `gated`, `pending` or
   `in_progress`).
 - Research is bounded: one pass, a fixed list of comparable agent tools, findings doc
   with citations. It is a survey, not a build.
-- `ops` is the writer: it accepts, rejects or merges findings, then appends 3–6 rows,
-  each small enough for one tick, with the evidence in the Notes cell.
+- `ops` is the writer: it accepts, rejects or merges findings, then adds enough cited
+  rows with `./agentsctl backlog add` to bring `ready` back to the 25-ready floor
+  (normally 25 from 0; a bounded pass may be larger than one small batch), each
+  small enough for one tick, with the evidence in the Notes cell.
 - Look at what the last cycle actually delivered and what the human said about it before
   accepting anything new.
 - If nothing is worth doing, say so and leave the backlog empty — an idle loop is a

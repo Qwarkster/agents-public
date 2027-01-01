@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, finish as finish_store, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, notifier, org_cap, outbox, overlap, pr_events, preflight, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
+from . import artifacts, attachments as attachments_store, attribution, backlog as backlog_store, backup, backup_area, canary_slot, freeze as freeze_store, body_trim, chain_guard, corpus as corpus_store, corpus_harness as corpus_harness_store, ctx as ctx_store, branches as branch_store, branch_hygiene, briefs as briefs_store, checkout_guard, claims as claims_store, cleanup as cleanup_store, concise, db, deploy as deploy_mod, deviation, email_intake, equivalence, eval_suite, finish as finish_store, gates, join as join_store, external, gc as gc_store, inbox, ingress, location, loopback as loopback_store, mbt, memory as memory_store, metrics, metrics_router, metrics_shared, notifier, org_cap, outbox, overlap, plans as plans_store, pr_cache, pr_events, preflight, prompt_blocks, prompts, project as project_store, project_report, project_setup, repeats as repeats_store, restart as restart_mod, retention, routing, runner, schedule_store, scheduler, settle as settle_mod, shadow, skills as skills_store, snapshot as snapshot_store, stop_policy, tailscale, tools as tools_store, trace as trace_store, track4_onweek, untrusted, update as update_mod, wave as wave_store, worktree as worktree_store
 from .config import ConfigError, LEAD_ROLE_MARKER, Org, Settings, office_registry_drift, profile_frontmatter_issue, skill_frontmatter_issues, update_json_atomic
 from .inbox import Mailbox
 from .models import MESSAGE_TYPES, PRIORITIES, Envelope, ValidationError
@@ -228,8 +228,8 @@ def _skill_label(path: Path) -> str:
 
 def _skill_body_check(org: Org, home: Path) -> tuple[bool, str]:
     """Skill bodies over ``skill_bytes`` (SI-148): the index line is enough."""
-    cap = prompts._skill_body_limit(org)
-    oversized = prompts.oversized_skill_bodies(
+    cap = prompt_blocks._skill_body_limit(org)
+    oversized = prompt_blocks.oversized_skill_bodies(
         [agent.profile_dir(home) for agent in org.agents.values()], cap
     )
     if not oversized:
@@ -320,6 +320,25 @@ def cmd_doctor(args) -> int:
     warnings: list[str] = []
 
     checks.append(("home", settings.home.is_dir(), str(settings.home), True))
+    try:
+        root_strays = checkout_guard.root_strays(settings.home)
+    except Exception as exc:  # read-only probe must never break doctor
+        checks.append(("root strays", True, f"skipped: probe error: {exc}", False))
+    else:
+        if root_strays is None:
+            checks.append(("root strays", True, "skipped: not a git checkout", False))
+        else:
+            checks.append(
+                (
+                    "root strays",
+                    not root_strays,
+                    "none"
+                    if not root_strays
+                    else f"{len(root_strays)} untracked path(s): {', '.join(root_strays[:5])}; "
+                    f"{checkout_guard.STRAY_OUTPUT_REMEDY}",
+                    False,
+                )
+            )
     env = settings.subprocess_env()
     copilot_ok, copilot_detail, copilot_critical, copilot_warning = _copilot_check(settings, env)
     checks.append(("copilot", copilot_ok, copilot_detail, copilot_critical))
@@ -1373,7 +1392,15 @@ def cmd_result(args) -> int:
 
 
 def cmd_finish(args) -> int:
-    """One-call finish: write result.json edit-safely with verify validation (P2)."""
+    """One-call finish: write result.json edit-safely with verify validation (P2).
+
+    Merge-writes the current result/checkpoint because the supervisor can
+    refresh the checkpoint between a view and an edit. File and JSON inputs
+    (``--summary-file``, ``--next-action-file``, ``--from-json`` /
+    ``--result-file``) avoid shell quoting, omitting ``--summary`` keeps the
+    existing summary, and ``--verify-only`` updates only the verify fields of
+    an existing result.
+    """
     settings, org, conn, _mailbox = _open(args)
     try:
         agent_name = (
@@ -1398,38 +1425,62 @@ def cmd_finish(args) -> int:
             memories = [
                 finish_store.parse_memory(raw) for raw in (args.memory or [])
             ]
-            next_actions = [
+            json_fields = finish_store.parse_result_files(
+                list(getattr(args, "from_json", None) or [])
+            )
+            next_actions = list(json_fields.pop("next_actions", []) or [])
+            next_actions += [
                 finish_store.parse_next_action(raw) for raw in (args.next_action or [])
             ]
+            for path in getattr(args, "next_action_file", None) or []:
+                next_actions.extend(finish_store.parse_next_action_file(path))
+            summary_parts = list(args.summary or [])
+            for path in getattr(args, "summary_file", None) or []:
+                summary_parts.append(
+                    finish_store.read_text_file(path, label="--summary-file")
+                )
         except finish_store.FinishError as exc:
             raise ConfigError(str(exc)) from exc
-        summary = "\n".join(args.summary) if args.summary else None
-        fields = {
-            "status": args.status,
-            "summary": summary,
-            "verify": getattr(args, "verify", None),
-            "verify_cwd": getattr(args, "verify_cwd", None),
-            "artifacts": artifacts,
-            "questions": list(getattr(args, "question", None) or []),
-            "recommendation": getattr(args, "recommendation", None),
-            "next_actions": next_actions,
-            "memories": memories,
-        }
+        summary = "\n".join(summary_parts) if summary_parts else None
+        verify_only = bool(getattr(args, "verify_only", False))
+        fields = dict(json_fields)
+        if getattr(args, "status", None) is not None:
+            fields["status"] = args.status
+        if summary is not None:
+            fields["summary"] = summary
+        if getattr(args, "verify", None) is not None:
+            fields["verify"] = args.verify
+        if getattr(args, "verify_cwd", None) is not None:
+            fields["verify_cwd"] = args.verify_cwd
+        for key, extra in (
+            ("artifacts", artifacts),
+            ("questions", list(getattr(args, "question", None) or [])),
+            ("next_actions", next_actions),
+            ("memories", memories),
+        ):
+            if extra:
+                fields[key] = [*list(fields.get(key) or []), *extra]
+        if getattr(args, "recommendation", None) is not None:
+            fields["recommendation"] = args.recommendation
         verify_cwd = fields.get("verify_cwd")
         repo_work = finish_store.detection_repo_work(
             Path(getattr(args, "cwd", None) or Path.cwd()), verify_cwd
         )
-        report = finish_store.finish(
-            settings=settings,
-            org=org,
-            conn=conn,
-            agent_name=agent_name,
-            result_path=result_path,
-            fields=fields,
-            repo_work=repo_work,
-            journal=list(getattr(args, "journal", None) or []),
-            outbox_items=outbox_items,
-        )
+        try:
+            report = finish_store.finish(
+                settings=settings,
+                org=org,
+                conn=conn,
+                agent_name=agent_name,
+                result_path=result_path,
+                fields=fields,
+                repo_work=repo_work,
+                journal=list(getattr(args, "journal", None) or []),
+                outbox_items=outbox_items,
+                verify_only=verify_only,
+            )
+        except finish_store.FinishError as exc:
+            raise ConfigError(str(exc)) from exc
         if args.json:
             _json_out(report)
         elif report["ok"]:
@@ -1445,7 +1496,8 @@ def cmd_finish(args) -> int:
             for error in report["errors"]:
                 print(f"error: {error}", file=sys.stderr)
             print(
-                "fix and rerun; for repo work add --verify '<runnable shell command>'",
+                "fix and rerun; a done result in any git checkout (the org root"
+                " counts) needs --verify '<runnable shell command>'",
                 file=sys.stderr,
             )
         return 0 if report["ok"] else 2
@@ -1637,6 +1689,11 @@ def cmd_show(args) -> int:
             print(_table(table, ["run", "status", "exit", "in/out", "started (MBT)", "error"]))
             last = runs[-1]
             if last["result"]:
+                failure_lines = inbox.delegation_failure_lines(last["result"])
+                if failure_lines:
+                    print("\ndelegation failures (not enqueued):")
+                    for line in failure_lines:
+                        print(f"  {line}")
                 print("\nresult:")
                 print(json.dumps(last["result"], indent=2, ensure_ascii=False))
             if last.get("transcript_path"):
@@ -3153,7 +3210,7 @@ def _digest_notes(project, home: Path) -> dict | None:
     notes_dir = workdir / "notes"
     if not notes_dir.is_dir():
         return None
-    index = prompts._notes_index_file(notes_dir)
+    index = prompt_blocks._notes_index_file(notes_dir)
     if index is None:
         return None
     try:
@@ -4743,7 +4800,7 @@ def cmd_dismiss(args) -> int:
 
 
 def cmd_acknowledge(args) -> int:
-    """Acknowledge ``user_review`` reports/questions: user_review -> done.
+    """Acknowledge ``user_review`` reports or mark ``user_answer`` answers read.
 
     Idempotent by design: acknowledging an already-done message succeeds
     without touching it, so a repeat invocation or a double panel click is
@@ -4765,9 +4822,19 @@ def cmd_acknowledge(args) -> int:
         if row["state"] == "done":
             print(f"{row['id']} already done")
             continue
+        if row["state"] == "user_answer":
+            inbox.set_state(
+                conn, row["id"], "done", mailbox=mailbox, actor="cli", reason="answer read",
+            )
+            db.audit(
+                conn, "cli", "message.answer_read", row["id"], {"from": "user_answer"},
+            )
+            acknowledged += 1
+            print(f"marked answer read {row['id']} -> done")
+            continue
         if row["state"] != "user_review":
             print(
-                f"{row['id']} is {row['state']}; only user_review can be acknowledged",
+                f"{row['id']} is {row['state']}; only user_review/user_answer can be acknowledged",
                 file=sys.stderr,
             )
             continue
@@ -7388,6 +7455,166 @@ def _status_project(org, project, repo: str | None):
     raise ConfigError(f"repo {repo!r} matches several projects ({slugs}); pass --project")
 
 
+def _audit_plan_state(conn, actor: str, result: dict, action: str = "plan.state.set") -> None:
+    plan = result.get("plan") or {}
+    db.audit(
+        conn,
+        actor,
+        action,
+        plan.get("id"),
+        {
+            "plan": plan.get("id"),
+            "project": plan.get("project"),
+            "path": plan.get("path"),
+            "state": plan.get("state"),
+            "previous_state": result.get("previous_state"),
+            "updated_by": plan.get("updated_by"),
+        },
+    )
+    conn.commit()
+
+
+def _print_plan_record(result: dict) -> None:
+    plan = result["plan"]
+    source = "registered" if plan.get("registered") else ("discovered" if plan.get("discovered") else "stored")
+    print(
+        f"{plan['id']}  state={plan['state']}  source={source}"
+        + ("  (missing)" if not plan.get("exists") else "")
+    )
+
+
+def cmd_plan(args) -> int:
+    settings, org, conn, _ = _open(args)
+    try:
+        command = args.plan_command
+        actor = getattr(args, "by", None) or "cli"
+        if command == "list":
+            payload = plans_store.list_payload(org, settings, project=getattr(args, "project", None))
+            if getattr(args, "json", False):
+                _json_out(payload)
+            else:
+                rows = [
+                    [
+                        item["id"],
+                        item["state"],
+                        "registered" if item["registered"] else ("discovered" if item["discovered"] else "stored"),
+                        "yes" if item["exists"] else "no",
+                        item["title"],
+                    ]
+                    for item in payload["plans"]
+                ]
+                print(_table(rows, ["plan", "state", "source", "exists", "title"]))
+                counts = payload["counts"]
+                print(
+                    f"active={counts.get('active', 0)} inactive={counts.get('inactive', 0)} "
+                    f"ignored={counts.get('ignored', 0)}"
+                )
+            return 0
+        if command in ("set", "ignore"):
+            state = args.state if command == "set" else "ignored"
+            result = plans_store.set_state(
+                org,
+                settings,
+                args.plan_id,
+                state,
+                updated_by=actor,
+                note=getattr(args, "note", None),
+            )
+            _audit_plan_state(conn, actor, result)
+            if getattr(args, "json", False):
+                _json_out(result)
+            else:
+                _print_plan_record(result)
+            return 0
+        if command == "register":
+            result = plans_store.register_plan(
+                org,
+                settings,
+                args.project,
+                args.path,
+                state=getattr(args, "state", None),
+                updated_by=actor,
+                note=getattr(args, "note", None),
+            )
+            plan = result["plan"]
+            db.audit(
+                conn,
+                actor,
+                "plan.register",
+                plan["id"],
+                {
+                    "plan": plan["id"],
+                    "project": plan["project"],
+                    "path": plan["path"],
+                    "state": plan["state"],
+                    "registered": True,
+                },
+            )
+            conn.commit()
+            if getattr(args, "json", False):
+                _json_out(result)
+            else:
+                _print_plan_record(result)
+            return 0
+        if command == "has-work":
+            payload = plans_store.evaluate_guard(
+                org,
+                settings,
+                conn,
+                project=getattr(args, "project", None),
+                lead=getattr(args, "lead", None),
+                skip_queued=bool(getattr(args, "skip_queued", False)),
+            )
+            plans_store.record_guard_audit(conn, payload)
+            if getattr(args, "json", False):
+                _json_out(payload)
+            else:
+                if payload.get("skipped"):
+                    tick = payload.get("tick") or {}
+                    print(
+                        f"skipped: {payload['skipped']} ({tick.get('state')} task "
+                        f"{tick.get('id')}); active={payload['active']} "
+                        f"uncovered={len(payload['uncovered'])}"
+                    )
+                else:
+                    print(
+                        f"active={payload['active']} covered={payload['covered']} "
+                        f"uncovered={len(payload['uncovered'])}"
+                    )
+                for item in payload["uncovered"]:
+                    print(f"  uncovered: {item['id']}")
+            return 0 if payload["work"] else 1
+        if command == "record":
+            record_actor = (
+                getattr(args, "agent", None)
+                or os.environ.get("AGENTS_AGENT")
+                or "cli"
+            )
+            result = plans_store.record_tick(
+                org,
+                settings,
+                conn,
+                tick=args.tick,
+                plan=args.plan_id,
+                status=args.status,
+                created=getattr(args, "created", None) or [],
+                note=getattr(args, "note", None),
+                agent=record_actor,
+            )
+            if getattr(args, "json", False):
+                _json_out(result)
+            else:
+                record = result["record"]
+                print(
+                    f"recorded {record['status']} for {record['plan']} "
+                    f"tick={record['tick']} metrics={result['metrics_file']}"
+                )
+            return 0
+        raise ConfigError(f"unknown plan command: {command}")
+    finally:
+        conn.close()
+
+
 def cmd_pr(args) -> int:
     settings, org, conn, mailbox = _open(args)
     if args.pr_command in ("event", "submitted"):
@@ -7680,6 +7907,14 @@ def cmd_pr(args) -> int:
                 "overlaps": overlap_map.get(pr.get("number"), []),
             }
         )
+    if (
+        args.pr_command == "status"
+        and project is not None
+        and getattr(args, "state", "open") == "open"
+    ):
+        # P3: a local open-PR snapshot for prompt preflight (best effort, no
+        # error escapes into pr status output).
+        pr_cache.write_project_summary(settings, project.slug, repo, rows)
     conn.close()
 
     # W6: the rolling org-tooling merge count, so the cap is read not judged.
@@ -8278,6 +8513,7 @@ def cmd_worktree(args) -> int:
             completed = worktree_store.git(repo, ["worktree", "add", "-b", branch, str(path), base])
         if completed.returncode != 0:
             raise ConfigError(completed.stderr.strip() or "git worktree add failed")
+        worktree_store.ensure_git_identity(path)
         db.audit(conn, args.agent or "main", "worktree.ensured", None, {"project": project.slug, "branch": branch, "path": str(path)})
         print(f"worktree ready: {path} (branch {branch})")
         conn.close()
@@ -8637,7 +8873,7 @@ def cmd_memory(args) -> int:
             limit=args.limit,
             char_limit=args.chars,
             digest_days=int((org.memory or {}).get("journal_digest_days", 0)),
-            journal_limit=prompts._context_journal_limit(org),
+            journal_limit=prompt_blocks._context_journal_limit(org),
         )
         if args.json:
             _json_out(items)
@@ -9053,6 +9289,100 @@ def cmd_backup(args) -> int:
             _json_out(result)
         else:
             print(f"restored {result.get('files', '')} file(s) -> {result.get('target', settings.home)}")
+    elif command == "check":
+        result = backup_area.check(
+            settings,
+            max_age_hours=args.max_age_hours,
+            project=args.project,
+            root_override=args.root,
+        )
+        if args.json:
+            _json_out(result)
+        else:
+            print(f"backup root: {result['root']} (max age {result['max_age_hours']:g}h)")
+            if not result["exists"]:
+                print(f"  ({result.get('reason', 'backup root missing')})")
+            elif not result["projects"]:
+                print("  (no project backups)")
+            for row in result["projects"]:
+                latest = row.get("latest")
+                if not latest:
+                    print(f"  {row['project']:<24} MISSING  no backups")
+                    continue
+                state = "FRESH" if latest["fresh"] else "STALE"
+                print(
+                    f"  {row['project']:<24} {state:<6} {latest['age_hours']:7.1f}h  "
+                    f"{latest['bytes'] / 1048576:9.1f} MiB  {latest['name']}"
+                )
+        return 0 if result["ok"] else 1
+    elif command == "prune":
+        result = backup_area.prune(
+            settings,
+            project=args.project,
+            keep=args.keep,
+            apply=args.apply,
+            root_override=args.root,
+        )
+        if args.json:
+            _json_out(result)
+        else:
+            mode = "APPLIED" if result["apply"] else "DRY-RUN"
+            print(f"backup prune {mode}: root={result['root']} keep={result['keep']}")
+            verb = "removed" if result["apply"] else "would remove"
+            for row in result["projects"]:
+                for entry in row["removed"]:
+                    print(
+                        f"  {verb} [{row['project']}] {entry['name']} "
+                        f"({entry['bytes'] / 1048576:.1f} MiB, {entry['reason']})"
+                    )
+            suffix = "" if result["apply"] else " (dry-run; pass --apply to delete)"
+            print(f"{result['removed']} entr(ies), {result['bytes_removed'] / 1048576:.1f} MiB{suffix}")
+            for error in result["errors"]:
+                print(f"  error: {error}", file=sys.stderr)
+        return 0 if not result["errors"] else 1
+    elif command == "put":
+        result = backup_area.put(
+            settings,
+            args.project,
+            args.source,
+            name=args.name,
+            move=args.move,
+            keep=args.keep,
+            dry_run=args.dry_run,
+            root_override=args.root,
+        )
+        if args.json:
+            _json_out(result)
+        else:
+            mode = "would store" if result["dry_run"] else "stored"
+            print(f"{mode}: {result['destination']} (project {result['project']})")
+            pruned = result.get("pruned") or {}
+            if pruned:
+                print(f"  pruned {pruned.get('removed', 0)} entr(ies), "
+                      f"{pruned.get('bytes_removed', 0) / 1048576:.1f} MiB")
+        return 0 if not result.get("errors") else 1
+    elif command == "migrate":
+        result = backup_area.migrate(settings, apply=args.apply, root_override=args.root)
+        if args.json:
+            _json_out(result)
+        else:
+            mode = "APPLIED" if result["apply"] else "DRY-RUN"
+            print(f"backup migrate {mode}: root={result['root']}")
+            for action in result["actions"]:
+                if action["action"] == "adopt_directory":
+                    print(
+                        f"  {action['action']} [{action['project']}] {action['source']} -> "
+                        f"{action['target']} ({action['entries']} entr(ies), "
+                        f"{action['bytes'] / 1048576:.1f} MiB)"
+                    )
+                else:
+                    print(
+                        f"  {action['action']} [{action['project']}] {action['source']} -> "
+                        f"{action['target']}"
+                    )
+            for error in result["errors"]:
+                print(f"  error: {error}", file=sys.stderr)
+        return 0 if not result["errors"] else 1
     else:  # pragma: no cover - argparse enforces the choices
         raise ConfigError(f"unknown backup command: {command}")
     return 0
@@ -9389,7 +9719,7 @@ def cmd_metrics(args) -> int:
     if tooling_cap is not None:
         data["org_tooling"] = tooling_cap
     if args.format == "prometheus":
-        print(metrics.render_prometheus(data), end="")
+        print(metrics_shared.render_prometheus(data), end="")
         if tooling_cap is not None:
             print(org_cap.render_prometheus(tooling_cap), end="")
         if reconcile is not None:
@@ -9790,12 +10120,61 @@ def cmd_track4(args) -> int:
         settings.home,
         now=now,
         schedules_path=schedule_store.store_path(settings.org_config_path),
+        org_config_path=settings.org_config_path,
     )
     if getattr(args, "json", False):
         _json_out(report)
     else:
         print(track4_onweek.render(report))
     return 0 if report["ok"] else 1
+
+
+def cmd_canary_slot(args) -> int:
+    """Gate-day canary quarter-hour slot guard (read-only, zero-LLM)."""
+    raw_now = getattr(args, "now", None)
+    try:
+        now = canary_slot.as_utc(raw_now) if raw_now else canary_slot.utcnow()
+    except ValueError as exc:
+        print(f"error: invalid --now value: {raw_now!r}: {exc}", file=sys.stderr)
+        return 2
+    command = getattr(args, "canary_slot_command", None) or "status"
+    if command == "clear":
+        span = float(getattr(args, "span", 0) or 0)
+        overlap = canary_slot.operation_overlap(now, span_seconds=span)
+        payload = {
+            "ok": overlap is None,
+            "command": "clear",
+            "span_seconds": span,
+            **canary_slot.describe(now),
+        }
+        if overlap is not None:
+            payload["overlap_window_start"] = canary_slot.iso(overlap[0])
+            payload["overlap_window_end"] = canary_slot.iso(overlap[1])
+        if getattr(args, "json", False):
+            _json_out(payload)
+        elif overlap is not None:
+            print(
+                f"canary-slot: guarded window {canary_slot.iso(overlap[0])}.."
+                f"{canary_slot.iso(overlap[1])} overlaps [now, now+{span:g}s]; "
+                f"gate is pre-close until {canary_slot.CANARY_WINDOW_END}"
+            )
+        return 0 if overlap is None else 1
+    payload = {"command": "status", **canary_slot.describe(now)}
+    if getattr(args, "json", False):
+        _json_out(payload)
+    else:
+        state = (
+            "guarded"
+            if payload["in_guarded_window"]
+            else ("pre-close-clear" if payload["active"] else "inactive")
+        )
+        print(
+            f"canary-slot: {state}; now={payload['now']}; "
+            f"gate_pre_close_end={canary_slot.CANARY_WINDOW_END}; "
+            f"next_window={payload['next_window_start'] or 'none'}.."
+            f"{payload['next_window_end'] or 'none'}"
+        )
+    return 0
 
 
 def _backlog_path(args) -> Path:
@@ -9919,9 +10298,17 @@ def cmd_backlog_add(args) -> int:
     except FileNotFoundError:
         print(f"no backlog file at {path}", file=sys.stderr)
         return 1
+    repo_home = path.parent.parent if path.parent.name == "org" else settings.home
     try:
         updated = backlog_store.add_item(
-            text, args.id, args.area, args.item, args.size, gate=args.gate, note=args.note
+            text,
+            args.id,
+            args.area,
+            args.item,
+            args.size,
+            gate=args.gate,
+            note=args.note,
+            home=repo_home,
         )
     except backlog_store.BacklogError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -10168,7 +10555,8 @@ def cmd_watchdog(args) -> int:
 
     Exit 0 when healthy/no action (also while holding after an action), 1 when
     a crash loop was detected and remediated (or a dry run would remediate),
-    2 when remediation failed or escalated, 3 when the probe itself errored.
+    2 when remediation failed or escalated (including a down-supervisor alert),
+    3 when the probe itself errored.
     """
     settings = _settings(args)
     from . import watchdog as watchdog_mod
@@ -10208,6 +10596,8 @@ def cmd_watchdog(args) -> int:
         if action.get("kind") == "hold":
             return 0
         return 1 if report.get("ok") else 2
+    if report.get("alerted"):
+        return 2
     return 0
 
 
@@ -10303,7 +10693,12 @@ def cmd_daemon(args) -> int:
             stop_cause = (
                 stop_policy.EXTERNAL_SIGTERM if signum in (signal.SIGTERM, signal.SIGINT) else None
             )
-            runner.checkpoint_active_runs(f"stop_signal_{signum}", stop_cause=stop_cause)
+            restart_queued = restart_mod.pending(settings) is not None
+            runner.checkpoint_active_runs(
+                "restart_signal" if restart_queued else f"stop_signal_{signum}",
+                stop_cause=stop_policy.RESTART if restart_queued else stop_cause,
+                status="restarted" if restart_queued else "failed",
+            )
         except Exception:
             pass
         supervisor.stop()
@@ -10556,16 +10951,42 @@ def build_parser() -> argparse.ArgumentParser:
     finish = sub.add_parser(
         "finish",
         help="one-call edit-safe result.json writer with done repo-work verify validation",
+        description=(
+            "Merge result fields into the run's result.json. The supervisor may"
+            " refresh the checkpoint between a view and an edit, so finish"
+            " merge-writes the current file instead of replacing it. Omitting"
+            " --summary keeps the existing summary (use --verify-only to update"
+            " only verify fields)."
+        ),
     )
     finish.add_argument("--result", help="path to result.json (default: AGENTS_RUN_ID out dir)")
     finish.add_argument("--run", help="run id (default: AGENTS_RUN_ID)")
     finish.add_argument("--agent", help="agent name (default: AGENTS_AGENT or main)")
     finish.add_argument(
         "--status",
-        required=True,
         choices=["done", "needs_input", "blocked", "failed", "handoff"],
+        help="result status (required unless --from-json/--verify-only supplies it)",
     )
     finish.add_argument("--summary", action="append", help="result summary (repeatable)")
+    finish.add_argument(
+        "--summary-file",
+        action="append",
+        default=[],
+        help="read the result summary from a file ('-' for stdin), repeatable",
+    )
+    finish.add_argument(
+        "--from-json",
+        "--result-file",
+        dest="from_json",
+        action="append",
+        default=[],
+        help="merge a JSON result object from a file ('-' for stdin), repeatable",
+    )
+    finish.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="update only verify/verify-cwd fields on an existing result.json",
+    )
     finish.add_argument(
         "--verify",
         help="runnable shell command required for a done repo-work result",
@@ -10584,6 +11005,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="next_actions entry as a JSON object, repeatable",
+    )
+    finish.add_argument(
+        "--next-action-file",
+        action="append",
+        default=[],
+        help="read next_actions from a JSON object/array file ('-' for stdin), repeatable",
     )
     finish.add_argument(
         "--memory",
@@ -10847,7 +11274,8 @@ def build_parser() -> argparse.ArgumentParser:
     dismiss.set_defaults(func=cmd_dismiss)
 
     ack = sub.add_parser(
-        "acknowledge", aliases=["ack"], help="close user_review reports/questions (idempotent)"
+        "acknowledge", aliases=["ack"],
+        help="close user_review reports or mark user_answer answers read (idempotent)",
     )
     ack.add_argument("ids", nargs="+")
     ack.set_defaults(func=cmd_acknowledge)
@@ -11262,6 +11690,44 @@ def build_parser() -> argparse.ArgumentParser:
     backup_restore.add_argument("--force", action="store_true", help="required with --in-place")
     backup_restore.add_argument("--json", action="store_true")
     backup_restore.set_defaults(func=cmd_backup)
+    backup_check = backup_sub.add_parser(
+        "check", help="list the latest backup per project in the common area and its freshness"
+    )
+    backup_check.add_argument("--project", help="check one project slug")
+    backup_check.add_argument("--max-age-hours", type=float, help="freshness threshold (default 36)")
+    backup_check.add_argument("--root", help="backup root (default runtime/backups or $AGENTS_BACKUP_ROOT)")
+    backup_check.add_argument("--json", action="store_true")
+    backup_check.set_defaults(func=cmd_backup)
+    backup_prune = backup_sub.add_parser(
+        "prune",
+        help="keep the newest backups per series and remove stale sidecars (dry-run unless --apply)",
+    )
+    backup_prune.add_argument("--project", help="prune one project slug")
+    backup_prune.add_argument("--keep", type=int, help="newest backups to keep per series (default 2)")
+    backup_prune.add_argument("--apply", action="store_true", help="delete; without it this is a dry-run")
+    backup_prune.add_argument("--root", help="backup root override")
+    backup_prune.add_argument("--json", action="store_true")
+    backup_prune.set_defaults(func=cmd_backup)
+    backup_put = backup_sub.add_parser(
+        "put", help="store a backup file/dir in the common area and prune old ones"
+    )
+    backup_put.add_argument("project")
+    backup_put.add_argument("source")
+    backup_put.add_argument("--name", help="name inside the project backup dir (default: basename)")
+    backup_put.add_argument("--move", action="store_true", help="move instead of copy")
+    backup_put.add_argument("--keep", type=int, help="newest backups to keep per series (default 2)")
+    backup_put.add_argument("--dry-run", action="store_true")
+    backup_put.add_argument("--root", help="backup root override")
+    backup_put.add_argument("--json", action="store_true")
+    backup_put.set_defaults(func=cmd_backup)
+    backup_migrate = backup_sub.add_parser(
+        "migrate",
+        help="move scattered legacy backup locations into the common area (dry-run unless --apply)",
+    )
+    backup_migrate.add_argument("--apply", action="store_true", help="apply the moves; without it this is a dry-run")
+    backup_migrate.add_argument("--root", help="backup root override")
+    backup_migrate.add_argument("--json", action="store_true")
+    backup_migrate.set_defaults(func=cmd_backup)
 
     location_parser = sub.add_parser("location", help="show this host's location and peer sites")
     location_parser.add_argument("--json", action="store_true")
@@ -11691,6 +12157,39 @@ def build_parser() -> argparse.ArgumentParser:
     track4_onweek.add_argument("--json", action="store_true", help="print the report as JSON")
     track4_onweek.set_defaults(func=cmd_track4)
     track4_parser.set_defaults(func=cmd_track4, track4_command="onweek", json=False)
+
+    canary_slot_parser = sub.add_parser(
+        "canary-slot", help="gate-day canary quarter-hour slot guard (read-only, zero-LLM)"
+    )
+    canary_slot_sub = canary_slot_parser.add_subparsers(
+        dest="canary_slot_command", required=True
+    )
+    canary_slot_status = canary_slot_sub.add_parser(
+        "status", help="show whether now is inside a guarded quarter-hour window"
+    )
+    canary_slot_status.add_argument(
+        "--now", help="override the current UTC time (ISO-8601)"
+    )
+    canary_slot_status.add_argument("--json", action="store_true", help="print JSON")
+    canary_slot_status.set_defaults(func=cmd_canary_slot)
+    canary_slot_clear = canary_slot_sub.add_parser(
+        "clear",
+        help="exit 0 when [now, now+span] overlaps no guarded window, 1 otherwise",
+    )
+    canary_slot_clear.add_argument(
+        "--span",
+        type=float,
+        default=0.0,
+        help="seconds the guarded operation may run (default 0)",
+    )
+    canary_slot_clear.add_argument(
+        "--now", help="override the current UTC time (ISO-8601)"
+    )
+    canary_slot_clear.add_argument("--json", action="store_true", help="print JSON")
+    canary_slot_clear.set_defaults(func=cmd_canary_slot)
+    canary_slot_parser.set_defaults(
+        func=cmd_canary_slot, canary_slot_command="status", json=False
+    )
 
     skills_parser = sub.add_parser(
         "skills", help="lint the shared on-demand skills catalog against org/SKILLS.md"
@@ -12401,6 +12900,82 @@ def build_parser() -> argparse.ArgumentParser:
     pr_tests.add_argument("--json", action="store_true")
     pr_tests.set_defaults(func=cmd_pr)
 
+    plan = sub.add_parser(
+        "plan",
+        help="list project plan documents and set active/inactive state",
+    )
+    plan_sub = plan.add_subparsers(dest="plan_command", required=True)
+    plan_list = plan_sub.add_parser(
+        "list", help="list plan documents for registered projects"
+    )
+    plan_list.add_argument("--project", help="restrict to one registered project slug")
+    plan_list.add_argument("--json", action="store_true")
+    plan_list.set_defaults(func=cmd_plan)
+    plan_set = plan_sub.add_parser(
+        "set",
+        help="set a plan active, inactive or ignored (persisted in runtime/plans.json)",
+    )
+    plan_set.add_argument("plan_id", help="plan id '<project>:<relative-path>'")
+    plan_set.add_argument("--state", required=True, choices=list(plans_store.STATES))
+    plan_set.add_argument("--note")
+    plan_set.add_argument("--by", help="actor recorded in the audit row (default: cli)")
+    plan_set.add_argument("--json", action="store_true")
+    plan_set.set_defaults(func=cmd_plan)
+    plan_ignore = plan_sub.add_parser(
+        "ignore", help="ignore a discovered plan (sets state=ignored)"
+    )
+    plan_ignore.add_argument("plan_id", help="plan id '<project>:<relative-path>'")
+    plan_ignore.add_argument("--note")
+    plan_ignore.add_argument("--by", help="actor recorded in the audit row (default: cli)")
+    plan_ignore.add_argument("--json", action="store_true")
+    plan_ignore.set_defaults(func=cmd_plan)
+    plan_register = plan_sub.add_parser(
+        "register", help="pin one existing markdown doc as a plan (discovery override)"
+    )
+    plan_register.add_argument("--project", required=True)
+    plan_register.add_argument("--path", required=True, help="checkout-relative markdown doc path")
+    plan_register.add_argument("--state", choices=list(plans_store.STATES))
+    plan_register.add_argument("--note")
+    plan_register.add_argument("--by", help="actor recorded in the audit row (default: cli)")
+    plan_register.add_argument("--json", action="store_true")
+    plan_register.set_defaults(func=cmd_plan)
+    plan_has = plan_sub.add_parser(
+        "has-work",
+        help=(
+            "exit 0 only when an active plan lacks a covering task "
+            "(plan-tick schedule guard)"
+        ),
+    )
+    plan_has.add_argument("--project", help="restrict to one registered project slug")
+    plan_has.add_argument("--lead", help="restrict to projects led by this agent on this site")
+    plan_has.add_argument(
+        "--skip-queued",
+        action="store_true",
+        help=(
+            "exit 1 while a plan-tick task (Plan tick / refs.schedule_id="
+            f"{plans_store.PLAN_TICK_SCHEDULE_ID}) is queued, claimed or running"
+        ),
+    )
+    plan_has.add_argument("--json", action="store_true")
+    plan_has.set_defaults(func=cmd_plan)
+    plan_record = plan_sub.add_parser(
+        "record",
+        help="record plan-tick run and task-creation evidence (audit + metrics JSONL)",
+    )
+    plan_record.add_argument("--tick", required=True, help="message id of the plan-tick task")
+    plan_record.add_argument("--plan", dest="plan_id", required=True, help="plan id")
+    plan_record.add_argument("--status", required=True, choices=list(plans_store.RECORD_STATUSES))
+    plan_record.add_argument(
+        "--created",
+        action="append",
+        default=[],
+        help="message id of a task created or revived for this plan (repeatable)",
+    )
+    plan_record.add_argument("--note")
+    plan_record.add_argument("--agent", help="actor recorded (default: AGENTS_AGENT or cli)")
+    plan_record.add_argument("--json", action="store_true")
+    plan_record.set_defaults(func=cmd_plan)
+
     ci = sub.add_parser("ci", help="poll CI checks for a pull request")
     ci_sub = ci.add_subparsers(dest="ci_command", required=True)
     ci_wait_parser = ci_sub.add_parser(
@@ -12481,7 +13056,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ConfigError, ValidationError) as exc:
+    except (ConfigError, ValidationError, plans_store.PlanError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

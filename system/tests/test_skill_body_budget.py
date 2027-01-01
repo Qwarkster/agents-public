@@ -117,12 +117,14 @@ class SkillBodyBudgetTests(unittest.TestCase):
 
         self.assertIn(
             "- `big` — Use when big applies."
-            " (read `agents/ops/.github/skills/big/SKILL.md`)",
+            " (loaded via the `skill` tool; if not loaded,"
+            " read `agents/ops/.github/skills/big/SKILL.md`)",
             prompt,
         )
         self.assertIn(
             "- `small` — Use when small applies."
-            " (read `agents/ops/.github/skills/small/SKILL.md`)",
+            " (loaded via the `skill` tool; if not loaded,"
+            " read `agents/ops/.github/skills/small/SKILL.md`)",
             prompt,
         )
         # Neither body is inlined: each loads only by an explicit read.

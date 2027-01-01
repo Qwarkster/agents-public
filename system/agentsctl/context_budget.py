@@ -97,9 +97,10 @@ from . import expansion_profile
 DEFAULT_TOOL = "tool"
 DEFAULT_PER_TOOL_BYTES = 20_000
 # SI-173: cap the aggregate of every tool result in one assistant turn. The
-# org.json ``limits.context_max_bytes_per_turn`` (default 8 KB) spills and
-# stubs results that would push the turn over the cap; 0 disables the cap.
-DEFAULT_PER_TURN_BYTES = 8_000
+# org.json ``limits.context_max_bytes_per_turn`` (default 24 KB) keeps a
+# head/tail slice of a 2nd..Nth result that would push the turn over the cap
+# (the full output is spilled) instead of stubbing it; 0 disables the cap.
+DEFAULT_PER_TURN_BYTES = 24_000
 # Below this size a repeat is cheap enough to send again; the stub would cost
 # about as much as the payload.
 DEDUPE_MIN_BYTES = 64
@@ -342,8 +343,9 @@ def read_line_range(tool: str | None, arguments, text: str) -> tuple[int, int]:
 
     ``view`` with ``view_range`` uses that range; ``sed -n '1,40p'`` uses its
     address; ``head``/``tail`` use their count. Anything else reads the whole
-    result. ``last`` is clamped to the result's line count so unread ranges
-    name real lines.
+    result. ``last`` is clamped to the last real line the result text can
+    cover (``first + result_lines - 1``), not to the slice length, so a slice
+    starting at line 101 reports real file line numbers.
     """
     total = text.count("\n") + (0 if text.endswith("\n") else 1)
     total = max(1, total)
@@ -371,7 +373,8 @@ def read_line_range(tool: str | None, arguments, text: str) -> tuple[int, int]:
             match = re.search(r"-n\s*(\d+)|-(\d+)\b", str(command))
             if match:
                 last = int(match.group(1) or match.group(2))
-    return first, max(first, last)
+    cap = first + total - 1
+    return first, max(first, min(last, cap))
 
 
 def path_stub_marker(
@@ -503,14 +506,23 @@ def turn_omitted_marker(
     spill_path: str | None,
     tool: str | None = None,
     call_id: str | None = None,
+    kept: int | None = None,
 ) -> str:
-    """Spill-backed stub for a result over the per-turn cap (SI-173)."""
+    """Spill-backed marker for a result sliced by the per-turn cap (SI-173).
+
+    Names the retained slice size, the spill path holding the full result and
+    the ``agentsctl ctx digest`` command that reads it back.
+    """
     label = f"tool {tool or DEFAULT_TOOL}"
     if call_id:
         label += f" call {call_id}"
+    kept_text = f"kept {kept}/{size} bytes" if kept is not None else f"{size} bytes"
     if spill_path:
-        return f"[tool result omitted: per-turn cap {size} bytes at {spill_path} ({label})]"
-    return f"[tool result omitted: per-turn cap {size} bytes ({label})]"
+        return (
+            f"[per-turn cap: {kept_text} at {spill_path} ({label});"
+            f" run ./agentsctl ctx digest --path {spill_path}]"
+        )
+    return f"[per-turn cap: {kept_text}; spill unavailable] ({label})"
 
 
 def evicted_marker(
@@ -713,8 +725,13 @@ def remember_tool(
     verbs: dict[str, str] | None = None,
     commands: dict[str, str] | None = None,
     paths: dict[str, str] | None = None,
+    arg_values: dict[str, object] | None = None,
 ) -> None:
-    """Index ``toolCallId -> toolName`` (and args digest/verb/command/path)."""
+    """Index ``toolCallId -> toolName`` (and args digest/verb/command/path).
+
+    ``arg_values`` keeps the raw arguments dict for the result pass so
+    ``read_line_range`` can honour ``view_range``/sed/head/tail spans.
+    """
     if event.get("type") != "tool.execution_start":
         return
     data = event.get("data")
@@ -726,6 +743,8 @@ def remember_tool(
     name = data.get("toolName") or data.get("tool") or data.get("name")
     if isinstance(name, str) and name:
         names[str(call_id)] = name
+    if arg_values is not None:
+        arg_values[str(call_id)] = data.get("arguments")
     if arg_digests is not None:
         arg_digests[str(call_id)] = args_digest(data.get("arguments"))
     if verbs is not None:
@@ -774,6 +793,7 @@ def truncate_tool_event(
     verbs: dict[str, str] | None = None,
     commands: dict[str, str] | None = None,
     paths: dict[str, str] | None = None,
+    arg_values: dict[str, object] | None = None,
 ) -> dict | None:
     """Apply ``budget`` to one tool result event; return its audit event or None.
 
@@ -797,6 +817,7 @@ def truncate_tool_event(
     verb = (verbs or {}).get(str(call_id)) if call_id else None
     command = (commands or {}).get(str(call_id)) if call_id else None
     path = (paths or {}).get(str(call_id)) if call_id else None
+    raw_args = (arg_values or {}).get(str(call_id)) if call_id else None
     seen_before = budget.seen_bytes
     duplicates_before = budget.duplicates
     spills_before = len(budget.spill_files)
@@ -816,6 +837,7 @@ def truncate_tool_event(
         verb=verb,
         command=command,
         path=path,
+        args=raw_args,
     )
     path_omitted = max(0, budget.path_omitted_bytes - path_omitted_before)
     path_blocked = budget.path_blocks > path_blocks_before
@@ -1359,6 +1381,54 @@ class ContextBudget:
             marker_text += digest_text
         return head + marker_text + tail, omitted
 
+    def _turn_allowance(self) -> int:
+        """Bytes this call may keep under the per-turn cap (SI-173).
+
+        The first result in a turn may use the whole cap; each later result
+        takes at most half of what is left, so 2nd..Nth parallel calls keep a
+        useful head/tail slice instead of being replaced by a bare marker and
+        the turn total stays within ``per_turn_limit``.
+        """
+        if self.per_turn_limit <= 0:
+            return 0
+        remaining = self.per_turn_limit - self.turn_kept_bytes
+        if remaining <= 0:
+            return 0
+        if self.turn_kept_bytes <= 0:
+            return remaining
+        return max(1, remaining // 2)
+
+    def _turn_slice(
+        self, text: str, tool: str | None, call_id: str | None
+    ) -> tuple[str, int]:
+        """Head/tail slice for one result over the per-turn cap; spill full."""
+        size = len(text.encode("utf-8"))
+        allowance = self._turn_allowance()
+        if allowance <= 0 or size <= allowance:
+            return text, 0
+        raw = text.encode("utf-8")
+        spill_path = self._spill(raw)
+        marker_len = len(
+            turn_omitted_marker(
+                size, spill_path, tool=tool, call_id=call_id, kept=size
+            ).encode("utf-8")
+        )
+        budget = allowance - marker_len
+        if budget < 16:
+            marker = turn_omitted_marker(
+                size, spill_path, tool=tool, call_id=call_id, kept=0
+            )
+            return marker, size
+        head_bytes = max(1, int(budget * 0.6))
+        tail_bytes = max(1, budget - head_bytes)
+        head = raw[:head_bytes].decode("utf-8", "ignore")
+        tail = raw[-tail_bytes:].decode("utf-8", "ignore")
+        kept_bytes = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
+        marker = turn_omitted_marker(
+            size, spill_path, tool=tool, call_id=call_id, kept=kept_bytes
+        )
+        return head + marker + tail, size - kept_bytes
+
     def feed(
         self,
         text: str,
@@ -1595,22 +1665,6 @@ class ContextBudget:
                     self._discard_spill(spill_path)
 
         total_omitted = 0
-        if (
-            self.per_turn_limit > 0
-            and self.turn_kept_bytes + size > self.per_turn_limit
-        ):
-            raw = text.encode("utf-8")
-            spill_path = self._spill(raw)
-            stub = turn_omitted_marker(
-                len(raw), spill_path, tool=tool, call_id=call_id
-            )
-            stub_size = len(stub.encode("utf-8"))
-            self.kept_bytes += stub_size
-            self.omitted_bytes += size
-            self.turn_omitted_bytes += size
-            self.truncations += 1
-            omitted = size
-            return finish(stub, omitted)
         cut_limit = self.per_tool_limit
         verb_limit = self.verb_limit_for(verb_label)
         if verb_limit > 0 and (cut_limit <= 0 or verb_limit < cut_limit):
@@ -1647,6 +1701,14 @@ class ContextBudget:
                                 self.last_spill_path, raw[tail_start:]
                             )
 
+        if self.per_turn_limit > 0:
+            sliced, turn_omitted = self._turn_slice(text, tool, call_id)
+            if turn_omitted:
+                text = sliced
+                total_omitted += turn_omitted
+                self.turn_omitted_bytes += turn_omitted
+                self.truncations += 1
+                size = len(text.encode("utf-8"))
         if self.limit > 0:
             if self.evict_oldest:
                 # Make room by dropping the oldest admitted results first, so
