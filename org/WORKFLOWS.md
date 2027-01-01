@@ -1552,6 +1552,45 @@ retirement; it is recorded only as history.)
 Retro and line counts:
 `agents/resources/memory/reports/2026-12-01-pr1077-1096-retro.md`.
 
+## Run hygiene: failed-run avoidance (2027-01-01)
+
+Evidence: `agents/ops/artifacts/failed-runs-2027-01-01.md` (artifact
+`art-20270101-abb43d`) classifies the 7 failed runs of 2026-12-31T17:00Z..2027-01-01T17:00Z.
+These six rules are the agent-side corrections and bind every agent. `ops` owns the
+runner and guard behavior behind them; this section is guidance only and preserves SI-176
+concise defaults, SI-023 cumulative repeats, SI-072 loop-guard thresholds and PR #1456's
+120-turn budget.
+
+1. **Verify commands: `--json` or explicit format flags; assert durable outcomes.**
+   Supervisor `result.verify` runs in a sanitized env without `AGENTS_CONCISE`, so
+   `./agentsctl show` prints the detailed form there while agent shells print concise
+   `id|state|recipient|type` (runs 3 and 7 grepped the concise form and failed with empty
+   output). Use `./agentsctl show <id> --json` (or explicit `--concise`/`--full`) and assert
+   durable artifacts — a journal line, a PR URL, a committed file — never mutable queue
+   states such as `queued` that can change after the run.
+2. **`read_bash`: one bounded wait per command.** Run 4 spent 22 `read_bash` calls polling
+   with 0/5/30/60/90/120/180s delays; each poll burns a model turn, and repeated waits
+   cluster as loop-guard similar calls. Prefer one `sync` wait with an adequate
+   `initial_wait` (up to 600s) or a single bounded wait per command, never a series of 60s
+   polls.
+3. **Turn-budget notice: write the result first.** When the 118/119 turn-budget notice
+   arrives, write `result.json` via `./agentsctl finish` **first**, then continue only if a
+   turn remains. Four turn-budget stops spent their last turns on other work and died at
+   turn 120 with no usable result; the checkpoint/recovery path (SI-070) is unchanged.
+4. **Bodies via quoted heredoc or `--body-file`, never nested `$(...)`.** The bash guard
+   blocks nested command substitution inside double quotes; run 4's final
+   `gh pr create --body "$(printf ...)"` was blocked at turn 119. Write PR/mail/memory
+   bodies with a single-quoted heredoc (`<<'EOF'`) or a `--body-file` under
+   `$TMPDIR`/`runtime/tmp`.
+5. **Resumed runs inherit prior-attempt turns; retries after failure start fresh.** A run
+   resumed from a `restarted`/`paused` prior attempt seeds that attempt's turns into the
+   120 budget (`prior_resumed_turns`, PR #1879); a retry after a *failed* run seeds zero.
+   Plan against the position you are shown and split large scopes up front (SI-134
+   preflight reads the stated scope).
+6. **`write_agent` needs a live agent id.** A cleared subagent returns `Agent not found`
+   (run 6). Use `task` to spawn new work, or `list_agents`/`read_agent` to confirm an
+   existing id before `write_agent`.
+
 ## Deviation review: an unexpected outcome is a defect until cleared
 
 A run can end without an error and still be wrong. When a result contradicts the contract
