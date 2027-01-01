@@ -12,6 +12,9 @@ Checks:
 ``panel``        the UI answers ``/api/health``, serves the checkout's build and binds
                  the ``org.json`` web.host it was reviewed for (loopback vs LAN)
 ``checkout``     expected branch, no detached HEAD, no merge conflicts, no code drift
+``root-strays``  no untracked checkout-root output that could block a fast-forward
+                 (deliverables belong under ``agents/<agent>/artifacts/`` or
+                 ``runtime/artifacts/``)
 ``backlog``      dead/failed messages and the queued depth stay under thresholds
 ``actions-policy`` no project workflow carries a non-release GitHub Actions trigger
 ``doc-drift``    documented budget caps and schedule cadence match the schedule store
@@ -374,6 +377,29 @@ def _check_checkout(settings: Settings, fix: bool) -> dict:
     )
 
 
+def _check_root_strays(settings: Settings) -> dict:
+    """Flag agent output left at the checkout root.
+
+    Root-level ``artifacts/`` is tolerated by :func:`checkout_guard.recover`
+    but still misplaced; any other untracked top-level path would block a
+    fast-forward. Catch both before the next update or restart (2026-12-28).
+    """
+    try:
+        strays = checkout_guard.root_strays(settings.home)
+    except Exception as exc:  # a broken probe must report, not crash health
+        return _check("root-strays", None, f"probe error: {exc}")
+    if strays is None:
+        return _check("root-strays", None, "skipped: not a git checkout")
+    if not strays:
+        return _check("root-strays", True, "no stray checkout-root output")
+    return _check(
+        "root-strays",
+        False,
+        f"{len(strays)} untracked checkout-root path(s): {', '.join(strays[:5])}; "
+        f"{checkout_guard.STRAY_OUTPUT_REMEDY}",
+    )
+
+
 def _check_stale_lock(settings: Settings, supervisor_ok: bool, fix: bool) -> dict | None:
     """Clear a pid/lock file nobody holds; a held lock is never touched."""
     lock = settings.runtime_dir / "supervisor.lock"
@@ -477,7 +503,10 @@ SELF_IMPROVEMENT_SCHEDULE = schedule_store.SELF_IMPROVEMENT_SCHEDULE
 
 # The doc states the tick cadence as `every: 4h` in code and "every 4 hours" in
 # prose, and the budget cap as the `--max-tokens`/`--override-tokens` flags of
-# the guard command. All three drift silently when only org.json or only the doc
+# the guard command when a budget segment is present. The guard has carried no
+# budget cap since the 2026-12-31 human decision (the segment was removed), so
+# an absent cap is valid and only a documented cap in a capless guard is drift.
+# All of these drift silently when only the schedule store or only the doc
 # changes, which is what this probe exists to catch.
 _DOC_EVERY_CODE = re.compile(r"`every:\s*([0-9]+)\s*([hm])`", re.IGNORECASE)
 _DOC_EVERY_PROSE = re.compile(r"\bevery\s+([0-9]+)\s*(hours?|minutes?|hrs?|min)\b", re.IGNORECASE)
@@ -504,10 +533,12 @@ def _live_schedule(settings: Settings) -> dict | None:
 
 
 def _check_doc_drift(settings: Settings) -> dict:
-    """Fail when SELF-IMPROVEMENT.md documents a cap or cadence org.json no longer has.
+    """Fail when SELF-IMPROVEMENT.md documents a cap or cadence the schedule store no longer has.
 
     Read-only: it compares the doc with the active registry and names the doc
-    line plus both values, so the fix is to edit whichever side is stale.
+    line plus both values, so the fix is to edit whichever side is stale. A
+    guard with no budget segment (the post-2026-12-31 state) is valid; a doc
+    that still names `--max-tokens` then fails as stale.
     """
     doc_path = settings.home / SELF_IMPROVEMENT_DOC
     try:
@@ -563,7 +594,12 @@ def _check_doc_drift(settings: Settings) -> dict:
             documented = int(value.replace("_", ""))
             live = live_caps.get(kind)
             if live is None:
-                continue  # registry omits the optional flag; documented value stands alone
+                if not live_caps:
+                    problems.append(
+                        f"line {number}: --{kind}-tokens {documented} documented but "
+                        "registry guard has no budget cap"
+                    )
+                continue  # registry omits an optional flag; documented value stands alone
             if documented != live:
                 problems.append(
                     f"line {number}: --{kind}-tokens {documented} != registry {live}"
@@ -580,6 +616,8 @@ def _check_doc_drift(settings: Settings) -> dict:
         return _check("doc-drift", None, "skipped: registry has no cadence or cap to compare")
     compared = [f"every {_human_minutes(live_every)}"] if live_every else []
     compared += [f"--{kind}-tokens {value}" for kind, value in sorted(live_caps.items())]
+    if not live_caps:
+        compared.append("no budget cap in guard")
     return _check("doc-drift", True, "docs match registry: " + ", ".join(compared))
 
 
@@ -998,7 +1036,7 @@ def _liveness_rows(
     settings: Settings, counts: dict, days: int
 ) -> tuple[list[dict], str | None]:
     """One row per knob: its nonzero count, its configured budget and its verdict."""
-    from . import context_budget, prompts
+    from . import context_budget, prompt_blocks
 
     org = None
     config_error = None
@@ -1008,9 +1046,9 @@ def _liveness_rows(
         config_error = str(exc)
     limits = getattr(org, "limits", None) or {}
     if org is not None:
-        repo_cap = prompts._repo_map_limit(org)
-        skills_cap = prompts._skills_limit(org)
-        journal_cap = prompts._context_journal_limit(org)
+        repo_cap = prompt_blocks._repo_map_limit(org)
+        skills_cap = prompt_blocks._skills_limit(org)
+        journal_cap = prompt_blocks._context_journal_limit(org)
         keep_turns = context_budget.compact_after_turns(settings, limits)
     else:
         repo_cap = skills_cap = journal_cap = keep_turns = None
@@ -1167,6 +1205,7 @@ def verify(
             checks.append(_check("panel", None, "skipped: --no-panel"))
         checks.append(_check_panel_origin(settings))
         checks.append(_check_checkout(settings, fix))
+        checks.append(_check_root_strays(settings))
         checks.append(_check_disk(settings, conn))
         checks.append(_check_cli_version(settings))
         checks.append(_check_cli_lanes(settings))

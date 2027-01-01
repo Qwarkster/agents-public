@@ -106,6 +106,51 @@ window.fetch = function (url) {
 };
 """
 
+INFO_FETCH_STUB = r"""
+window.EventSource = function (url) { this.url = String(url || ""); this.readyState = 1; };
+window.EventSource.prototype.addEventListener = function () {};
+window.EventSource.prototype.close = function () {};
+window.fetch = function (url) {
+  var path = String(url || "");
+  function reply(body) {
+    return Promise.resolve(new Response(JSON.stringify(body), {
+      status: 200, headers: { "Content-Type": "application/json" } }));
+  }
+  if (path.indexOf("/api/overview") >= 0) {
+    return reply({ ts: "2026-12-29T21:00:00Z", supervisor: { pid: 4321 },
+      stale_after: "2026-12-29T20:50:00Z", agents: [{ name: "ops", role: "Ops" }],
+      active: [{ run_id: "run_1", agent: "ops", message_id: "msg_1",
+        subject: "Do <b>work</b>", started_at: "2026-12-29T20:55:00Z",
+        heartbeat_at: "2026-12-29T20:59:00Z", status: "running",
+        turn_limit: 10, turns: 2, turn_id: "1",
+        timing: { enabled: true, model_wait_ms: 3000, tool_ms: 6000 } }],
+      messages: [], categories: [], schedules: [] });
+  }
+  if (path.indexOf("/api/queue") >= 0) return reply({ capacity: 4, agents: [] });
+  if (path.indexOf("/api/messages/msg_1") >= 0) {
+    return reply({ message: { id: "msg_1", recipient: "ops", subject: "Do <b>work</b>",
+      state: "running", body: "body", project: "agents",
+      created_at: "2026-12-29T20:55:00Z" },
+      runs: [{ id: "run_1", status: "running",
+               started_at: "2026-12-29T20:55:00Z" }] });
+  }
+  if (path.indexOf("/api/runs/run_1/events") >= 0) {
+    return reply({ run: { id: "run_1", message_id: "msg_1", agent: "ops",
+      status: "running", subject: "Do <b>work</b>",
+      started_at: "2026-12-29T20:55:00Z", turns: 2, turn_limit: 10,
+      turn_id: "1", timing: { enabled: true, model_wait_ms: 3000, tool_ms: 6000 } },
+      events: [
+        { seq: 1, type: "user.message", data: { content: "run <task>" } },
+        { seq: 2, type: "assistant.message", data: { content: "working on it" } }
+      ] });
+  }
+  if (path.indexOf("/api/runs/run_1/usage") >= 0) {
+    return reply({ running_total: 5000, last_call: 900 });
+  }
+  return reply({});
+};
+"""
+
 HELPERS = r"""
   var errors = [];
   function dockState() { try { return JSON.parse(
@@ -148,11 +193,49 @@ HELPERS = r"""
     pre.textContent = JSON.stringify(out);
     document.body.appendChild(pre);
   }
+  // Deferred panels fetch when they become visible, so wait for the async
+  // reply to paint before reading the rendered state.
+  function waitUntil(check, done, budget) {
+    var started = Date.now();
+    (function poll() {
+      var ok = false;
+      try { ok = !!check(); } catch (e) { return done(); }
+      if (ok || Date.now() - started > (budget || 3000)) return done();
+      setTimeout(poll, 25);
+    })();
+  }
+  function logsLoaded() {
+    var view = document.querySelector("#logs-view");
+    var empty = document.querySelector("#logs-empty");
+    return ((view && view.textContent) || "").indexOf("hello from the log") >= 0 ||
+           !!(empty && !empty.hidden);
+  }
 """
 
 PROBE_LOGS = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
+  function finish() {
+    try {
+      var after = panelNode("logs");
+      out.after = {
+        shown: shown(after),
+        inBox: !!(after && after.closest(".box-body")),
+        viewText: (document.querySelector("#logs-view") || {}).textContent || "",
+        selected: dockState().selected,
+        logsSeen: dockState().logsSeen,
+        boxParent: (dockState().boxParent || {}).logs,
+        bar: (document.querySelector("#dock-bar") || { dataset: {} })
+          .dataset.selectedPanel,
+        standalone: standalone(),
+        painted: painted(),
+      };
+      out.noStandalone = standalone().length === 0;
+      out.allInside = allInsideBoxes();
+      out.raw = localStorage.getItem("agents.dock.v1");
+    } catch (e) { out.errors.push(String(e && e.stack || e)); }
+    report(out);
+  }
   try {
     var logs = panelNode("logs");
     out.before = { chip: !!chipFor("logs"), shown: shown(logs),
@@ -163,42 +246,31 @@ setTimeout(function () {
     // Enter keeps the strip operable and is the remaining selection path.
     if (chip) chip.dispatchEvent(new KeyboardEvent("keydown",
       { key: "Enter", bubbles: true, cancelable: true }));
-    var after = panelNode("logs");
-    out.after = {
-      shown: shown(after),
-      inBox: !!(after && after.closest(".box-body")),
-      viewText: (document.querySelector("#logs-view") || {}).textContent || "",
-      selected: dockState().selected,
-      logsSeen: dockState().logsSeen,
-      boxParent: (dockState().boxParent || {}).logs,
-      bar: (document.querySelector("#dock-bar") || { dataset: {} })
-        .dataset.selectedPanel,
-      standalone: standalone(),
-      painted: painted(),
-    };
-    out.noStandalone = standalone().length === 0;
-    out.allInside = allInsideBoxes();
-    out.raw = localStorage.getItem("agents.dock.v1");
-  } catch (e) { out.errors.push(String(e && e.stack || e)); }
-  report(out);
+    waitUntil(logsLoaded, finish);
+  } catch (e) {
+    out.errors.push(String(e && e.stack || e));
+    report(out);
+  }
 }, 1200);
 """
 
 PROBE_LOGS_RELOAD = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
-  try {
-    var logs = panelNode("logs");
-    out.shown = shown(logs);
-    out.inBox = !!(logs && logs.closest(".box-body"));
-    out.viewText = (document.querySelector("#logs-view") || {}).textContent || "";
-    out.selected = dockState().selected;
-    out.bar = (document.querySelector("#dock-bar") || { dataset: {} })
-      .dataset.selectedPanel;
-    out.noStandalone = standalone().length === 0;
-    out.allInside = allInsideBoxes();
-  } catch (e) { out.errors.push(String(e && e.stack || e)); }
-  report(out);
+  waitUntil(logsLoaded, function () {
+    try {
+      var logs = panelNode("logs");
+      out.shown = shown(logs);
+      out.inBox = !!(logs && logs.closest(".box-body"));
+      out.viewText = (document.querySelector("#logs-view") || {}).textContent || "";
+      out.selected = dockState().selected;
+      out.bar = (document.querySelector("#dock-bar") || { dataset: {} })
+        .dataset.selectedPanel;
+      out.noStandalone = standalone().length === 0;
+      out.allInside = allInsideBoxes();
+    } catch (e) { out.errors.push(String(e && e.stack || e)); }
+    report(out);
+  });
 }, 1000);
 """
 
@@ -266,6 +338,25 @@ def stale_logs_payload():
 PROBE_LOGS_DROP = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
+  function finish() {
+    try {
+      var box = document.querySelector("#left > .panel.box");
+      var logs = panelNode("logs");
+      var empty = document.querySelector("#logs-empty");
+      out.after = {
+        shown: shown(logs),
+        inBox: !!(logs && logs.closest(".box-body")),
+        emptyHidden: empty ? !!empty.hidden : null,
+        emptyText: empty ? (empty.textContent || "") : "",
+        viewText: ((document.querySelector("#logs-view") || {}).textContent) || "",
+        logsSeen: dockState().logsSeen,
+        boxParent: (dockState().boxParent || {}).logs,
+        boxEmpty: !!(box && box.classList.contains("empty")),
+        painted: painted(),
+      };
+    } catch (e) { out.errors.push(String(e && e.stack || e)); }
+    report(out);
+  }
   try {
     var chip = chipFor("logs");
     var box = document.querySelector("#left > .panel.box");
@@ -279,48 +370,47 @@ setTimeout(function () {
       { bubbles: true, cancelable: true, dataTransfer: dt }));
     body.dispatchEvent(new DragEvent("drop",
       { bubbles: true, cancelable: true, dataTransfer: dt }));
-    var logs = panelNode("logs");
-    var empty = document.querySelector("#logs-empty");
-    out.after = {
-      shown: shown(logs),
-      inBox: !!(logs && logs.closest(".box-body")),
-      emptyHidden: empty ? !!empty.hidden : null,
-      emptyText: empty ? (empty.textContent || "") : "",
-      viewText: ((document.querySelector("#logs-view") || {}).textContent) || "",
-      logsSeen: dockState().logsSeen,
-      boxParent: (dockState().boxParent || {}).logs,
-      boxEmpty: !!(box && box.classList.contains("empty")),
-      painted: painted(),
-    };
-  } catch (e) { out.errors.push(String(e && e.stack || e)); }
-  report(out);
+    waitUntil(logsLoaded, finish);
+  } catch (e) {
+    out.errors.push(String(e && e.stack || e));
+    report(out);
+  }
 }, 1200);
 """
 
 PROBE_LOGS_SELECT = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
+  function finish() {
+    try {
+      var box = document.querySelector("#left > .panel.box");
+      var logs = panelNode("logs");
+      var empty = document.querySelector("#logs-empty");
+      out.after = {
+        shown: shown(logs),
+        inBox: !!(logs && logs.closest(".box-body")),
+        emptyHidden: empty ? !!empty.hidden : null,
+        emptyText: empty ? (empty.textContent || "") : "",
+        viewText: ((document.querySelector("#logs-view") || {}).textContent) || "",
+        logsSeen: dockState().logsSeen,
+        boxParent: (dockState().boxParent || {}).logs,
+        boxEmpty: !!(box && box.classList.contains("empty")),
+        painted: painted(),
+      };
+    } catch (e) { out.errors.push(String(e && e.stack || e)); }
+    report(out);
+  }
   try {
     var chip = chipFor("logs");
     var box = document.querySelector("#left > .panel.box");
     out.before = { shown: shown(panelNode("logs")), chip: !!chip, box: !!box };
     if (chip) chip.dispatchEvent(new KeyboardEvent("keydown",
       { key: "Enter", bubbles: true, cancelable: true }));
-    var logs = panelNode("logs");
-    var empty = document.querySelector("#logs-empty");
-    out.after = {
-      shown: shown(logs),
-      inBox: !!(logs && logs.closest(".box-body")),
-      emptyHidden: empty ? !!empty.hidden : null,
-      emptyText: empty ? (empty.textContent || "") : "",
-      viewText: ((document.querySelector("#logs-view") || {}).textContent) || "",
-      logsSeen: dockState().logsSeen,
-      boxParent: (dockState().boxParent || {}).logs,
-      boxEmpty: !!(box && box.classList.contains("empty")),
-      painted: painted(),
-    };
-  } catch (e) { out.errors.push(String(e && e.stack || e)); }
-  report(out);
+    waitUntil(logsLoaded, finish);
+  } catch (e) {
+    out.errors.push(String(e && e.stack || e));
+    report(out);
+  }
 }, 1200);
 """
 
@@ -340,32 +430,45 @@ setTimeout(function () {
 PROBE_LOGS_PLACEHOLDER = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
+  function sourceReady() {
+    var picker = document.querySelector("#logs-source");
+    var option = picker && picker.children[0];
+    return !!(option && option.value === "upstream-app-prod");
+  }
+  function finish() {
+    try {
+      var logs = panelNode("logs");
+      var picker = document.querySelector("#logs-source");
+      var option = picker && picker.children[0];
+      var note = document.querySelector("#logs-source-note");
+      var err = document.querySelector("#logs-error");
+      var follow = document.querySelector("#logs-follow");
+      out.after = {
+        shown: shown(logs),
+        inBox: !!(logs && logs.closest(".box-body")),
+        viewText: (document.querySelector("#logs-view") || {}).textContent || "",
+        optionText: option ? option.textContent : "",
+        optionValue: option ? option.value : "",
+        noteText: note ? note.textContent : "",
+        noteHidden: note ? !!note.hidden : null,
+        errorHidden: err ? !!err.hidden : null,
+        followDisabled: follow ? !!follow.disabled : null,
+        fetches: (window.__logFetches || []).slice(),
+      };
+    } catch (e) { out.errors.push(String(e && e.stack || e)); }
+    report(out);
+  }
   try {
     var chip = chipFor("logs");
     var box = document.querySelector("#left > .panel.box");
     out.before = { shown: shown(panelNode("logs")), chip: !!chip, box: !!box };
     if (chip) chip.dispatchEvent(new KeyboardEvent("keydown",
       { key: "Enter", bubbles: true, cancelable: true }));
-    var logs = panelNode("logs");
-    var picker = document.querySelector("#logs-source");
-    var option = picker && picker.children[0];
-    var note = document.querySelector("#logs-source-note");
-    var err = document.querySelector("#logs-error");
-    var follow = document.querySelector("#logs-follow");
-    out.after = {
-      shown: shown(logs),
-      inBox: !!(logs && logs.closest(".box-body")),
-      viewText: (document.querySelector("#logs-view") || {}).textContent || "",
-      optionText: option ? option.textContent : "",
-      optionValue: option ? option.value : "",
-      noteText: note ? note.textContent : "",
-      noteHidden: note ? !!note.hidden : null,
-      errorHidden: err ? !!err.hidden : null,
-      followDisabled: follow ? !!follow.disabled : null,
-      fetches: (window.__logFetches || []).slice(),
-    };
-  } catch (e) { out.errors.push(String(e && e.stack || e)); }
-  report(out);
+    waitUntil(sourceReady, finish);
+  } catch (e) {
+    out.errors.push(String(e && e.stack || e));
+    report(out);
+  }
 }, 1600);
 """
 
@@ -475,6 +578,122 @@ setTimeout(function () {
 """
 
 
+PROBE_MOBILE_INFO = HELPERS + r"""
+setTimeout(function () {
+  var out = { errors: errors };
+  try {
+    var tabs = Array.prototype.slice.call(document.querySelectorAll("#mapp .ms-tab"));
+    out.tabs = tabs.map(function (b) { return b.getAttribute("data-ms-tab"); });
+    var infoBtn = document.querySelector('#mapp .ms-tab[data-ms-tab="info"]');
+    infoBtn.click();
+    var head = document.querySelector("#ms-info-head");
+    var term = document.querySelector("#ms-info-term");
+    setTimeout(function () {
+      try {
+        out.header = {
+          screen: Array.prototype.slice.call(
+            document.querySelectorAll("#mapp .ms-screen")).filter(shown)
+            .map(function (el) { return el.id; }),
+          headerSelected: document.querySelector('[data-ms-info-tab="header"]')
+            .getAttribute("aria-selected"),
+          termSelected: document.querySelector('[data-ms-info-tab="terminal"]')
+            .getAttribute("aria-selected"),
+          headShown: shown(head),
+          termShown: shown(term),
+          inHead: !!document.querySelector("#ms-info-head #run-progress"),
+          inTerm: !!document.querySelector("#ms-info-term #transcript"),
+          progressShown: shown(document.querySelector("#run-progress")),
+          subject: (document.querySelector("#rp-subject") || {}).textContent || "",
+          agent: (document.querySelector("#rp-agent") || {}).textContent || "",
+          status: (document.querySelector("#rp-status") || {}).textContent || "",
+          turn: (document.querySelector("#rp-turn") || {}).textContent || "",
+          turnShown: shown(document.querySelector("#rp-turn")),
+          timingShown: shown(document.querySelector("#rp-timing")),
+          api: (document.querySelector("#rp-api-label") || {}).textContent || "",
+          tooltime: (document.querySelector("#rp-tooltime-label") || {}).textContent || "",
+          emptyHidden: document.querySelector("#ms-info-empty").hidden,
+          transcript: (document.querySelector("#transcript") || {}).textContent || ""
+        };
+        document.querySelector('[data-ms-info-tab="terminal"]').click();
+        out.terminal = {
+          headerSelected: document.querySelector('[data-ms-info-tab="header"]')
+            .getAttribute("aria-selected"),
+          termSelected: document.querySelector('[data-ms-info-tab="terminal"]')
+            .getAttribute("aria-selected"),
+          headShown: shown(head),
+          termShown: shown(term),
+          transcriptShown: shown(document.querySelector("#transcript")),
+          transcript: (document.querySelector("#transcript") || {}).textContent || ""
+        };
+        Promise.resolve(window.msRefresh ? window.msRefresh(true) : null)
+          .then(function () {
+            try {
+              out.afterPoll = {
+                headerSelected: document.querySelector('[data-ms-info-tab="header"]')
+                  .getAttribute("aria-selected"),
+                termSelected: document.querySelector('[data-ms-info-tab="terminal"]')
+                  .getAttribute("aria-selected"),
+                headShown: shown(head),
+                termShown: shown(term),
+                tab: Array.prototype.slice.call(
+                  document.querySelectorAll('#mapp .ms-tab[aria-current="page"]'))
+                  .map(function (b) { return b.getAttribute("data-ms-tab"); })
+              };
+              document.querySelector('[data-ms-info-tab="header"]').click();
+              out.back = { headShown: shown(head), termShown: shown(term),
+                           progressShown: shown(document.querySelector("#run-progress")) };
+              var rp = document.querySelector("#run-progress");
+              out.dark = { theme: document.querySelector("#mapp").getAttribute("data-ms-theme"),
+                           bg: getComputedStyle(rp).backgroundColor,
+                           tabHeight: document.querySelector("#ms-info-tab-header").getBoundingClientRect().height };
+              document.querySelector("#ms-theme-btn").click();
+              out.light = { theme: document.querySelector("#mapp").getAttribute("data-ms-theme"),
+                            bg: getComputedStyle(rp).backgroundColor };
+              document.querySelector("#ms-panels-btn").click();
+              out.panels = {
+                open: document.body.classList.contains("mobile-tabs-open"),
+                progressInFollow: !!document.querySelector("#follow-dock #run-progress"),
+                transcriptInFollow: !!document.querySelector("#follow-dock #transcript")
+              };
+              document.querySelector("#mobile-drive-back").click();
+              out.closed = {
+                open: document.body.classList.contains("mobile-tabs-open"),
+                progressInHead: !!document.querySelector("#ms-info-head #run-progress"),
+                transcriptInTerm: !!document.querySelector("#ms-info-term #transcript")
+              };
+              out.overflow = Math.max(0, document.documentElement.scrollWidth -
+                                         window.innerWidth);
+              var appEl = document.querySelector("#mapp");
+              out.appOverflow = appEl ? Math.max(0, appEl.scrollWidth -
+                                                     appEl.clientWidth) : 0;
+            } catch (e) { errors.push(String(e && e.stack || e)); }
+            report(out);
+          });
+      } catch (e) { errors.push(String(e && e.stack || e)); report(out); }
+    }, 700);
+  } catch (e) { errors.push(String(e && e.stack || e)); report(out); }
+}, 900);
+"""
+
+PROBE_DESKTOP_FOLLOWING = HELPERS + r"""
+setTimeout(function () {
+  var out = { errors: errors };
+  try {
+    var app = document.querySelector("#mapp");
+    out.appHidden = !!app && app.hidden;
+    out.progressInMapp = !!document.querySelector("#mapp #run-progress");
+    out.transcriptInMapp = !!document.querySelector("#mapp #transcript");
+    out.progressInFollow = !!document.querySelector("#follow-dock #run-progress");
+    out.transcriptInFollow = !!document.querySelector("#transcript");
+    out.followShown = shown(document.querySelector("#follow-dock"));
+    out.tabs = Array.prototype.slice.call(
+      document.querySelectorAll("#mapp .ms-tab"))
+      .map(function (b) { return b.getAttribute("data-ms-tab"); });
+  } catch (e) { errors.push(String(e && e.stack || e)); }
+  report(out);
+}, 1200);
+"""
+
 PROBE_DEFAULT_PAYLOAD = HELPERS + r"""
 setTimeout(function () {
   var out = { errors: errors };
@@ -525,11 +744,11 @@ setTimeout(function () {
 # panel id, so w1 looks right; the other workspaces used to emit one pull chip
 # per repeat (2026-11-28 human report: duplicated chips on workspaces 2,3,4).
 DUP_ORDER = ["follow", "agents", "queue", "backlog", "active",
-             "inbox", "outbox", "artifacts", "prs", "projects", "metrics",
+             "inbox", "outbox", "artifacts", "prs", "metrics",
              "history", "logs", "active", "inbox"]
 DUP_BOXES = {
     "box1": ("w1", ["follow", "active", "inbox", "outbox", "logs"]),
-    "box2": ("w2", ["artifacts", "prs", "projects"]),
+    "box2": ("w2", ["artifacts", "prs"]),
     "box3": ("w3", ["queue", "backlog", "metrics"]),
     "box4": ("w4", ["agents", "history"]),
 }
@@ -863,12 +1082,12 @@ class RenderedSelectionTests(unittest.TestCase):
             self.assertEqual(report["selected"], "", size)
             self.assertEqual(report["bar"], "", size)
 
-    def test_mobile_drive_shell_lists_four_destinations(self):
+    def test_mobile_drive_shell_lists_five_destinations(self):
         report = run_page(PROBE_MOBILE, "600,900")
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
         self.assertTrue(report["appShown"])
-        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["tabs"], ["home", "queue", "info", "waiting", "send"])
         self.assertEqual(report["selected"], ["home"])
         self.assertEqual(report["screens"], ["ms-home"])
         self.assertTrue(report["headerHidden"],
@@ -882,15 +1101,89 @@ class RenderedSelectionTests(unittest.TestCase):
         self.assertEqual(report["overflow"], 0)
         self.assertLessEqual(report["appOverflow"], 1)
 
+    def test_mobile_info_shows_header_then_terminal_and_keeps_subtab(self):
+        for size in ("390,844", "600,900"):
+            with self.subTest(size=size):
+                report = run_page(PROBE_MOBILE_INFO, size, stub=INFO_FETCH_STUB)
+                self.assertEqual(report["errors"], [])
+                self.assertEqual(report["tabs"],
+                                 ["home", "queue", "info", "waiting", "send"])
+                header = report["header"]
+                self.assertEqual(header["screen"], ["ms-info"])
+                self.assertEqual(header["headerSelected"], "true")
+                self.assertEqual(header["termSelected"], "false")
+                self.assertTrue(header["headShown"])
+                self.assertFalse(header["termShown"])
+                # Both Following-panel nodes are reused inside the Info panes.
+                self.assertTrue(header["inHead"])
+                self.assertTrue(header["inTerm"])
+                self.assertTrue(header["progressShown"])
+                self.assertEqual(header["subject"], "Do <b>work</b>")
+                self.assertEqual(header["agent"], "agent ops")
+                self.assertEqual(header["status"], "running")
+                self.assertEqual(header["turn"], "2")
+                self.assertTrue(header["turnShown"])
+                self.assertTrue(header["timingShown"])
+                self.assertIn("api", header["api"])
+                self.assertIn("tools", header["tooltime"])
+                self.assertTrue(header["emptyHidden"])
+                self.assertIn("run <task>", header["transcript"])
+                self.assertIn("working on it", header["transcript"])
+                term = report["terminal"]
+                self.assertEqual(term["headerSelected"], "false")
+                self.assertEqual(term["termSelected"], "true")
+                self.assertFalse(term["headShown"])
+                self.assertTrue(term["termShown"])
+                self.assertTrue(term["transcriptShown"])
+                # A poll re-renders Home/Queue/Waiting but keeps the terminal sub-tab.
+                after = report["afterPoll"]
+                self.assertEqual(after["headerSelected"], "false")
+                self.assertEqual(after["termSelected"], "true")
+                self.assertFalse(after["headShown"])
+                self.assertTrue(after["termShown"])
+                self.assertEqual(after["tab"], ["info"])
+                self.assertTrue(report["back"]["headShown"])
+                self.assertFalse(report["back"]["termShown"])
+                self.assertTrue(report["back"]["progressShown"])
+                # Both themes repaint the reused header via the ms-* tokens,
+                # and the Info sub-tab keeps a 44px touch target.
+                self.assertEqual(report["dark"]["theme"], "dark")
+                self.assertEqual(report["light"]["theme"], "light")
+                self.assertNotEqual(report["dark"]["bg"], report["light"]["bg"])
+                self.assertGreaterEqual(report["dark"]["tabHeight"], 44)
+                # Panels drawer gets the Following panel's nodes back, and the
+                # Info view remounts them when the drawer closes.
+                self.assertTrue(report["panels"]["open"])
+                self.assertTrue(report["panels"]["progressInFollow"])
+                self.assertTrue(report["panels"]["transcriptInFollow"])
+                self.assertFalse(report["closed"]["open"])
+                self.assertTrue(report["closed"]["progressInHead"])
+                self.assertTrue(report["closed"]["transcriptInTerm"])
+                self.assertEqual(report["overflow"], 0)
+                self.assertLessEqual(report["appOverflow"], 1)
+
+    def test_desktop_following_panel_is_not_moved_into_info(self):
+        report = run_page(PROBE_DESKTOP_FOLLOWING, "1440,900")
+        self.assertEqual(report["errors"], [])
+        self.assertTrue(report["appHidden"])
+        self.assertFalse(report["progressInMapp"])
+        self.assertFalse(report["transcriptInMapp"])
+        self.assertTrue(report["progressInFollow"])
+        self.assertTrue(report["transcriptInFollow"])
+        self.assertTrue(report["followShown"])
+        self.assertEqual(report["tabs"],
+                         ["home", "queue", "info", "waiting", "send"])
+
 
 PANEL_IDS = ["follow", "agents", "queue", "backlog", "active",
-             "inbox", "outbox", "artifacts", "prs", "projects", "metrics",
-             "history", "logs", "notes", "providers", "tools", "project-services"]
+             "inbox", "outbox", "artifacts", "prs", "metrics",
+             "history", "logs", "notes", "providers", "tools", "project-services",
+             "routines"]
 
 # A chip paints for every panel that lives on another workspace and is boxed,
 # so these two payloads are the real selector sets: the everyday layout (eight
 # panels elsewhere) and the widest one (every panel elsewhere).
-TYPICAL_OFF = ["agents", "queue", "backlog", "artifacts", "prs", "projects",
+TYPICAL_OFF = ["agents", "queue", "backlog", "artifacts", "prs",
                "metrics", "history"]
 
 
@@ -1467,7 +1760,7 @@ class RenderedHeaderRowTests(unittest.TestCase):
                              "old header painted over the drive shell at " + size)
             self.assertTrue(report["appShown"], size)
             self.assertEqual(report["driveTabs"],
-                             ["home", "queue", "waiting", "send"], size)
+                             ["home", "queue", "info", "waiting", "send"], size)
             self.assertEqual(report["overflow"], 0, size)
             self.assertLessEqual(report["appOverflow"], 1, size)
 
@@ -1619,7 +1912,7 @@ class RenderedAddPanelMenuTests(unittest.TestCase):
             self.assertTrue(report["chip"], size)
             self.assertTrue(report["dropped"], size)
             self.assertTrue(report["chipDraggable"], size)
-            self.assertIn("Send work", report["chipTitle"], size)
+            self.assertIn("Interact", report["chipTitle"], size)
             self.assertEqual(report["columns"], 4, size)
             geom = report["geometry"]
             self.assertGreaterEqual(geom["chipLeft"], geom["menuLeft"], size)
@@ -1664,7 +1957,7 @@ class RenderedAddPanelMenuTests(unittest.TestCase):
                          "the old swipe strip painted under the drive shell")
         self.assertTrue(report["app"], "the drive-first shell is not painted")
         self.assertEqual(report["driveTabs"],
-                         ["home", "queue", "waiting", "send"])
+                         ["home", "queue", "info", "waiting", "send"])
         self.assertEqual(report["overflow"], 0)
         self.assertLessEqual(report["appOverflow"], 1)
 
@@ -1800,7 +2093,7 @@ class RenderedLogsEmptySourcesTests(unittest.TestCase):
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
         self.assertTrue(report["appShown"])
-        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["tabs"], ["home", "queue", "info", "waiting", "send"])
         self.assertTrue(report["logsHidden"])
         self.assertEqual(report["overflow"], 0)
         self.assertLessEqual(report["appOverflow"], 1)
@@ -1885,7 +2178,7 @@ class RenderedLogsForeignSourceTests(unittest.TestCase):
         self.assertEqual(report["errors"], [])
         self.assertTrue(report["mobile"])
         self.assertTrue(report["appShown"])
-        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["tabs"], ["home", "queue", "info", "waiting", "send"])
         self.assertTrue(report["logsHidden"])
         self.assertEqual(report["overflow"], 0)
         self.assertLessEqual(report["appOverflow"], 1)

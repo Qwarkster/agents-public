@@ -88,6 +88,53 @@ class CatalogTests(unittest.TestCase):
             tools.load_recipes("/nonexistent/tool_recipes.json")
 
 
+class CheatSheetTests(unittest.TestCase):
+    def test_cheat_sheet_recipes_are_catalogued(self) -> None:
+        recipes = tools.load_recipes()
+        ids = {recipe["id"] for recipe in recipes}
+        for rid in (
+            "finish",
+            "backlog-add",
+            "outbox-send",
+            "worktree-private",
+            "artifact-add",
+            "artifact-deliver",
+        ):
+            self.assertIn(rid, ids)
+        commands = tools.cheat_sheet(recipes)
+        by_id = {recipe["id"]: recipe for recipe in recipes}
+        self.assertLessEqual(len(commands), 10)
+        self.assertEqual(
+            commands,
+            [by_id[rid]["command"] for rid in tools.CHEAT_SHEET_RECIPE_IDS],
+        )
+
+    def test_every_cheat_sheet_command_exists_in_cli_ref(self) -> None:
+        commands = tools.cheat_sheet(tools.load_recipes())
+        self.assertTrue(commands)
+        ref = (
+            Path(__file__).resolve().parents[2] / "docs" / "cli-ref.md"
+        ).read_text(encoding="utf-8")
+        rows = {}
+        for line in ref.splitlines():
+            if line.startswith("| `"):
+                cells = [cell.strip() for cell in line.split("|")]
+                if len(cells) >= 3 and cells[1].startswith("`"):
+                    rows[cells[1].strip("`")] = line
+        for command in commands:
+            self.assertTrue(command.startswith("./agentsctl "), command)
+            parts = command.split()
+            verb = parts[1]
+            self.assertIn(verb, rows, f"cli-ref has no {verb} row for {command}")
+            if len(parts) > 2 and not parts[2].startswith("-"):
+                sub = parts[2]
+                self.assertIn(
+                    f"`{sub}`",
+                    rows[verb],
+                    f"cli-ref missing {verb} {sub} for {command}",
+                )
+
+
 class LintTests(unittest.TestCase):
     def test_flags_scriptlet_where_a_recipe_exists(self) -> None:
         findings = tools.lint_text(

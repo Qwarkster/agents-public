@@ -44,14 +44,33 @@ class WebOutboxTests(unittest.TestCase):
         self.conn.close()
         self._tmp.cleanup()
 
-    def add(self, item_id: str, *, kind: str, status: str, created_at: str, subject: str = "") -> None:
+    def add(
+        self,
+        item_id: str,
+        *,
+        kind: str,
+        status: str,
+        created_at: str,
+        subject: str = "",
+        body: str = "body",
+        transport: str = "email",
+    ) -> None:
         self.conn.execute(
             "INSERT INTO outbox("
             "id, kind, agent, sender, recipients, subject, body, message_id, status,"
-            " attempts, created_at, agent_message_id"
-            ") VALUES (?, ?, 'alpha', 'a@agents.local', 'human@example.com', ?, 'body', ?, ?,"
-            " 0, ?, 'msg_1')",
-            (item_id, kind, subject or item_id, f"<{item_id}@agents.local>", status, created_at),
+            " attempts, created_at, agent_message_id, transport"
+            ") VALUES (?, ?, 'alpha', 'a@agents.local', 'human@example.com', ?, ?, ?, ?,"
+            " 0, ?, 'msg_1', ?)",
+            (
+                item_id,
+                kind,
+                subject or item_id,
+                body,
+                f"<{item_id}@agents.local>",
+                status,
+                created_at,
+                transport,
+            ),
         )
         self.conn.commit()
 
@@ -108,6 +127,94 @@ class WebOutboxTests(unittest.TestCase):
     def test_route_is_read_only(self) -> None:
         self.serve_url = self.serve()
         request = Request(f"{self.serve_url}/api/outbox", data=b"{}", method="POST")
+        with self.assertRaises(HTTPError) as ctx:
+            self._opener.open(request, timeout=5)
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_detail_returns_full_body_and_identifiers(self) -> None:
+        self.add(
+            "out_1",
+            kind="ack",
+            status="sent",
+            created_at="2026-11-22T10:00:00Z",
+            subject="ack subject",
+            body="full outbox body",
+        )
+        base = self.serve()
+        payload = self.get(f"{base}/api/outbox/out_1")
+        item = payload["item"]
+        self.assertEqual(
+            set(item),
+            {
+                "id",
+                "kind",
+                "agent",
+                "sender",
+                "recipients",
+                "subject",
+                "body",
+                "status",
+                "created_at",
+                "sent_at",
+                "agent_message_id",
+                "message_id",
+                "root_id",
+                "error",
+                "attempts",
+                "attachments",
+            },
+        )
+        self.assertEqual(item["id"], "out_1")
+        self.assertEqual(item["body"], "full outbox body")
+        self.assertEqual(item["agent"], "alpha")
+        self.assertEqual(item["sender"], "a@agents.local")
+        self.assertEqual(item["recipients"], ["human@example.com"])
+        self.assertEqual(item["message_id"], "<out_1@agents.local>")
+        self.assertEqual(item["agent_message_id"], "msg_1")
+        self.assertEqual(item["status"], "sent")
+        self.assertEqual(item["attempts"], 0)
+        self.assertEqual(item["attachments"], [])
+
+    def test_detail_includes_non_email_transport(self) -> None:
+        self.add(
+            "out_1",
+            kind="ack",
+            status="queued",
+            created_at="2026-11-22T10:00:00Z",
+            transport="web",
+        )
+        item = self.get(f"{self.serve()}/api/outbox/out_1")["item"]
+        self.assertEqual(item["transport"], "web")
+
+    def test_detail_unknown_id_returns_404(self) -> None:
+        base = self.serve()
+        with self.assertRaises(HTTPError) as ctx:
+            self.get(f"{base}/api/outbox/out_missing")
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertEqual(json.load(ctx.exception), {"error": "not found"})
+
+    def test_detail_malformed_id_is_not_500(self) -> None:
+        base = self.serve()
+        with self.assertRaises(HTTPError) as ctx:
+            self.get(f"{base}/api/outbox/%27%20OR%201=1")
+        self.assertEqual(ctx.exception.code, 404)
+        with self.assertRaises(HTTPError) as ctx:
+            self.get(f"{base}/api/outbox/")
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_detail_token_auth_matches_outbox(self) -> None:
+        self.add("out_1", kind="ack", status="sent", created_at="2026-11-22T10:00:00Z")
+        base = self.serve(token="s3cret", lan=True)
+        with self.assertRaises(HTTPError) as denied:
+            self.get(f"{base}/api/outbox/out_1")
+        self.assertEqual(denied.exception.code, 401)
+        payload = self.get(f"{base}/api/outbox/out_1", token="s3cret")
+        self.assertEqual(payload["item"]["id"], "out_1")
+
+    def test_detail_route_is_read_only(self) -> None:
+        self.add("out_1", kind="ack", status="sent", created_at="2026-11-22T10:00:00Z")
+        base = self.serve()
+        request = Request(f"{base}/api/outbox/out_1", data=b"{}", method="POST")
         with self.assertRaises(HTTPError) as ctx:
             self._opener.open(request, timeout=5)
         self.assertEqual(ctx.exception.code, 404)

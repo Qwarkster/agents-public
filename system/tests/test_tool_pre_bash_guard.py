@@ -45,6 +45,7 @@ class BashReadGuardTests(unittest.TestCase):
             "cwd": str(self.org_root),
         }
         env = dict(os.environ, AGENTS_ORG_ROOT=str(self.org_root))
+        env.pop("AGENTS_EXPANSION_PROFILE", None)
         if config is not None:
             env["AGENTS_ORG_CONFIG"] = config
         proc = subprocess.run(

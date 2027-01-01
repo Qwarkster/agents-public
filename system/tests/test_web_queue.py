@@ -185,9 +185,11 @@ class WebQueueTests(unittest.TestCase):
                     "state",
                     "limit",
                     "running",
+                    "paused",
                     "queued",
                     "needs_input",
                     "user_review",
+                    "user_answer",
                     "dead",
                     "items",
                 },
@@ -283,6 +285,36 @@ class WebQueueTests(unittest.TestCase):
         listed = {item["id"] for item in agent["items"]}
         self.assertNotIn(delivered, listed)
         self.assertEqual(len(listed), 4)
+
+    def test_route_exposes_status_counts_for_header_chips(self) -> None:
+        # The page-header strip sums these per-agent counts into queued,
+        # running, review (user_review), needs-input and dead chips; all three
+        # attention states must ride the /api/queue contract, not just DB rows.
+        queued = self.enqueue("alpha", "headline queue")
+        review = self.enqueue("alpha", "review report")
+        needs = self.enqueue("beta", "answer needed")
+        dead = self.enqueue("beta", "dead one")
+        for message_id, state in (
+            (queued, "queued"),
+            (review, "user_review"),
+            (needs, "needs_input"),
+            (dead, "dead"),
+        ):
+            self.conn.execute("UPDATE messages SET state = ? WHERE id = ?", (state, message_id))
+        with self.get(f"{self.serve()}/api/queue") as response:
+            self.assertEqual(response.status, 200)
+            agents = self.by_name(json.load(response))
+        counts = ("queued", "running", "user_review", "needs_input", "dead")
+        self.assertEqual({key: agents["alpha"][key] for key in counts},
+                         {"queued": 1, "running": 0, "user_review": 1,
+                          "needs_input": 0, "dead": 0})
+        self.assertEqual({key: agents["beta"][key] for key in counts},
+                         {"queued": 0, "running": 0, "user_review": 0,
+                          "needs_input": 1, "dead": 1})
+        self.assertEqual({item["state"] for item in agents["alpha"]["items"]},
+                         {"queued", "user_review"})
+        self.assertEqual({item["state"] for item in agents["beta"]["items"]},
+                         {"needs_input", "dead"})
 
     def test_limit_is_per_agent_not_global(self) -> None:
         for index in range(3):

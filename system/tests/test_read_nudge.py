@@ -16,19 +16,19 @@ from agentsctl import db, read_nudge, runner  # noqa: E402
 from agentsctl.config import Settings  # noqa: E402
 
 
-def start(call_id: str, command: str, tool: str = "bash") -> dict:
+def start(call_id: str, command: str, tool: str = "bash", turn=None) -> dict:
     arguments = {"command": command} if tool == "bash" else {"path": command}
-    return {
-        "type": "tool.execution_start",
-        "data": {"toolCallId": call_id, "toolName": tool, "arguments": arguments},
-    }
+    data = {"toolCallId": call_id, "toolName": tool, "arguments": arguments}
+    if turn is not None:
+        data["turnId"] = str(turn)
+    return {"type": "tool.execution_start", "data": data}
 
 
-def complete(call_id: str) -> dict:
-    return {
-        "type": "tool.execution_complete",
-        "data": {"toolCallId": call_id, "success": True},
-    }
+def complete(call_id: str, turn=None) -> dict:
+    data = {"toolCallId": call_id, "success": True}
+    if turn is not None:
+        data["turnId"] = str(turn)
+    return {"type": "tool.execution_complete", "data": data}
 
 
 class ReadCommandTests(unittest.TestCase):
@@ -65,13 +65,13 @@ class ReadCommandTests(unittest.TestCase):
 
 
 class ReadNudgeTests(unittest.TestCase):
-    def _replay(self, nudge, calls):
+    def _replay(self, nudge, calls, *, turn=None):
         pending: dict[str, bool] = {}
         hints = []
         for index, (tool, command) in enumerate(calls):
             call_id = f"call_{index}"
-            nudge.observe_start(start(call_id, command, tool), {}, pending)
-            hint = nudge.observe_complete(complete(call_id), {}, pending)
+            nudge.observe_start(start(call_id, command, tool, turn), {}, pending)
+            hint = nudge.observe_complete(complete(call_id, turn), {}, pending)
             if hint:
                 hints.append(hint)
         return hints
@@ -137,6 +137,44 @@ class ReadNudgeTests(unittest.TestCase):
             pending,
         )
         self.assertEqual(nudge.consecutive, 1)
+
+    def test_hint_repeats_after_turn_cooldown_up_to_max_hints(self) -> None:
+        nudge = read_nudge.ReadNudge(max_hints=3, cooldown_turns=1)
+        pending: dict[str, bool] = {}
+        hints = []
+        # Three clusters in consecutive turns: each pair of reads re-emits one hint.
+        for turn in range(1, 5):
+            for index, command in enumerate(
+                ("sed -n 1p f.py", "grep -n x f.py")
+            ):
+                call_id = f"t{turn}_{index}"
+                nudge.observe_start(start(call_id, command, turn=turn), {}, pending)
+                hint = nudge.observe_complete(complete(call_id, turn=turn), {}, pending)
+                if hint:
+                    hints.append((turn, hint))
+        self.assertEqual([turn for turn, _ in hints], [1, 2, 3])
+        self.assertEqual(hints[0][1], read_nudge.NUDGE)
+        self.assertEqual(nudge.hints, 3)
+        self.assertIn("grep", read_nudge.NUDGE)
+        self.assertIn("view_range", read_nudge.NUDGE)
+
+    def test_no_hint_storm_within_one_turn(self) -> None:
+        nudge = read_nudge.ReadNudge(max_hints=3, cooldown_turns=1)
+        pending: dict[str, bool] = {}
+        hints = []
+        for index, command in enumerate(
+            (
+                "sed -n 1p a.py", "grep -n x a.py", "sed -n 2p b.py",
+                "grep -n y b.py", "cat c.py", "head -5 d.py",
+            )
+        ):
+            call_id = f"t1_{index}"
+            nudge.observe_start(start(call_id, command, turn=1), {}, pending)
+            hint = nudge.observe_complete(complete(call_id, turn=1), {}, pending)
+            if hint:
+                hints.append(hint)
+        self.assertEqual(hints, [read_nudge.NUDGE])
+        self.assertEqual(nudge.hints, 1)
 
 
 class ReadNudgeWiringTests(unittest.TestCase):

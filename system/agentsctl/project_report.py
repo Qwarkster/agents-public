@@ -16,7 +16,7 @@ import sqlite3
 from pathlib import Path
 from typing import Callable
 
-from . import docs as project_docs, metrics, prompts
+from . import docs as project_docs, metrics_shared, metrics_router, prompt_blocks
 from .config import ConfigError, Org, ProjectConfig, Settings
 
 # The brief is "under 2000 bytes"; the formatter keeps the rendered text
@@ -124,7 +124,7 @@ def _notes_index(root: Path | None) -> Path | None:
     try:
         if not notes.is_dir():
             return None
-        index = prompts._notes_index_file(notes)
+        index = prompt_blocks._notes_index_file(notes)
     except OSError:
         return None
     if index is None:
@@ -249,8 +249,8 @@ def build_brief(
     basis = str(root) if root is not None else (project.repo or project.slug)
     notes_path = _notes_index(root)
 
-    metrics.configure_peak_window(getattr(org, "peak_window", None))
-    snapshot = metrics.snapshot(
+    metrics_shared.configure_peak_window(getattr(org, "peak_window", None))
+    snapshot = metrics_router.snapshot(
         conn, days=days, home=settings.home, project=selected
     )
     cost = snapshot.get("cost") or {}

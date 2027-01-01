@@ -58,6 +58,10 @@ const state = { overview: null, outboxAcks: [], messageId: null, runId: null, la
                 // Send work's project list: GET /api/projects rows, read once
                 // when the composer initialises. Empty until that read lands.
                 sendProjects: [],
+                // Messages attached from History to the Send-work composer as
+                // context, in click order: [{id, subject}]. Cleared only after
+                // a successful POST /api/messages.
+                sendRefs: [],
                 // Project services: one read of /api/projects/services and a
                 // fixed-action queue. Nothing here ever holds a shell command
                 // or a secret: the contract returns none.
@@ -65,8 +69,9 @@ const state = { overview: null, outboxAcks: [], messageId: null, runId: null, la
                                    busy: {}, confirm: {}, results: {},
                                    actionError: {} },
                 // Independent on/off status toggles.
-                statuses: { queued: true, running: true, done: true, needs_input: true,
-                            user_review: true, failed: true },
+                statuses: { queued: true, running: true, done: false, needs_input: true,
+                            user_review: true, user_answer: true, failed: false,
+                            restarted: false },
                 // Rows read from /api/messages for a narrowed status filter,
                 // plus their all-history match total for the cap note. The
                 // all-on view keeps reading overview.messages.
@@ -100,7 +105,6 @@ const state = { overview: null, outboxAcks: [], messageId: null, runId: null, la
                            projects: null, loading: false, error: "", sig: "",
                            pending: null, timing: {} } };
 const SELECTION_KEY = "agents.selection.v1";
-
 // --8<-- history:pure
 // History is browsed server-side: the panel sends the filters, the server
 // searches all completed history, orders by completion time with the id as a
@@ -119,7 +123,6 @@ const HISTORY_PREFS_KEY = "agents.history.v1";
 const HISTORY_MAX_Q = 200;
 const HISTORY_MAX_AGENT = 64;
 const HISTORY_MAX_PROJECT = 64;
-
 function defaultHistoryPrefs() {
   return { q: "", range: "all", from: "", to: "", agent: "", project: "" };
 }
@@ -209,6 +212,16 @@ function historyItems(messages, cap) {
 function historyWhen(m) {
   return String((m && (m.completed_at || m.updated_at || m.created_at)) || "");
 }
+// Finish clock for the collapsed row: 24h hh:mm in the reader's local zone,
+// from the same timestamp historyWhen() picks. Invalid stamps return "" so
+// the row omits the clock instead of faking a time.
+function historyClockText(m) {
+  const at = Date.parse(historyWhen(m));
+  if (!Number.isFinite(at)) return "";
+  const d = new Date(at);
+  return String(d.getHours()).padStart(2, "0") + ":" +
+    String(d.getMinutes()).padStart(2, "0");
+}
 // Pages are appended in server order and an id already shown is never repeated.
 function historyMerge(shown, incoming, cap) {
   const seen = new Set();
@@ -246,7 +259,7 @@ function historyId(m) {
   return String((m && m.id) || "").trim();
 }
 // Ops resolves the newest run for each message row; an older payload has no
-// run_id, so the row simply renders no run link.
+// run_id, so the row simply has no run timing to resolve.
 function historyRunId(m) {
   return String((m && m.run_id) || "").trim();
 }
@@ -303,6 +316,68 @@ function historyDurationText(seconds) {
   if (seconds == null || !Number.isFinite(Number(seconds))) return "";
   return formatDuration(Number(seconds));
 }
+// Total turns and tokens for a History item come from the same per-message
+// read that resolves run timing. A resumed run already carries its turn seed,
+// so turns are the largest run count rather than their sum; token spend adds
+// up across every run of the item.
+function historyStatNumber(value) {
+  if (value == null || value === "" || typeof value === "boolean") return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n);
+}
+function historyRunTurns(run) {
+  if (!run || typeof run !== "object") return 0;
+  const tokens = run.tokens && typeof run.tokens === "object" ? run.tokens : null;
+  return Math.max(historyStatNumber(run.turns), tokens ? historyStatNumber(tokens.turns) : 0);
+}
+function historyModelTokens(models) {
+  if (!models || typeof models !== "object") return 0;
+  let total = 0;
+  Object.keys(models).forEach((name) => {
+    const item = models[name];
+    if (!item || typeof item !== "object") return;
+    const usage = item.usage && typeof item.usage === "object" ? item.usage : null;
+    if (!usage) return;
+    total += historyStatNumber(usage.inputTokens) + historyStatNumber(usage.outputTokens) +
+      historyStatNumber(usage.reasoningTokens);
+  });
+  return total;
+}
+function historyRunTokens(run) {
+  if (!run || typeof run !== "object") return 0;
+  const usage = run.usage && typeof run.usage === "object" ? run.usage : null;
+  const tokens = run.tokens && typeof run.tokens === "object" ? run.tokens : null;
+  const direct = usage ? historyStatNumber(usage.running_total) : 0;
+  if (direct) return direct;
+  const top = tokens
+    ? historyStatNumber(tokens.inputTokens) + historyStatNumber(tokens.outputTokens) +
+      historyStatNumber(tokens.reasoningTokens)
+    : 0;
+  if (top) return top;
+  return historyModelTokens(usage && usage.modelMetrics) ||
+    historyModelTokens(tokens && tokens.models);
+}
+function historyMessageStats(m) {
+  const runs = Array.isArray(m && m.runs)
+    ? m.runs.filter((run) => run && typeof run === "object") : [];
+  let turns = 0, tokens = 0;
+  runs.forEach((run) => {
+    turns = Math.max(turns, historyRunTurns(run));
+    tokens += historyRunTokens(run);
+  });
+  return { turns: turns || null, tokens: tokens || null };
+}
+function historyTurnsText(turns) {
+  const n = historyStatNumber(turns);
+  if (!n) return "";
+  return n + (n === 1 ? " turn" : " turns");
+}
+function historyTokensText(tokens) {
+  const n = historyStatNumber(tokens);
+  if (!n) return "";
+  return formatTokens(n) + " tokens";
+}
 // A project is a slug, so a comparison trims and ignores case. The server
 // narrows the rows now; the helper stays as the client-side guard so a row that
 // slips through a mismatched response still cannot show under another project.
@@ -348,22 +423,27 @@ function historyProjectOptions(facet, rows) {
   return names;
 }
 // --8<-- end history:pure
-
 // --8<-- inbox-status:pure
 // Status is the only filter axis; toggles are independent of each other.
-// "running" absorbs claimed, "failed" absorbs dead/cancelled so every state
-// the inbox can show stays reachable.
+// "running" absorbs claimed, "failed" absorbs dead/cancelled, and restarted
+// is its own toggle so every state the inbox can show stays reachable.
 const STATUS_FILTERS = [["queued", "Queued"], ["running", "Running"], ["done", "Done"],
-                        ["user_review", "Review"], ["needs_input", "Needs input"],
-                        ["failed", "Failed"]];
-const STATUS_STATES = { queued: ["queued"], running: ["claimed", "running"], done: ["done"],
+                        ["user_review", "Review"], ["user_answer", "Answer"],
+                        ["needs_input", "Needs input"],
+                        ["failed", "Failed"], ["restarted", "Restarted"]];
+const STATUS_STATES = { queued: ["queued"], running: ["claimed", "running", "paused"], done: ["done"],
                         // Terminal, not completed: its own toggle so the Done
                         // view never has to include review rows.
                         user_review: ["user_review"],
+                        // Dedicated answers wait to be read, then close to done.
+                        user_answer: ["user_answer"],
                         needs_input: ["needs_input"],
-                        failed: ["failed", "dead", "cancelled"] };
-const STATUS_DEFAULTS = { queued: true, running: true, done: true, needs_input: true,
-                          user_review: true, failed: true };
+                        failed: ["failed", "dead", "cancelled"],
+                        restarted: ["restarted"] };
+// The inbox is the active-work surface: completed/failed/restarted work stays
+// in History until the reader explicitly turns those chips on.
+const STATUS_DEFAULTS = { queued: true, running: true, done: false, needs_input: true,
+                          user_review: true, user_answer: true, failed: false, restarted: false };
 // Chip visibility is a client preference, so it survives a reload without a
 // server round trip. Only visible filters are stored; a filter missing from
 // older payloads (or added later) starts visible.
@@ -382,6 +462,10 @@ function anyStatusOn(statuses) {
 function allStatusOn(statuses) {
   return STATUS_FILTERS.every(([key]) => statusOn(statuses, key));
 }
+function statusesAtDefault(statuses) {
+  return STATUS_FILTERS.every(([key]) =>
+    statusOn(statuses, key) === Boolean(STATUS_DEFAULTS[key]));
+}
 function defaultStatuses() {
   return Object.assign({}, STATUS_DEFAULTS);
 }
@@ -391,7 +475,9 @@ function defaultStatuses() {
 function normalizeStatuses(raw) {
   const saved = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const out = defaultStatuses();
-  STATUS_FILTERS.forEach(([key]) => { out[key] = saved[key] !== false; });
+  STATUS_FILTERS.forEach(([key]) => {
+    if (Object.prototype.hasOwnProperty.call(saved, key)) out[key] = saved[key] !== false;
+  });
   return out;
 }
 function loadStatusFilters() {
@@ -411,7 +497,6 @@ function messagePassesFilters(m, statuses) {
   return key ? statusOn(statuses, key) : true;
 }
 // --8<-- end inbox-status:pure
-
 // --8<-- inbox-category:pure
 // Category visibility is the second inbox filter axis and composes with the
 // status chips with AND: a row shows only when both agree. The taxonomy is
@@ -461,81 +546,11 @@ function messagePassesCategory(m, categories) {
   return categoryOn(categories, m.category);
 }
 // --8<-- end inbox-category:pure
-
-// --8<-- inbox-slice:pure
-// /api/overview only carries the newest 150 messages, so it is the right source
-// for the all-on inbox and the wrong one for a narrowed status filter: the chip
-// total comes from an all-history GROUP BY, while the rows would come from that
-// 150-row slice (Queued 13 but 4 rows). The read-only /api/messages route
-// already takes state=, category= and limit=, so a narrowed filter reads its
-// own set and the two agree.
-function inboxStatusesNarrowed(statuses) {
-  return anyStatusOn(statuses) && !allStatusOn(statuses);
-}
-function inboxFetchStates(statuses) {
-  const out = [];
-  STATUS_FILTERS.forEach(([key]) => {
-    if (!statusOn(statuses, key)) return;
-    STATUS_STATES[key].forEach((state) => {
-      if (!out.includes(state)) out.push(state);
-    });
-  });
-  return out;
-}
-// SQL `category IN (...)` cannot match a NULL category, which the client reads
-// as "other". Send the category param only while "other" is hidden (those rows
-// are hidden anyway) and keep the client filter authoritative otherwise, so a
-// narrowed status filter never drops NULL-category rows from view.
-function inboxFetchCategories(categories) {
-  if (categoryOn(categories, "other")) return [];
-  return INBOX_CATS.filter((key) => categoryOn(categories, key));
-}
-function inboxQuery(statuses, categories, cap) {
-  if (!inboxStatusesNarrowed(statuses)) return "";
-  const parts = [];
-  const states = inboxFetchStates(statuses);
-  if (states.length) parts.push("state=" + encodeURIComponent(states.join(",")));
-  const cats = inboxFetchCategories(categories);
-  if (cats.length) parts.push("category=" + encodeURIComponent(cats.join(",")));
-  parts.push("limit=" + String(Math.max(1, Number(cap) || INBOX_CAP)));
-  return "/api/messages?" + parts.join("&");
-}
-// The list source: the overview slice for the all-on view, the fetched set for
-// a narrowed one. Keeping this in one helper is what makes the two paths
-// testable without a DOM.
-function inboxSource(overviewMessages, statuses, fetched) {
-  if (inboxStatusesNarrowed(statuses)) {
-    return Array.isArray(fetched) ? fetched : [];
-  }
-  return Array.isArray(overviewMessages) ? overviewMessages : [];
-}
-// How many rows match the active status and category filters: the same
-// all-history GROUP BY that feeds the chips, summed over the visible axes.
-function inboxMatchTotal(categories, statuses, catFilters) {
-  return (Array.isArray(categories) ? categories : []).reduce((total, row) => {
-    const key = statusKey(row && row.state);
-    if (!key || !statusOn(statuses, key)) return total;
-    if (!categoryOn(catFilters, row.category)) return total;
-    return total + (Number(row.n) || 0);
-  }, 0);
-}
-// The cap is never silent: a narrowed filter that matched more rows than it
-// can show says so instead of looking complete.
-function inboxSliceNote(inbox, shown) {
-  if (!inbox || !inbox.rows) return "";
-  if (inbox.error && !inbox.rows.length) return "could not load matching messages";
-  if (inbox.total > shown) return "showing " + shown + " of " + inbox.total + " matching";
-  if (inbox.error) return "could not refresh — showing the last loaded list";
-  return "";
-}
-// --8<-- end inbox-slice:pure
-
 // Applied before the first /api/overview render, so the saved chips paint
 // directly instead of flashing the defaults first, and hidden rows never
 // flash before being filtered out.
 state.statuses = loadStatusFilters();
 state.categories = loadCategoryFilters();
-
 function headers(extra) {
   return Object.assign({}, TOKEN ? { "X-Agents-Token": TOKEN } : {}, extra || {});
 }
@@ -580,7 +595,6 @@ const num = (value, floor) => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.max(floor, n) : floor;
 };
-
 // ---- left column workspace dock -----------------------------------------
 // The columns layout is the only layout. Four named workspaces each own a
 // panel set; the active workspace, order and per-workspace hidden map persist
@@ -588,8 +602,8 @@ const num = (value, floor) => {
 // home, a hide control and its own hidden flag. The following/detail panel is
 // still constant chrome, so it is not a workspace member.
 const PANELS = ["follow", "agents", "queue", "backlog", "active", "inbox",
-                "outbox", "artifacts", "prs", "projects", "metrics", "history",
-                "logs", "notes", "providers", "tools", "project-services"];
+                "outbox", "artifacts", "prs", "metrics", "history",
+                "logs", "notes", "providers", "tools", "project-services", "routines"];
 // Logs is a normal dock section, but no workspace opts into it by default: a
 // browser that has never shown the logs panel keeps it in the Add Panel menu
 // until the human brings it in.
@@ -658,6 +672,7 @@ const dock = { workspace: "w1", order: PANELS.slice(),
                // is introduced hidden like Logs, so a fresh browser keeps it in
                // the Add Panel menu until a human adds it.
                toolsSeen: false,
+               routinesSeen: false, // same opt-in gate for the Routines panel
                // selected is the panel id the header selectors last chose in
                // this page. It is an id, never a slot, and it is an activation
                // cue only: no chip stays marked and it is not persisted, so a
@@ -684,7 +699,6 @@ const dock = { workspace: "w1", order: PANELS.slice(),
                // so a container can sit between or past plain panels.
                boxes: [], boxPlacement: {}, boxParent: {}, boxWidth: {},
                boxTitle: {}, boxAt: {} };
-
 // --8<-- metrics:pure
 // The metrics panel reads GET /api/metrics. Every field is optional: an older
 // payload, a window with no runs, or a future ops-side "by task" block all map
@@ -905,6 +919,7 @@ function metricsCost(raw) {
 // would fail.
 const LOW_POWER_ENDPOINT = "/api/low-power";
 let lowPowerPending = false;
+let lowPowerLoaded = false;
 function lowPowerInt(value) {
   const n = Number(value);
   return Number.isFinite(n) ? Math.floor(n) : null;
@@ -934,7 +949,7 @@ function lowPowerModel(payload) {
 function lowPowerNote(model) {
   if (!model || !model.supported) return "";
   if (model.enabled === false) return "disabled by configuration";
-  const text = model.agents + " of " + model.maxAgents + " agents active";
+  const text = model.agents + " of " + model.maxAgents;
   return model.agents === 0 ? text + " · off" : text;
 }
 function renderLowPower(model) {
@@ -995,14 +1010,21 @@ function wireLowPower() {
     setLowPowerAgents(slider.value);
   });
 }
+// The slider needs one small block, not the full metrics snapshot: GET
+// /api/low-power returns the same low_power object the metrics payload embeds
+// under cost.low_power (and {} when the feature is off).
 async function loadLowPower() {
+  lowPowerLoaded = true;
   let raw = null;
   try {
-    raw = await api("/api/metrics?days=1");
+    raw = await api("/api/low-power");
   } catch (err) {
     raw = null;
   }
   renderLowPower(lowPowerModel(raw));
+}
+function ensureLowPowerLoaded() {
+  if (!lowPowerLoaded) loadLowPower();
 }
 function metricsViewModel(raw) {
   const data = raw && typeof raw === "object" ? raw : {};
@@ -1026,6 +1048,7 @@ function metricsViewModel(raw) {
     cost: metricsCost(data.cost),
     tasksTotal: Math.max(tasks.length, metricsNumber(data.tasks_total)),
     byStatus, failures, daily, series, chart, segments, agents, models, projects, tasks,
+    warming: Boolean(data.warming),
     empty: !chart.length && !segments && !agents.length && !models.length &&
            !projects.length && !tasks.length && !tokens.total,
   };
@@ -1371,7 +1394,6 @@ function renderMetricsSegments(model) {
 }
 // --8<-- end prompt-segments:pure
 // --8<-- end metrics:pure
-
 // --8<-- dock-state:pure
 // Workspaces are positional: 1, 2, 3, 4. There is no category and no fixed
 // panel set, so any panel may live in any workspace. `placement` maps every
@@ -1385,18 +1407,18 @@ const WORKSPACES = ["w1", "w2", "w3", "w4"];
 const DEFAULT_PLACEMENT = {
   follow: "w1",
   agents: "w4", queue: "w3", backlog: "w3", active: "w1", inbox: "w1",
-  outbox: "w1", artifacts: "w2", prs: "w2", projects: "w2", metrics: "w3",
+  outbox: "w1", artifacts: "w2", prs: "w2", metrics: "w3",
   history: "w4",
   logs: "w1", notes: "w1", compose: "w1", providers: "w3",
   "project-services": "w3",
-  "tools": "w4",
+  "tools": "w4", routines: "w3",
 };
 // Pre-2026-11-22 payloads stored these overlapping category sets. Migration
 // keeps the first workspace (1..4) that listed a panel, so the result is a
 // partition and no panel is duplicated or lost.
 const LEGACY_WORKSPACE_PANELS = {
   w1: ["inbox", "active"],
-  w2: ["projects", "artifacts", "inbox"],
+  w2: ["artifacts", "inbox"],
   w3: ["metrics", "queue", "backlog", "active"],
   w4: ["history", "agents", "active"],
 };
@@ -1476,7 +1498,6 @@ function composeWidthCss(value) {
   const width = composeWidthValue(value);
   return width === "flex" ? "flex" : width + "%";
 }
-
 // ---- following panel: human-friendly live run activity -------------------
 // Tool calls are rendered as plain-language action rows (start + matching
 // completion on the same row) with full arguments/output behind an explicit
@@ -1487,11 +1508,9 @@ function composeWidthCss(value) {
 const FOLLOW_SUMMARY_MAX = 120;
 const FOLLOW_COMMAND_MAX = 96;
 const FOLLOW_TEST_COMMAND_RE = /(?:^|[\s;&|])(?:pytest|py\.test|(?:python\d*|py)\s+-m\s+(?:unittest|pytest)|npm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|npx\s+(?:jest|vitest|mocha)|jest|vitest|mocha|cargo\s+test|go\s+test|dotnet\s+test|mvn\s+test|gradle\s+test|rspec|phpunit|bats|\.\/[^\s]*test[^\s]*)\b/i;
-
 function followCollapseSpace(value) {
   return String(value == null ? "" : value).replace(/\s+/g, " ").trim();
 }
-
 function middleEllipsis(value, maxLen) {
   const text = followCollapseSpace(value);
   const limit = Math.max(8, Math.floor(Number(maxLen) || FOLLOW_SUMMARY_MAX));
@@ -1501,28 +1520,109 @@ function middleEllipsis(value, maxLen) {
   const tailLen = room - headLen;
   return text.slice(0, headLen) + "…" + text.slice(text.length - tailLen);
 }
-
 const FOLLOW_SUBJECT_MAX = 200;
 function followSubjectText(value) {
   const text = followCollapseSpace(value);
   if (!text) return "";
   return text.length > FOLLOW_SUBJECT_MAX ? middleEllipsis(text, FOLLOW_SUBJECT_MAX) : text;
 }
-
+function followTurnLimitValue(value) {
+  const n = followCountValue(value);
+  return n !== null && n > 0 ? n : null;
+}
+// --8<-- turn-tile:pure
+// Continuous turn-budget ramp: green at 0%, yellow by 50%, orange by 75%,
+// red from 90% on. One piecewise-linear RGB colour drives the border, text,
+// tint and bottom-up fill together so the tile never steps at a threshold.
+const FOLLOW_TURN_RAMP = [
+  [0, [63, 185, 80]],
+  [0.5, [227, 179, 65]],
+  [0.75, [240, 136, 62]],
+  [0.9, [248, 81, 73]],
+];
+function followTurnRampRgb(ratio) {
+  const r = Number(ratio);
+  if (!Number.isFinite(r) || r <= 0) return FOLLOW_TURN_RAMP[0][1].slice();
+  const last = FOLLOW_TURN_RAMP[FOLLOW_TURN_RAMP.length - 1];
+  if (r >= last[0]) return last[1].slice();
+  for (let i = 1; i < FOLLOW_TURN_RAMP.length; i++) {
+    const hi = FOLLOW_TURN_RAMP[i][0];
+    if (r <= hi) {
+      const lo = FOLLOW_TURN_RAMP[i - 1][0];
+      const loColor = FOLLOW_TURN_RAMP[i - 1][1];
+      const hiColor = FOLLOW_TURN_RAMP[i][1];
+      const t = hi > lo ? (r - lo) / (hi - lo) : 1;
+      return [0, 1, 2].map((k) => Math.round(loColor[k] + (hiColor[k] - loColor[k]) * t));
+    }
+  }
+  return last[1].slice();
+}
+function followTurnRampColor(ratio) {
+  const rgb = followTurnRampRgb(ratio);
+  return "rgb(" + rgb[0] + ", " + rgb[1] + ", " + rgb[2] + ")";
+}
+function followTurnTileCount(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.floor(n);
+}
+function followTurnTileLimit(value) {
+  const n = followTurnTileCount(value);
+  return n !== null && n > 0 ? n : null;
+}
+// Shared tile model for every live run surface (Following header, Active rows,
+// Queue rows): main turn count, configured limit, proportional fill and the
+// continuous colour. "neutral" when no limit is configured.
+function followTurnTileModel(info) {
+  const data = info && typeof info === "object" ? info : {};
+  const turnNumber = followTurnTileCount(
+    data.turns !== undefined ? data.turns : data.turn);
+  const turnLimit = followTurnTileLimit(
+    data.turn_limit !== undefined ? data.turn_limit : data.turnLimit);
+  const turnUsed = turnNumber === null ? 0 : turnNumber;
+  const turnRatio = turnLimit ? turnUsed / turnLimit : 0;
+  const hasTurns = turnNumber !== null;
+  const turnColor = !turnLimit ? "neutral" : followTurnRampColor(turnRatio);
+  const turnFillPct = turnLimit
+    ? Math.max(0, Math.min(100, Math.round(turnRatio * 100))) : null;
+  const turnTooltip = !hasTurns ? "" : (turnLimit
+    ? turnUsed + "/" + turnLimit + " turns"
+    : turnUsed + " turn" + (turnUsed === 1 ? "" : "s"));
+  const turnAria = !hasTurns ? "" : "Turn " + turnUsed +
+    (turnLimit ? " of " + turnLimit : "");
+  return {
+    turnText: hasTurns ? String(turnUsed) : "",
+    turnUsed: hasTurns ? turnUsed : null,
+    turnLimit: turnLimit,
+    turnRatio: turnRatio,
+    turnFillPct: turnFillPct,
+    turnColor: turnColor,
+    turnTooltip: turnTooltip,
+    turnAria: turnAria,
+  };
+}
+// --8<-- end turn-tile:pure
 // The active row matching the followed run is the live source of its task
-// subject; only the followed run's own row is considered.
-function followActiveSubject(overview, runId) {
+// subject and configured turn limit; only the followed run's own row is used.
+function followActiveRow(overview, runId) {
   const id = String(runId == null ? "" : runId);
-  if (!id || !overview || typeof overview !== "object") return "";
+  if (!id || !overview || typeof overview !== "object") return null;
   const active = Array.isArray(overview.active) ? overview.active : [];
   for (let i = 0; i < active.length; i++) {
     const row = active[i];
-    if (!row || typeof row !== "object") continue;
-    if (String(row.run_id || row.id || "") === id) return followSubjectText(row.subject);
+    if (row && typeof row === "object" && String(row.run_id || row.id || "") === id) return row;
   }
-  return "";
+  return null;
 }
-
+function followActiveSubject(overview, runId) {
+  const row = followActiveRow(overview, runId);
+  return row ? followSubjectText(row.subject) : "";
+}
+function followActiveLimit(overview, runId) {
+  const row = followActiveRow(overview, runId);
+  return row ? followTurnLimitValue(row.turn_limit !== undefined ? row.turn_limit : row.turnLimit) : null;
+}
 function followTimestampMs(value) {
   if (value == null || value === "") return 0;
   const parsed = Date.parse(String(value));
@@ -1530,7 +1630,6 @@ function followTimestampMs(value) {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
-
 function formatElapsedSeconds(value) {
   const total = Math.max(0, Math.floor(Number(value) || 0));
   if (total < 60) return total + "s";
@@ -1541,7 +1640,6 @@ function formatElapsedSeconds(value) {
   const mins = minutes % 60;
   return hours + "h " + (mins < 10 ? "0" : "") + mins + "m";
 }
-
 function followElapsedSeconds(startMs, endMs, nowMs) {
   const start = Number(startMs);
   if (!Number.isFinite(start) || start <= 0) return 0;
@@ -1551,7 +1649,6 @@ function followElapsedSeconds(startMs, endMs, nowMs) {
     : (Number.isFinite(now) && now > 0 ? now : Date.now());
   return Math.max(0, Math.floor((end - start) / 1000));
 }
-
 function followArgsObject(data) {
   if (!data || typeof data !== "object") return {};
   let args = data.arguments;
@@ -1567,7 +1664,6 @@ function followArgsObject(data) {
   }
   return args;
 }
-
 function followArgsText(args) {
   if (args === undefined || args === null) return "";
   if (typeof args === "string") {
@@ -1578,13 +1674,11 @@ function followArgsText(args) {
   if (typeof args === "object" && !Object.keys(args).length) return "";
   try { return JSON.stringify(args, null, 2); } catch (e) { return String(args); }
 }
-
 function followToolName(data) {
   const obj = data && typeof data === "object" ? data : {};
   const name = obj.toolName || obj.name || obj.tool || "";
   return followCollapseSpace(name);
 }
-
 function followFirstValue(args, keys) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return "";
   for (let i = 0; i < keys.length; i++) {
@@ -1600,7 +1694,6 @@ function followFirstValue(args, keys) {
   }
   return "";
 }
-
 function followPatchTextTarget(text) {
   const raw = String(text || "");
   const patterns = [
@@ -1614,7 +1707,6 @@ function followPatchTextTarget(text) {
   }
   return "";
 }
-
 function followPatchTarget(args) {
   if (!args || typeof args !== "object") return "";
   if (Array.isArray(args.changes)) {
@@ -1639,7 +1731,6 @@ function followPatchTarget(args) {
   }
   return "";
 }
-
 function followCommandText(args) {
   if (typeof args === "string") return followCollapseSpace(args);
   if (!args || typeof args !== "object") return "";
@@ -1650,7 +1741,6 @@ function followCommandText(args) {
   if (Array.isArray(command)) command = command.map((v) => String(v == null ? "" : v)).join(" ");
   return followCollapseSpace(command);
 }
-
 function describeToolCall(toolName, args) {
   const collapsedTool = followCollapseSpace(toolName);
   const rawTool = collapsedTool || "tool";
@@ -1741,7 +1831,6 @@ function describeToolCall(toolName, args) {
     command: command,
   };
 }
-
 function followTextValue(value) {
   if (value === undefined || value === null) return "";
   if (typeof value === "string") return value;
@@ -1760,7 +1849,6 @@ function followTextValue(value) {
   }
   return String(value);
 }
-
 function followErrorText(data) {
   if (!data || typeof data !== "object" || !data.error) return "";
   const err = data.error;
@@ -1772,7 +1860,6 @@ function followErrorText(data) {
   }
   return followCollapseSpace(err);
 }
-
 function followResultText(data) {
   if (!data || typeof data !== "object") return "";
   let text = "";
@@ -1783,7 +1870,6 @@ function followResultText(data) {
   if (err && text.indexOf(err) === -1) text = text ? err + "\n" + text : err;
   return String(text || "").trim();
 }
-
 function collapseToolOutput(text) {
   const raw = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
   const rawLines = raw.split("\n");
@@ -1803,7 +1889,6 @@ function collapseToolOutput(text) {
     total: lines.length,
   };
 }
-
 const FOLLOW_STATUS_META = {
   queued: { label: "queued", cls: "queued" },
   pending: { label: "queued", cls: "queued" },
@@ -1816,14 +1901,13 @@ const FOLLOW_STATUS_META = {
   cancelled: { label: "cancelled", cls: "cancelled" },
   canceled: { label: "cancelled", cls: "cancelled" },
   ended: { label: "ended", cls: "ended" },
+  restarted: { label: "restarted", cls: "restarted" },
 };
-
 function followStatusInfo(status) {
   const key = String(status == null ? "" : status).trim().toLowerCase();
   if (FOLLOW_STATUS_META[key]) return FOLLOW_STATUS_META[key];
   return { label: followCollapseSpace(key || "unknown"), cls: "" };
 }
-
 function followEventSubagentKey(ev) {
   if (!ev || typeof ev !== "object") return "";
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
@@ -1841,11 +1925,9 @@ function followEventSubagentKey(ev) {
   }
   return "";
 }
-
 function followEventIsSubagent(ev) {
   return !!followEventSubagentKey(ev);
 }
-
 function followTurnBudgetNotice(ev) {
   if (!ev || typeof ev !== "object") return false;
   const type = String(ev.type || "");
@@ -1859,20 +1941,20 @@ function followTurnBudgetNotice(ev) {
   }
   return false;
 }
-
 function followTerminalStatus(status) {
   const raw = String(status == null ? "" : status).trim().toLowerCase();
   if (!raw) return false;
-  if (["failed", "completed", "cancelled", "canceled", "ended", "done", "error", "stopped"].indexOf(raw) >= 0) return true;
+  if (["failed", "completed", "cancelled", "canceled", "ended", "done", "error", "stopped", "restarted"].indexOf(raw) >= 0) return true;
   const cls = followStatusInfo(raw).cls;
-  return cls === "completed" || cls === "failed" || cls === "cancelled" || cls === "ended";
+  return cls === "completed" || cls === "failed" || cls === "cancelled" || cls === "ended" || cls === "restarted";
 }
-
 function followTelemetryInit() {
   return {
     turnId: "",
+    turnSeed: 0,
     turnStarts: 0,
     turns: null,
+    turnLimit: null,
     subagentTurns: 0,
     totalTokens: null,
     lastCallTokens: null,
@@ -1884,14 +1966,12 @@ function followTelemetryInit() {
     premiumRequests: null,
   };
 }
-
 function followCountValue(value) {
   if (value === null || value === undefined || value === "") return null;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.floor(n);
 }
-
 function followDurationValue(value) {
   if (value === null || value === undefined || value === "" ||
       typeof value === "boolean") return null;
@@ -1899,7 +1979,6 @@ function followDurationValue(value) {
   if (!Number.isFinite(n) || n < 0) return null;
   return n;
 }
-
 // Server durations arrive in milliseconds; keep sub-second tool calls precise
 // and switch to minute/hour labels for long phases.
 function followFormatMs(value) {
@@ -1919,7 +1998,11 @@ function followFormatMs(value) {
   if (mins < 60) return mins + "m " + String(secs).padStart(2, "0") + "s";
   return Math.floor(mins / 60) + "h " + String(mins % 60).padStart(2, "0") + "m";
 }
-
+// Compact bar labels keep whole-minute/hour durations short ("5m" not "5m 00s").
+function followBarTime(value) {
+  return followFormatMs(value).replace(/(\d+m) 00s$/, "$1")
+    .replace(/(\d+h) 00m$/, "$1");
+}
 function followTimingInit() {
   return {
     enabled: false,
@@ -1936,7 +2019,6 @@ function followTimingInit() {
     turns: [],
   };
 }
-
 // Server run timing (PR #1648): phase durations, model/API wait, tool time and
 // per-turn rollups. Missing fields keep the previous value; a disabled or
 // empty snapshot is a no-op so older payloads render nothing extra.
@@ -2000,7 +2082,6 @@ function followTimingSnapshot(prev, raw) {
   if (touched) base.enabled = true;
   return base;
 }
-
 // The current turn's server rollup: match the live turn id first, then the
 // turn count the server reported. Never invents a turn that is absent.
 function followTurnTiming(timing, telemetry) {
@@ -2011,14 +2092,14 @@ function followTurnTiming(timing, telemetry) {
   let entry = rawId ? turns.find((item) => item && item.turnId === rawId) : null;
   if (!entry) {
     const current = followTurnNumber(telemetry);
-    if (current !== null && current > 0) {
-      const expected = String(current - 1);
+    const seed = followCountValue(telemetry && telemetry.turnSeed) || 0;
+    if (current !== null && current > seed) {
+      const expected = String(current - seed - 1);
       entry = turns.find((item) => item && item.turnId === expected) || null;
     }
   }
   return entry || null;
 }
-
 function followTurnTimingParts(turn) {
   const bits = [];
   if (!turn || typeof turn !== "object") return bits;
@@ -2028,7 +2109,6 @@ function followTurnTimingParts(turn) {
   if (toolMs !== null) bits.push("tools " + followFormatMs(toolMs));
   return bits;
 }
-
 // Fold one live event into the run's turn/token telemetry. Missing signals
 // stay null so the header omits them instead of inventing a zero.
 function followTelemetryEvent(prev, ev) {
@@ -2076,7 +2156,6 @@ function followTelemetryEvent(prev, ev) {
   }
   return base;
 }
-
 // The server's usage snapshot (PR #1642) is authoritative for the running
 // total and the last call: snake_case running_total/last_call/last_call_input/
 // last_call_output/requests. Raw usage.json camelCase lastCall* and cumulative
@@ -2141,7 +2220,6 @@ function followTelemetryUsage(prev, usage) {
   if (premiumRequests !== null) base.premiumRequests = premiumRequests;
   return base;
 }
-
 // A run payload or SSE `usage` frame (PR #1642) carries the server's current
 // turn, latest turn_id and usage snapshot. Merge it over the event-folded
 // estimate so the header prefers server telemetry over client recomputation.
@@ -2151,31 +2229,37 @@ function followTelemetryRun(prev, run) {
   if (!run || typeof run !== "object") return base;
   const turns = followCountValue(run.turns);
   if (turns !== null && turns > 0) base.turns = turns;
+  if (run.turn_limit !== undefined || run.turnLimit !== undefined) {
+    base.turnLimit = followTurnLimitValue(
+      run.turn_limit !== undefined ? run.turn_limit : run.turnLimit);
+  }
   const subTurns = followCountValue(
     run.subagent_turns != null ? run.subagent_turns : run.subagentTurns);
   if (subTurns !== null) base.subagentTurns = subTurns;
   const turnId = run.turn_id == null ? "" : followCollapseSpace(run.turn_id);
   if (turnId) base.turnId = turnId;
+  const turnSeed = followCountValue(
+    run.turn_seed != null ? run.turn_seed : run.turnSeed);
+  if (turnSeed !== null) base.turnSeed = turnSeed;
   if (run.usage && typeof run.usage === "object") {
     return followTelemetryUsage(base, run.usage);
   }
   return base;
 }
-
 // Prefer the server's current turn count when the payload carries one; else a
 // numeric turnId is authoritative (the CLI numbers turns from 0, so show it
 // 1-based) and the assistant.turn_start count is the last fallback.
 function followTurnNumber(telemetry) {
   const state = telemetry && typeof telemetry === "object" ? telemetry : {};
   const serverTurns = followCountValue(state.turns);
+  const seed = followCountValue(state.turnSeed) || 0;
   const raw = followCollapseSpace(state.turnId);
   const fromId = /^\d+$/.test(raw) ? parseInt(raw, 10) + 1 : 0;
   const starts = followCountValue(state.turnStarts) || 0;
-  const folded = Math.max(fromId, starts);
+  const folded = Math.max(fromId, starts) + seed;
   if (serverTurns !== null && serverTurns > 0) return Math.max(serverTurns, folded);
   return folded > 0 ? folded : null;
 }
-
 function progressHeaderModel(info) {
   const data = info && typeof info === "object" ? info : {};
   const rawStatus = String(data.status == null ? "" : data.status).trim().toLowerCase();
@@ -2225,6 +2309,23 @@ function progressHeaderModel(info) {
   } else if (turnNumber !== null) {
     turnLabel = "turn " + turnNumber;
   }
+  const turnLimit = followTurnLimitValue(
+    data.turnLimit !== undefined ? data.turnLimit : data.turn_limit);
+  const turnUsed = mainTurns;
+  const turnRatio = turnLimit ? turnUsed / turnLimit : 0;
+  const turnColor = !turnLimit ? "neutral" : followTurnRampColor(turnRatio);
+  const turnFillPct = turnLimit ? Math.max(0, Math.min(100, Math.round(turnRatio * 100))) : null;
+  const turnTooltip = !hasTurns ? "" : (turnLimit
+    ? turnUsed + "/" + turnLimit + " turns"
+    : turnUsed + " turn" + (turnUsed === 1 ? "" : "s"));
+  const turnAria = !hasTurns ? "" : "Turn " + turnUsed +
+    (turnLimit ? " of " + turnLimit : "");
+  const apiMs = apiWaitMs === null ? 0 : apiWaitMs;
+  const toolRunMs = toolMs === null ? 0 : toolMs;
+  const totalTimeMs = apiMs + toolRunMs;
+  const timeBar = totalTimeMs > 0;
+  const apiPercent = timeBar ? Math.round(apiMs / totalTimeMs * 100) : 0;
+  const toolPercent = !timeBar ? 0 : (apiMs > 0 ? 100 - apiPercent : 100);
   const tokensTotal = followCountValue(data.tokensTotal);
   const lastCallTokens = followCountValue(data.lastCallTokens);
   const subject = followSubjectText(data.subject || "");
@@ -2239,6 +2340,13 @@ function progressHeaderModel(info) {
     mainTurns: hasTurns ? mainTurns : null,
     subagentTurns: subagentTurns,
     totalTurns: hasTurns ? totalTurns : null,
+    turnUsed: hasTurns ? turnUsed : null,
+    turnLimit: turnLimit,
+    turnText: hasTurns ? String(turnUsed) : "",
+    turnFillPct: turnFillPct,
+    turnColor: turnColor,
+    turnTooltip: turnTooltip,
+    turnAria: turnAria,
     tokens: tokensTotal === null ? "" : "tokens " + tokensTotal + " total",
     tokensTotal: tokensTotal,
     lastCall: lastCallTokens === null ? "" : "last call " + lastCallTokens,
@@ -2247,8 +2355,11 @@ function progressHeaderModel(info) {
     durationMs: durationMs,
     apiWaitMs: apiWaitMs,
     toolMs: toolMs,
-    apiWait: apiWaitMs === null ? "" : "api wait " + followFormatMs(apiWaitMs),
-    toolTime: toolMs === null ? "" : "tool time " + followFormatMs(toolMs),
+    apiWait: apiMs > 0 ? "api " + followBarTime(apiMs) : "",
+    toolTime: toolRunMs > 0 ? "tools " + followBarTime(toolRunMs) : "",
+    apiPercent: apiPercent,
+    toolPercent: toolPercent,
+    timeBar: timeBar,
     turnTiming: turnBits.length ? "this turn: " + turnBits.join(" · ") : "",
     phases: phaseBits.length ? "phases: " + phaseBits.join(" · ") : "",
     action: action,
@@ -2258,7 +2369,6 @@ function progressHeaderModel(info) {
     failed: failed,
   };
 }
-
 function progressHeaderText(model) {
   const info = model && typeof model === "object" ? model : {};
   return [info.subject, info.agent, info.status, info.elapsed, info.turn, info.tokens,
@@ -2267,7 +2377,6 @@ function progressHeaderText(model) {
     .filter((part) => part).join(" · ");
 }
 // --8<-- end follow-activity:pure
-
 // --8<-- follow-activity:dom
 const followActivity = {
   runId: "", subject: "", agent: "", status: "", startedMs: 0, endedMs: 0,
@@ -2279,25 +2388,18 @@ const followActivity = {
   toolRows: {}, rowAnonSeq: 0, rowAnonOpen: [],
   timer: null,
 };
-
 function followElement(tag, className, text) {
   const el = document.createElement(tag);
   if (className) el.className = className;
   if (text !== undefined && text !== null) el.textContent = String(text);
   return el;
 }
-
-function followSetText(el, text) {
-  if (el) el.textContent = String(text == null ? "" : text);
-}
-
+function followSetText(el, text) { if (el) el.textContent = String(text == null ? "" : text); }
 function followSetField(el, text) {
   if (!el) return;
   const value = String(text == null ? "" : text);
-  el.textContent = value;
-  el.hidden = !value;
+  el.textContent = value; el.hidden = !value;
 }
-
 function followSubagentKeys(ev) {
   const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
   const keys = [];
@@ -2308,7 +2410,6 @@ function followSubagentKeys(ev) {
   });
   return keys;
 }
-
 function followSubagentLookup(ev) {
   if (!followEventIsSubagent(ev)) return null;
   const map = followActivity.subagents || {};
@@ -2318,7 +2419,6 @@ function followSubagentLookup(ev) {
   }
   return null;
 }
-
 function followSubagentContext(ev) {
   if (!followEventIsSubagent(ev)) return null;
   const existing = followSubagentLookup(ev);
@@ -2333,7 +2433,6 @@ function followSubagentContext(ev) {
   keys.forEach((key) => { followActivity.subagents[key] = entry; });
   return noteFollowSubagentState(entry, ev);
 }
-
 function noteFollowSubagentState(entry, ev) {
   const d = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
   const type = String(ev && ev.type || "");
@@ -2351,12 +2450,9 @@ function noteFollowSubagentState(entry, ev) {
   else if (type === "subagent.cancelled" || type === "subagent.stopped") entry.state = "stopped";
   return entry;
 }
-
 function followSubagentBadge(entry) {
-  if (!entry) return null;
-  return followElement("span", "ev-subagent", "subagent " + entry.display);
+  return entry ? followElement("span", "ev-subagent", "subagent " + entry.display) : null;
 }
-
 function followSubagentLifecycleNode(ev, entry) {
   if (!entry) return null;
   const type = String(ev && ev.type || "");
@@ -2371,7 +2467,6 @@ function followSubagentLifecycleNode(ev, entry) {
   }
   return el;
 }
-
 function clearFollowActivity() {
   followActivity.runId = "";
   followActivity.subject = "";
@@ -2406,9 +2501,13 @@ function clearFollowActivity() {
   }
   paintRunProgress();
 }
-
 function beginFollowRun(run) {
   const info = run && typeof run === "object" ? run : {};
+  const transcriptEl = typeof $ === "function" ? $("#transcript") : null;
+  if (transcriptEl && typeof setFileLinkBase === "function") {
+    setFileLinkBase(transcriptEl,
+      info.link_base || info.workdir || info.worktree || "");
+  }
   if (followActivity.timer != null) {
     clearInterval(followActivity.timer);
     followActivity.timer = null;
@@ -2428,6 +2527,9 @@ function beginFollowRun(run) {
   followActivity.terminalReason = "";
   followActivity.subagents = {};
   followActivity.telemetry = followTelemetryInit();
+  followActivity.telemetry.turnLimit = followTurnLimitValue(info.turn_limit !== undefined ? info.turn_limit : info.turnLimit);
+  const runSeed = followCountValue(info.turn_seed != null ? info.turn_seed : info.turnSeed);
+  if (runSeed !== null) followActivity.telemetry.turnSeed = runSeed;
   const seedTiming = info.timing && typeof info.timing === "object"
     ? info.timing : (info.duration_ms != null ? { duration_ms: info.duration_ms } : null);
   followActivity.timing = followTimingSnapshot(followTimingInit(), seedTiming);
@@ -2449,7 +2551,6 @@ function beginFollowRun(run) {
   paintRunProgress();
   syncFollowClock();
 }
-
 function syncFollowClock() {
   const running = followStatusInfo(followActivity.status).cls === "running";
   const need = !!followActivity.runId && running && !followActivity.endedMs &&
@@ -2461,7 +2562,6 @@ function syncFollowClock() {
     followActivity.timer = null;
   }
 }
-
 function closeFollowRunningToolRows() {
   const rows = followActivity.toolRows || {};
   const text = "Stopped before tool finished";
@@ -2470,20 +2570,14 @@ function closeFollowRunningToolRows() {
     if (!handle || handle.done) return;
     handle.stopped = true;
     if (handle.row) handle.row.className = "ev tool stopped";
-    if (handle.statusEl) {
-      handle.statusEl.textContent = "•";
-      handle.statusEl.className = "ev-status stopped";
-    }
-    if (handle.head && handle.head.setAttribute) {
-      handle.head.setAttribute("aria-label", "Stopped before finishing: " + handle.label);
-    }
+    if (handle.statusEl) { handle.statusEl.textContent = "•"; handle.statusEl.className = "ev-status stopped"; }
+    if (handle.head && handle.head.setAttribute) handle.head.setAttribute("aria-label", "Stopped before finishing: " + handle.label);
     if (handle.preview) handle.preview.hidden = false;
     if (handle.previewLine) handle.previewLine.textContent = text;
     if (handle.moreEl) { handle.moreEl.hidden = true; handle.moreEl.textContent = ""; }
     if (handle.resultPre) handle.resultPre.textContent = text;
   });
 }
-
 function finalizeFollowTerminal(reason, endedAtMs) {
   followActivity.terminal = true;
   if (!followActivity.endedMs) followActivity.endedMs = followTimestampMs(endedAtMs) || Date.now();
@@ -2495,7 +2589,53 @@ function finalizeFollowTerminal(reason, endedAtMs) {
   syncFollowClock();
   paintRunProgress();
 }
-
+function followPaintTurnTile(model) {
+  const tile = $("#rp-turn");
+  if (!tile) return;
+  const m = model && typeof model === "object" ? model : {};
+  const text = m.turnText || "";
+  const fill = m.turnFillPct == null ? 0 : m.turnFillPct;
+  const color = m.turnColor || "neutral";
+  const neutral = color === "neutral";
+  tile.hidden = !text; tile.textContent = text;
+  tile.className = "rp-turn" + (neutral ? " neutral" : "");
+  if (tile.setAttribute) {
+    tile.setAttribute("title", text ? (m.turnTooltip || "") : "");
+    tile.setAttribute("aria-label", text ? (m.turnAria || "") : "");
+    tile.setAttribute("data-fill", String(fill));
+  }
+  if (tile.style && tile.style.setProperty) {
+    tile.style.setProperty("--rp-turn-fill", fill + "%");
+    tile.style.setProperty("--rp-turn-color", neutral ? "var(--dim)" : color);
+  }
+}
+function followPaintTimeBar(model) {
+  const bar = $("#rp-timing");
+  if (!bar) return;
+  const m = model && typeof model === "object" ? model : {};
+  const show = !!m.timeBar;
+  bar.hidden = !show;
+  if (bar.setAttribute) bar.setAttribute("aria-label", show
+    ? "Run time: " + [m.apiWait, m.toolTime].filter(Boolean).join(", ") : "");
+  [["#rp-api", "#rp-api-label", m.apiWait, m.apiPercent],
+   ["#rp-tooltime", "#rp-tooltime-label", m.toolTime, m.toolPercent]].forEach((row) => {
+    const seg = $(row[0]);
+    const labelEl = $(row[1]);
+    const label = row[2] || "";
+    const pct = show && label ? Math.max(0, Math.min(100, Math.round(Number(row[3]) || 0))) : 0;
+    const title = label ? label + " · " + pct + "%" : "";
+    if (seg) {
+      seg.hidden = !(label && pct > 0);
+      if (seg.style) seg.style.width = (label ? pct : 0) + "%";
+      if (seg.setAttribute) seg.setAttribute("title", title);
+    }
+    if (labelEl) {
+      labelEl.textContent = label;
+      labelEl.hidden = !label;
+      if (labelEl.setAttribute) labelEl.setAttribute("title", title);
+    }
+  });
+}
 function paintRunProgress() {
   if (typeof followSyncModelCalls === "function") followSyncModelCalls();
   const box = $("#run-progress");
@@ -2503,15 +2643,12 @@ function paintRunProgress() {
   if (!followActivity.runId) {
     box.hidden = true;
     followSetField($("#rp-subject"), "");
-    followSetField($("#rp-turn"), "");
+    followPaintTurnTile({});
+    followPaintTimeBar({});
     followSetField($("#rp-tokens"), "");
     followSetField($("#rp-last"), "");
     followSetField($("#rp-turntiming"), "");
-    followSetField($("#rp-api"), "");
-    followSetField($("#rp-tooltime"), "");
     followSetField($("#rp-phases"), "");
-    const timingBox = $("#rp-timing");
-    if (timingBox) timingBox.hidden = true;
     return;
   }
   const telemetry = followActivity.telemetry || followTelemetryInit();
@@ -2530,6 +2667,7 @@ function paintRunProgress() {
     lastAction: followActivity.lastAction,
     activeAction: followActivity.activeAction,
     turn: followTurnNumber(telemetry),
+    turnLimit: telemetry.turnLimit,
     subagentTurns: telemetry.subagentTurns,
     tokensTotal: telemetry.totalTokens,
     lastCallTokens: telemetry.lastCallTokens,
@@ -2549,16 +2687,13 @@ function paintRunProgress() {
     statusEl.className = "rp-status" + (model.statusClass ? " " + model.statusClass : "");
   }
   followSetText($("#rp-elapsed"), model.elapsed);
-  followSetField($("#rp-turn"), model.turn);
+  followPaintTurnTile(model);
   followSetField($("#rp-tokens"), model.tokens);
   followSetField($("#rp-last"), model.lastCall);
   followSetText($("#rp-tools"), model.tools);
   followSetField($("#rp-turntiming"), model.turnTiming);
-  followSetField($("#rp-api"), model.apiWait);
-  followSetField($("#rp-tooltime"), model.toolTime);
+  followPaintTimeBar(model);
   followSetField($("#rp-phases"), model.phases);
-  const timingBox = $("#rp-timing");
-  if (timingBox) timingBox.hidden = !(model.turnTiming || model.apiWait || model.toolTime);
   const actionEl = $("#rp-action");
   if (actionEl) {
     actionEl.textContent = model.action;
@@ -2566,23 +2701,27 @@ function paintRunProgress() {
   }
   return model;
 }
-
 function setFollowSubject(subject) {
   const next = followSubjectText(subject);
   if (!followActivity.runId || next === followActivity.subject) return;
   followActivity.subject = next;
   paintRunProgress();
 }
-
-// Overview polls refresh the followed run's subject from its active row, so a
-// run opened before the row was known (or renamed by the queued task) catches
-// up without reopening the run.
+// Overview polls refresh the followed run's subject and turn limit from its
+// active row, so a run opened before the row existed catches up on both.
 function syncFollowSubject(overview) {
   if (!followActivity.runId) return;
-  const subject = followActiveSubject(overview, followActivity.runId);
+  const row = followActiveRow(overview, followActivity.runId);
+  if (!row) return;
+  const subject = followSubjectText(row.subject);
   if (subject) setFollowSubject(subject);
+  const limit = followTurnLimitValue(
+    row.turn_limit !== undefined ? row.turn_limit : row.turnLimit);
+  if (limit !== null && followActivity.telemetry &&
+      followActivity.telemetry.turnLimit !== limit) {
+    followActivity.telemetry.turnLimit = limit; paintRunProgress();
+  }
 }
-
 // Merge a server telemetry snapshot (run payload or SSE usage frame) into the
 // followed run and repaint the header without reloading. A frame for another
 // run is ignored so a closing stream cannot overwrite a newly opened run.
@@ -2603,7 +2742,12 @@ function applyFollowTelemetry(snapshot) {
   }
   const status = data.status == null ? "" : String(data.status).trim().toLowerCase();
   if (status && followTerminalStatus(status)) {
+    const prevCls = followStatusInfo(followActivity.status).cls;
     followActivity.status = status;
+    if (status === "restarted" && prevCls === "failed") {
+      followActivity.lastAction = "Run restarted";
+      followActivity.terminalReason = "Run restarted";
+    }
     finalizeFollowTerminal("Run " + followStatusInfo(status).label,
       data.ended_at || data.endedAt || Date.now());
   } else if (status && !followActivity.terminal && status !== followActivity.status) {
@@ -2615,31 +2759,27 @@ function applyFollowTelemetry(snapshot) {
   }
   return paintRunProgress();
 }
-
 function finishFollowStream() {
   finalizeFollowTerminal("Run ended", Date.now());
 }
-
 function followExplicitKey(data) {
   const raw = data && data.toolCallId != null ? data.toolCallId : (data ? data.tool_call_id : null);
   const id = raw != null ? String(raw) : "";
   return id ? "id:" + id : "";
 }
-
 function noteFollowToolStart(data) {
   const explicit = followExplicitKey(data);
   let key = explicit;
   if (!key) {
     key = "anonP:" + (++followActivity.progressAnonSeq);
     followActivity.progressAnonOpen.push({ key: key, tool: followToolName(data) });
-  }
+  } else if (Object.prototype.hasOwnProperty.call(followActivity.toolLabels, key)) { return; }
   const info = describeToolCall(followToolName(data), followArgsObject(data));
   followActivity.toolLabels[key] = info.action;
   followActivity.lastAction = info.action;
   followActivity.activeAction = !followActivity.terminal;
   if (!followActivity.terminal) followActivity.running += 1;
 }
-
 function matchFollowToolComplete(data) {
   const explicit = followExplicitKey(data);
   if (explicit) return explicit;
@@ -2653,7 +2793,6 @@ function matchFollowToolComplete(data) {
   if (index >= 0) return open.splice(index, 1)[0].key;
   return "";
 }
-
 function noteFollowEvent(ev) {
   if (!ev || !ev.type) return;
   const t = ev.type;
@@ -2711,6 +2850,9 @@ function noteFollowEvent(ev) {
     followActivity.lastAction = (ok ? "Completed: " : "Failed: ") + label;
     followActivity.activeAction = false;
   } else if (t === "tool.denied" || t === "tool.fail") {
+    const key = matchFollowToolComplete(d);
+    if (key) { if (followActivity.running > 0) followActivity.running -= 1;
+      delete followActivity.toolLabels[key]; }
     followActivity.lastAction = "Tool failed";
     followActivity.activeAction = false;
   } else if (t === "session.warning") {
@@ -2728,6 +2870,10 @@ function noteFollowEvent(ev) {
   } else if (t === "session.error") {
     followActivity.lastAction = "Error: " + followCollapseSpace(d.message || "session error");
     followActivity.activeAction = false;
+  } else if (t === "run.validating" || t === "run.repairing") {
+    followActivity.lastAction = t === "run.validating"
+      ? "Validating result.json" : "Repairing result.json";
+    followActivity.activeAction = !followActivity.terminal;
   } else if (t === "result") {
     const exit = d.exitCode != null ? d.exitCode : d.exit_code;
     followActivity.activeAction = false;
@@ -2736,8 +2882,12 @@ function noteFollowEvent(ev) {
       followActivity.lastAction = "Run finished";
     } else {
       const ok = String(exit) === "0";
-      followActivity.status = ok ? "completed" : "failed";
-      followActivity.lastAction = (ok ? "Run completed" : "Run failed") + " (exit " + exit + ")";
+      const restarted = !ok && (
+        String(d.stop_cause || ev.stop_cause || "").trim().toLowerCase() === "restart" ||
+        String(followActivity.status || "").trim().toLowerCase() === "restarted");
+      followActivity.status = ok ? "completed" : (restarted ? "restarted" : "failed");
+      followActivity.lastAction = (ok ? "Run completed"
+        : (restarted ? "Run restarted" : "Run failed")) + " (exit " + exit + ")";
     }
     finalizeFollowTerminal(followActivity.lastAction, followTimestampMs(ev.ts) || Date.now());
   } else if (budgetNotice) {
@@ -2750,16 +2900,17 @@ function noteFollowEvent(ev) {
   }
   const stopCause = String(d.stop_cause || ev.stop_cause || "").trim().toLowerCase();
   if (stopCause && t !== "result" && !followActivity.terminal) {
-    followActivity.lastAction = "Stopped: " + stopCause;
+    const restarted = stopCause === "restart";
+    followActivity.lastAction = restarted ? "Run restarted" : "Stopped: " + stopCause;
     followActivity.activeAction = false;
-    finalizeFollowTerminal("Stopped: " + stopCause,
+    if (restarted) followActivity.status = "restarted";
+    finalizeFollowTerminal(restarted ? "Run restarted" : "Stopped: " + stopCause,
       followTimestampMs(ev.ts) || Date.now());
   }
   followActivity.telemetry = followTelemetryEvent(followActivity.telemetry, ev);
   paintRunProgress();
   syncFollowClock();
 }
-
 function allocateToolRowKey(data) {
   const explicit = followExplicitKey(data);
   if (explicit) return explicit;
@@ -2767,7 +2918,6 @@ function allocateToolRowKey(data) {
   followActivity.rowAnonOpen.push({ key: key, tool: followToolName(data) });
   return key;
 }
-
 function consumeToolRowKey(data) {
   const explicit = followExplicitKey(data);
   if (explicit) return followActivity.toolRows[explicit] ? explicit : "";
@@ -2781,9 +2931,9 @@ function consumeToolRowKey(data) {
   if (index >= 0) return open.splice(index, 1)[0].key;
   return "";
 }
-
 function buildToolRow(info, argsText, ev, opts) {
   const running = !opts || opts.running !== false;
+  const diff = info && info.kind === "edit" ? followEditDiff(opts && opts.args) : null;
   const row = document.createElement("div");
   row.className = "ev tool" + (running ? " running" : "");
   const head = document.createElement("button");
@@ -2800,6 +2950,7 @@ function buildToolRow(info, argsText, ev, opts) {
   durationEl.hidden = true;
   head.appendChild(statusEl);
   head.appendChild(actionEl);
+  if (diff) head.appendChild(buildDiffStat(diff));
   head.appendChild(toggleLabel);
   head.appendChild(durationEl);
   const subagentBadge = opts && opts.subagent ? followSubagentBadge(opts.subagent) : null;
@@ -2812,6 +2963,11 @@ function buildToolRow(info, argsText, ev, opts) {
   preview.appendChild(moreEl);
   const details = followElement("div", "ev-details");
   details.hidden = true;
+  if (diff) {
+    if (details.setAttribute) details.setAttribute("role", "region");
+    details.appendChild(followElement("div", "ev-detail-label", "Changes"));
+    details.appendChild(buildDiffView(diff));
+  }
   details.appendChild(followElement("div", "ev-detail-label", "Arguments"));
   const argsPre = followElement("pre", "ev-detail-pre", argsText || "(no arguments)");
   details.appendChild(argsPre);
@@ -2836,7 +2992,6 @@ function buildToolRow(info, argsText, ev, opts) {
   row.appendChild(details);
   return handle;
 }
-
 function updateToolRowResult(handle, ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   const ok = d.success !== false;
@@ -2865,20 +3020,25 @@ function updateToolRowResult(handle, ev) {
   handle.resultPre.textContent = text || "(no output)";
   return handle;
 }
-
 function followToolStartNode(ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   const args = followArgsObject(d);
   const info = describeToolCall(followToolName(d), args);
   const key = allocateToolRowKey(d);
+  const existing = key ? followActivity.toolRows[key] : null;
+  if (existing) {
+    if (existing.actionEl) existing.actionEl.textContent = info.summary || info.action || "Tool call";
+    if (!existing.done) { existing.row.className = "ev tool" + (followActivity.terminal ? "" : " running"); existing.statusEl.textContent = followActivity.terminal ? "•" : "…"; existing.statusEl.className = "ev-status"; }
+    return null; // duplicate toolCallId (retry/resume): reuse the open row
+  }
   const handle = buildToolRow(info, followArgsText(args), ev, {
     running: !followActivity.terminal,
     subagent: followSubagentContext(ev),
+    args: args,
   });
   followActivity.toolRows[key] = handle;
   return handle.row;
 }
-
 function followToolCompleteNode(ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   const key = consumeToolRowKey(d);
@@ -2892,15 +3052,14 @@ function followToolCompleteNode(ev) {
   const fresh = buildToolRow(info, followArgsText(args), ev, {
     running: false,
     subagent: followSubagentContext(ev),
+    args: args,
   });
   updateToolRowResult(fresh, ev);
   return fresh.row;
 }
-
 function followThinkingPreview(text) {
   return middleEllipsis(text, FOLLOW_SUMMARY_MAX);
 }
-
 function buildThinkingNode(text, subagent) {
   const el = document.createElement("div");
   el.className = "ev thinking";
@@ -2934,7 +3093,6 @@ function buildThinkingNode(text, subagent) {
   el.appendChild(body);
   return { el: el, preview: preview, body: body };
 }
-
 function followThinkingNode(ev) {
   const d = ev.data && typeof ev.data === "object" ? ev.data : {};
   const raw = d.content !== undefined ? d.content
@@ -2960,7 +3118,6 @@ function followThinkingNode(ev) {
   }
   return handle.el;
 }
-
 // Measured step timings from ops run telemetry: model/API wait per call and a
 // turn-end rollup with the server's per-turn api wait and tool time. Rows are
 // omitted when the event carries no server duration.
@@ -2976,10 +3133,12 @@ function followTimingEventNode(ev) {
     text = followFormatMs(durationMs);
   } else if (ev.type === "assistant.turn_end") {
     const turnId = d.turnId == null ? "" : followCollapseSpace(d.turnId);
+    const seed = subagent ? 0
+      : (followCountValue(followActivity.telemetry && followActivity.telemetry.turnSeed) || 0);
     label = (subagent ? "subagent turn" : "turn") + (/^\d+$/.test(turnId)
-      ? " " + (parseInt(turnId, 10) + 1) : "");
+      ? " " + (parseInt(turnId, 10) + 1 + seed) : "");
     const rollup = turnId && !subagent
-      ? followTurnTiming(followActivity.timing, { turnId: turnId, turns: 0 })
+      ? followTurnTiming(followActivity.timing, { turnId: turnId, turns: 0, turnSeed: seed })
       : null;
     text = [followFormatMs(durationMs)]
       .concat(followTurnTimingParts(rollup)).filter(Boolean).join(" · ");

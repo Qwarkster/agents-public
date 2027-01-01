@@ -6,6 +6,7 @@ Run with:  python3 -m unittest discover -s system/tests -v
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -105,6 +106,206 @@ class WebAnswerTests(unittest.TestCase):
         except HTTPError as exc:
             return exc.code, json.loads(exc.read() or b"{}")
 
+    def put(self, path: str, payload: dict, headers: dict | None = None):
+        data = json.dumps(payload).encode("utf-8")
+        hdrs = {"Content-Type": "application/json"}
+        hdrs.update(headers or {})
+        request = Request(self.base + path, data=data, method="PUT", headers=hdrs)
+        try:
+            with self._opener.open(request, timeout=5) as response:
+                return response.status, json.loads(response.read() or b"{}")
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+
+    # -- queued message edit ---------------------------------------------
+    def test_edit_queued_web_message_updates_db_keeps_refs_and_audits(self) -> None:
+        message_id = self.enqueue(**{"from": "web"}, project="agents", subject="old subject")
+        refs = {
+            "refs": {"repo": "Qwarkster/agents", "pr": 42},
+            "provenance": {"trusted": True, "site": "home", "sender": "web", "auth_ok": True},
+            "operator": {"human": True, "source": "panel"},
+            "attribution": {"source": "subject"},
+        }
+        self.conn.execute(
+            "UPDATE messages SET refs_json = ?, project = 'agents' WHERE id = ?",
+            (json.dumps(refs), message_id),
+        )
+        self.conn.commit()
+        before = self.row(message_id)
+        status, body = self.put(
+            f"/api/messages/{message_id}",
+            {"subject": "  fixed subject  ", "body": "corrected body\nsecond line"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["message"]["subject"], "fixed subject")
+        self.assertEqual(body["message"]["body"], "corrected body\nsecond line")
+        self.assertTrue(body["message"]["editable"])
+        after = self.row(message_id)
+        self.assertEqual(after["subject"], "fixed subject")
+        self.assertEqual(after["body"], "corrected body\nsecond line")
+        self.assertEqual(after["state"], "queued")
+        self.assertEqual(after["refs_json"], before["refs_json"])
+        self.assertEqual(after["project"], "agents")
+        self.assertEqual(after["created_at"], before["created_at"])
+        self.assertEqual(after["sender"], "web")
+        audits = self.conn.execute(
+            "SELECT actor, detail_json FROM audit WHERE action = 'message.edited' AND target = ?",
+            (message_id,),
+        ).fetchall()
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]["actor"], "web")
+        self.assertEqual(json.loads(audits[0]["detail_json"])["fields"], ["subject", "body"])
+        # GET returns the full edited subject/body for the view/edit dialog.
+        status, _, raw = self.get(f"/api/messages/{message_id}")
+        self.assertEqual(status, 200, raw)
+        detail = json.loads(raw)
+        self.assertEqual(detail["message"]["subject"], "fixed subject")
+        self.assertEqual(detail["message"]["body"], "corrected body\nsecond line")
+        self.assertTrue(detail["message"]["editable"])
+        self.assertEqual(detail["message"]["refs"], refs)
+
+    def test_post_edit_alias_edits_the_same_row(self) -> None:
+        message_id = self.enqueue(**{"from": "web"}, subject="before")
+        status, body = self.post(
+            f"/api/messages/{message_id}/edit",
+            {"subject": "after", "body": "new body"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(message_id)["subject"], "after")
+        self.assertEqual(self.row(message_id)["body"], "new body")
+
+    def test_edit_validates_types_lengths_and_required_fields(self) -> None:
+        message_id = self.enqueue(**{"from": "web"}, subject="keep me")
+        for payload, fragment in (
+            ({}, "required"),
+            ({"subject": 123}, "subject"),
+            ({"subject": "   "}, "subject"),
+            ({"subject": "x" * 201}, "200"),
+            ({"subject": "two\nlines"}, "single line"),
+            ({"body": ["not", "text"]}, "body"),
+            ({"body": "x" * 100001}, "100000"),
+        ):
+            status, body = self.put(f"/api/messages/{message_id}", payload)
+            self.assertEqual(status, 400, (payload, body))
+            self.assertIn(fragment, body["error"])
+        row = self.row(message_id)
+        self.assertEqual(row["subject"], "keep me")
+        self.assertEqual(row["body"], "details")
+        audits = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.edited' AND target = ?",
+            (message_id,),
+        ).fetchone()["n"]
+        self.assertEqual(audits, 0)
+        # Unknown message id is 404.
+        status, _ = self.put("/api/messages/msg_missing", {"subject": "x"})
+        self.assertEqual(status, 404)
+
+    def test_edit_rejects_non_queued_states_with_409(self) -> None:
+        for state in ("claimed", "running", "done", "needs_input", "user_review",
+                      "user_answer", "failed", "dead", "cancelled"):
+            message_id = self.enqueue(**{"from": "web"}, subject=f"subject {state}", state=state)
+            status, body = self.put(f"/api/messages/{message_id}", {"subject": "changed"})
+            self.assertEqual(status, 409, (state, body))
+            self.assertIn(state, body["error"])
+            self.assertEqual(self.row(message_id)["subject"], f"subject {state}")
+
+    def test_edit_rejects_agent_and_untrusted_provenance(self) -> None:
+        agent_message = self.enqueue(**{"from": "web"}, subject="agent row")
+        self.conn.execute(
+            "UPDATE messages SET sender = 'beta', category = NULL WHERE id = ?",
+            (agent_message,),
+        )
+        self.conn.commit()
+        status, body = self.put(f"/api/messages/{agent_message}", {"subject": "agent edit"})
+        self.assertEqual(status, 403, body)
+        self.assertIn("editable", body["error"])
+        self.assertEqual(self.row(agent_message)["subject"], "agent row")
+
+        untrusted_id = self.enqueue(**{"from": "web"}, subject="untrusted row")
+        untrusted_refs = {
+            "provenance": {"trusted": False, "site": "office", "sender": "peer", "auth_ok": True}
+        }
+        self.conn.execute(
+            "UPDATE messages SET refs_json = ? WHERE id = ?",
+            (json.dumps(untrusted_refs), untrusted_id),
+        )
+        self.conn.commit()
+        status, body = self.put(f"/api/messages/{untrusted_id}", {"body": "laundered"})
+        self.assertEqual(status, 403, body)
+        row = self.row(untrusted_id)
+        self.assertEqual(row["subject"], "untrusted row")
+        self.assertEqual(json.loads(row["refs_json"]), untrusted_refs)
+
+        # An operator-marked CLI/human message stays editable.
+        operator_id = self.enqueue(**{"from": "cli"}, subject="operator row")
+        self.conn.execute(
+            "UPDATE messages SET refs_json = ? WHERE id = ?",
+            (json.dumps({"operator": {"human": True, "source": "cli"}}), operator_id),
+        )
+        self.conn.commit()
+        status, body = self.put(f"/api/messages/{operator_id}", {"subject": "operator edit"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(operator_id)["subject"], "operator edit")
+
+    def test_edit_race_with_claimed_run_fails_cleanly(self) -> None:
+        message_id = self.enqueue(**{"from": "web"}, subject="about to start")
+        self.conn.execute(
+            "UPDATE messages SET state = 'claimed', claimed_at = ? WHERE id = ?",
+            (db.iso(), message_id),
+        )
+        self.conn.commit()
+        status, body = self.put(f"/api/messages/{message_id}", {"subject": "too late"})
+        self.assertEqual(status, 409, body)
+        self.assertIn("claimed", body["error"])
+        status, _ = self.post(
+            f"/api/messages/{message_id}/edit", {"body": "also too late"}
+        )
+        self.assertEqual(status, 409)
+
+        # A run row inserted while the state still says queued is a race too.
+        racy = self.enqueue(**{"from": "web"}, subject="racy")
+        self.conn.execute(
+            "INSERT INTO runs (id, message_id, agent, status, started_at)"
+            " VALUES ('run_race', ?, 'alpha', 'running', ?)",
+            (racy, db.iso()),
+        )
+        self.conn.commit()
+        status, body = self.put(f"/api/messages/{racy}", {"subject": "clobber"})
+        self.assertEqual(status, 409, body)
+        self.assertIn("claimed", body["error"])
+        self.assertEqual(self.row(racy)["subject"], "racy")
+
+    def test_edit_refuses_cross_origin_put(self) -> None:
+        message_id = self.enqueue(**{"from": "web"}, subject="origin check")
+        status, body = self.put(
+            f"/api/messages/{message_id}",
+            {"subject": "cross origin"},
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.row(message_id)["subject"], "origin check")
+
+    def test_queue_marks_only_queued_human_rows_editable(self) -> None:
+        web_id = self.enqueue(**{"from": "web"}, subject="human queued")
+        agent_id = self.enqueue(**{"from": "beta"}, subject="agent queued")
+        untrusted_id = self.enqueue(**{"from": "web"}, subject="untrusted queued")
+        self.conn.execute(
+            "UPDATE messages SET refs_json = ? WHERE id = ?",
+            (json.dumps({"provenance": {"trusted": False, "site": "office"}}), untrusted_id),
+        )
+        self.conn.commit()
+        status, _, raw = self.get("/api/queue?limit=20")
+        self.assertEqual(status, 200, raw)
+        payload = json.loads(raw)
+        items = {
+            item["id"]: item
+            for agent in payload["agents"]
+            for item in agent["items"]
+        }
+        self.assertTrue(items[web_id]["editable"])
+        self.assertFalse(items[agent_id]["editable"])
+        self.assertFalse(items[untrusted_id]["editable"])
+
     # -- review route ----------------------------------------------------
     def test_review_acknowledges_user_review_idempotently(self) -> None:
         reviewed = self.enqueue(state="user_review", type="report")
@@ -160,6 +361,98 @@ class WebAnswerTests(unittest.TestCase):
             [item["completed_at"] for item in history["messages"]],
             [stamps[second], stamps[untouched], stamps[first]],
         )
+
+    # -- answer read route ----------------------------------------------
+    def _answer_row(self, *, state: str = "user_answer", body: str = "The answer is 42.") -> str:
+        message_id = self.enqueue(type="question", subject="What is the answer?", state=state)
+        run_id = f"run_{message_id}"
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, status, result_json, started_at) "
+            "VALUES (?, ?, 'alpha', 'completed', ?, ?)",
+            (
+                run_id,
+                message_id,
+                json.dumps(
+                    {
+                        "status": "done",
+                        "summary": "answered",
+                        "answer": {"body": body, "format": "text"},
+                    }
+                ),
+                db.iso(),
+            ),
+        )
+        self.conn.commit()
+        return message_id
+
+    def test_answer_read_marks_done_and_is_idempotent(self) -> None:
+        answered = self._answer_row()
+        finished = "2026-12-24T12:00:00Z"
+        self.conn.execute(
+            "UPDATE messages SET completed_at = ? WHERE id = ?", (finished, answered)
+        )
+        self.conn.commit()
+        status, body = self.post(f"/api/messages/{answered}/answer/read", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "done")
+        self.assertTrue(body["read"])
+        row = self.row(answered)
+        self.assertEqual(row["state"], "done")
+        self.assertEqual(row["completed_at"], finished)
+        count = lambda: self.conn.execute(
+            "SELECT COUNT(*) AS n FROM audit WHERE action = 'message.answer_read' AND target = ?",
+            (answered,),
+        ).fetchone()["n"]
+        self.assertEqual(count(), 1)
+        # Already read is a no-op success with no second audit row.
+        status, body = self.post(f"/api/messages/{answered}/answer/read", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "done")
+        self.assertEqual(count(), 1)
+
+    def test_answer_read_rejects_non_answers(self) -> None:
+        report = self.enqueue(state="user_review", type="report", subject="a report")
+        queued = self.enqueue(subject="still queued")
+        done_task = self.enqueue(state="done", subject="done task")
+        for message_id, before in (
+            (report, "user_review"), (queued, "queued"), (done_task, "done"),
+        ):
+            status, body = self.post(f"/api/messages/{message_id}/answer/read", {})
+            self.assertEqual(status, 409, (message_id, body))
+            self.assertEqual(self.row(message_id)["state"], before)
+        # A report review still clears through the existing /review route.
+        status, body = self.post(f"/api/messages/{report}/review", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.row(report)["state"], "done")
+
+    def test_messages_and_queue_expose_answer_rows(self) -> None:
+        answered = self._answer_row()
+        status, _, raw = self.get("/api/messages?state=user_answer")
+        self.assertEqual(status, 200, raw)
+        payload = json.loads(raw)
+        self.assertEqual([item["id"] for item in payload["messages"]], [answered])
+        item = payload["messages"][0]
+        self.assertEqual(item["state"], "user_answer")
+        self.assertEqual(item["answer"]["body"], "The answer is 42.")
+        self.assertEqual(item["answer"]["format"], "text")
+
+        snapshot = web.queue_snapshot(
+            self.conn,
+            [(agent.name, agent.role) for agent in self.org.agents.values()],
+            4,
+        )
+        agents = {agent["name"]: agent for agent in snapshot["agents"]}
+        self.assertEqual(agents["alpha"]["user_answer"], 1)
+        self.assertEqual(agents["alpha"]["user_review"], 0)
+        row = next(item for item in agents["alpha"]["items"] if item["id"] == answered)
+        self.assertEqual(row["state"], "user_answer")
+        self.assertEqual(row["answer"]["body"], "The answer is 42.")
+
+        # The message detail carries the answer too.
+        status, _, raw = self.get(f"/api/messages/{answered}")
+        self.assertEqual(status, 200, raw)
+        detail = json.loads(raw)
+        self.assertEqual(detail["message"]["answer"]["body"], "The answer is 42.")
 
     # -- answer route ----------------------------------------------------
     def test_answer_requeues_thread_for_same_agent(self) -> None:
@@ -368,6 +661,10 @@ class WebAnswerTests(unittest.TestCase):
                     self.assertEqual(stored["recommendation"], recommendation)
 
     # -- /static/index.html ----------------------------------------------
+    # These four tests pin the legacy raw-asset route, which is served only
+    # when AGENTS_PANEL_STATIC_V2 is off; pin the flag so a host copilot.env
+    # with the split panel enabled cannot flip them to the on-mode 404.
+    @mock.patch.dict(os.environ, {"AGENTS_PANEL_STATIC_V2": "off"})
     def test_static_index_serves_checkout_bytes(self) -> None:
         raw = INDEX.read_bytes()
         status, headers, body = self.get("/static/index.html")
@@ -376,6 +673,7 @@ class WebAnswerTests(unittest.TestCase):
         self.assertEqual(body, raw)
         self.assertNotIn(b'name="agents-build"', body)
 
+    @mock.patch.dict(os.environ, {"AGENTS_PANEL_STATIC_V2": "off"})
     def test_static_index_requires_token(self) -> None:
         token = "s3cret-token"
         settings = Settings(home=self.home, file_env={}, env={"AGENTS_WEB_TOKEN": token})
@@ -393,6 +691,7 @@ class WebAnswerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.read(), INDEX.read_bytes())
 
+    @mock.patch.dict(os.environ, {"AGENTS_PANEL_STATIC_V2": "off"})
     def test_static_index_serves_crlf_bytes_unmodified(self) -> None:
         """A CRLF checkout must be served verbatim: read_text() would collapse CRLF to LF."""
         crlf_dir = Path(self._tmp.name) / "crlf-static"
@@ -406,6 +705,7 @@ class WebAnswerTests(unittest.TestCase):
         self.assertEqual(body, (crlf_dir / "index.html").read_bytes())
         self.assertIn(b"\r\n", body)
 
+    @mock.patch.dict(os.environ, {"AGENTS_PANEL_STATIC_V2": "off"})
     def test_static_index_falls_back_to_embedded_copy(self) -> None:
         missing = Path(self._tmp.name) / "no-static"
         with mock.patch.object(web, "STATIC_DIR", missing):

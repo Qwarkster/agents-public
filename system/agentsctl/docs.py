@@ -233,6 +233,8 @@ def doc_payload(home: Path, org: Org, slug: str, rel: str) -> dict:
         return {
             "project": slug,
             "path": shown,
+            "base": str(path.parent),
+            "root": str(root),
             "format": "text",
             "content": text,
             "bytes": size,
@@ -241,6 +243,8 @@ def doc_payload(home: Path, org: Org, slug: str, rel: str) -> dict:
     return {
         "project": slug,
         "path": shown,
+        "base": str(path.parent),
+        "root": str(root),
         "format": "html",
         "html": render_markdown(text),
         "bytes": size,

@@ -149,14 +149,15 @@ class PerVerbBudgetTests(unittest.TestCase):
             context_max_bytes_per_tool=None,
             context_max_bytes_by_verb=None,
         )
-        configured = context_budget.budget_for(
-            settings,
-            agent,
-            {
-                "context_max_bytes_per_tool": 20_000,
-                "context_max_bytes_by_verb": {"sed -n": 2_000, "grep": 0},
-            },
-        )
+        with mock.patch.dict("os.environ", {"AGENTS_EXPANSION_PROFILE": ""}):
+            configured = context_budget.budget_for(
+                settings,
+                agent,
+                {
+                    "context_max_bytes_per_tool": 20_000,
+                    "context_max_bytes_by_verb": {"sed -n": 2_000, "grep": 0},
+                },
+            )
         self.assertEqual(configured.verb_limit_for("bash sed -n"), 2_000)
         self.assertEqual(configured.verb_limit_for("bash grep"), 0)
         self.assertEqual(configured.verb_limit_for("bash tail"), 4_000)

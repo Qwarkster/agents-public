@@ -8,6 +8,7 @@ gaps 1-3 (15m cadence guard, freeze-aware 25-ready floor audit, contract citatio
 rule) are closed by the Track 4 slice on branch `agent/ops/si-guard-gaps` (PR #1595); the
 eligibility gates in section 1 remain unmet and `rewrite.freeze` stays
 `active=true` even after the five v2 flags went `on` at 2026-12-25T12:53:32Z (live 13:04:05Z).
+Updated 2026-12-31T03:30:00Z for the Track 3 phase 6 expansion-week close-out: the one-week shadow comparison is recorded in `docs/behaviour-contract.md` sec 14 and in the `AGENTS_EXPANSION_PROFILE` row below; baseline caps restored (expansion line removed, `copilot.env` sha `e998e9b1...`, supervisor restart 2026-12-31T03:35:52Z).
 
 Decision: the Track 4 deliverable 3 gate is **not met**. `rewrite.freeze` stays
 `active=true` (`mode=rewrite-slices`, `resume=Track 4`) and the SI loop stays on
@@ -22,11 +23,11 @@ gating conditions are audited in section 1; the cadence, 25-ready floor and cont
 | Track 3 phase | PR / merge time | Flag on main | State | Differential / shadow | Met? |
 |---|---|---|---|---|---|
 | 1 typed config and schedule store | #1570 merged 2026-12-23T11:21:25Z | none (direct store, inline fallback) | live | config/schedule tests pass; no flag to shadow | n/a, no router flag |
-| 2 guard engine v2 | #1574 merged 2026-12-23T13:17:37Z | `AGENTS_GUARD_ENGINE_V2` | default `off` (`system/agentsctl/guard_router.py:1-18`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058 build `e123a64`) | corpus differential on refreshed manifest `fa4d7d63...` (guard 45,230 / prompt 2,051 / result 1,639) compared=45,230 differences=0; host-day soak window Tfix=2026-12-24T09:04:48Z..2026-12-25T09:04:48Z (PR #1603 `7e88aeb`, `runtime/usage/shadow/track4_soak.window.json`); `runtime/usage/shadow/guard_engine_v2.jsonl` 9,327 rows / 9,326 `matched=true` / 1 `matched=false` at 2026-12-25T00:13:15Z waived by ruling `msg_17981846314388dad01`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907` (literal FAIL on waived row); shadow log stopped 13:03:34Z (14,066 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
-| 3 prompt builder v2 | #1576 merged 2026-12-23T13:58:11Z | `AGENTS_PROMPT_BUILDER_V2` | default `off` (`system/agentsctl/prompt_router.py:1-18`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | corpus shadow on refreshed manifest `fa4d7d63...` (guard 45,230 / prompt 2,051 / result 1,639): 1,903/1,903 byte-identical; Tfix window `runtime/usage/shadow/prompt_builder_v2.jsonl` 252/252 `matched=true`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907`; shadow log stopped 12:47:38Z (382 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
-| 4 runner stages v2 | #1577 merged 2026-12-23T15:59:16Z | `AGENTS_RUNNER_STAGES_V2` | default `off` (`system/agentsctl/runner_router.py:1-20`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | per-stage/router tests green; Tfix window `runtime/usage/shadow/runner_stages_v2.jsonl` 2,888/2,888 `matched=true`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907`; shadow log stopped 13:03:55Z (4,386 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
-| 5 CLI/metrics v2 | #1578 merged 2026-12-23T21:20:51Z (`ae4f102`) | `AGENTS_METRICS_V2` | default `off` (`system/agentsctl/metrics_router.py:30-40`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | `test_metrics_v2` and `test_concise_policy` green; canary `sched_metrics_v2_shadow` since 2026-12-24T10:45:35Z (PR #1601 `53dca90`): in-window 97/97 `matched=true` `flag=off`, 0 `matched=false`, 0 errors, `changed_blocks` empty; `sched_metrics_v2_soak_verify` 2026-12-25T11:15Z PASS 99/99, 97/97 slots, 0 errors (`msg_17981976185092f7408`); post-flip canary row 2026-12-25T13:15:25Z `flag=on` `matched=true` | **no** (earliest 2027-01-01T13:04:05Z) |
-| 6 expansion profile trial | #1579 merged 2026-12-23T18:15:21Z | `AGENTS_EXPANSION_PROFILE` | baseline default; trial cap profile, not a retirement router | tracked live expansion window 2026-12-24T03:15Z..2026-12-31T03:15Z under `AGENTS_EXPANSION_PROFILE=track3-expansion-2026-12` (`docs/behaviour-contract.md` sec 14, `runtime/usage/shadow/expansion_profile.window.json`, `sched_expansion_week_verify` 2026-12-31T03:30Z); comparison pending window end; close-out required before SI re-enable | **no** (dependency 2026-12-31T03:15Z, verify 03:30Z) |
+| 2 guard engine v2 | #1574 merged 2026-12-23T13:17:37Z | `AGENTS_GUARD_ENGINE_V2` | default `off` (`system/agentsctl/guard_router.py:1-21`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058 build `e123a64`) | corpus differential on refreshed manifest `fa4d7d63...` (guard 45,230 / prompt 2,051 / result 1,639) compared=45,230 differences=0; host-day soak window Tfix=2026-12-24T09:04:48Z..2026-12-25T09:04:48Z (PR #1603 `7e88aeb`, `runtime/usage/shadow/track4_soak.window.json`); `runtime/usage/shadow/guard_engine_v2.jsonl` 9,327 rows / 9,326 `matched=true` / 1 `matched=false` at 2026-12-25T00:13:15Z waived by ruling `msg_17981846314388dad01`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907` (literal FAIL on waived row); shadow log stopped 13:03:34Z (14,066 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
+| 3 prompt builder v2 | #1576 merged 2026-12-23T13:58:11Z | `AGENTS_PROMPT_BUILDER_V2` | default `off` (`system/agentsctl/prompt_router.py:1-20`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | corpus shadow on refreshed manifest `fa4d7d63...` (guard 45,230 / prompt 2,051 / result 1,639): 1,903/1,903 byte-identical; Tfix window `runtime/usage/shadow/prompt_builder_v2.jsonl` 252/252 `matched=true`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907`; shadow log stopped 12:47:38Z (382 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
+| 4 runner stages v2 | #1577 merged 2026-12-23T15:59:16Z | `AGENTS_RUNNER_STAGES_V2` | default `off` (`system/agentsctl/runner_router.py:1-21`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | per-stage/router tests green; Tfix window `runtime/usage/shadow/runner_stages_v2.jsonl` 2,888/2,888 `matched=true`, 0 errors; `sched_track4_soak_verify` 2026-12-25T09:17Z effective PASS `msg_179819203033555d907`; shadow log stopped 13:03:55Z (4,386 rows) | **no** (earliest 2027-01-01T13:04:05Z) |
+| 5 CLI/metrics v2 | #1578 merged 2026-12-23T21:20:51Z (`ae4f102`) | `AGENTS_METRICS_V2` | default `off` (`system/agentsctl/metrics_router.py:32-42`); `on` live since 2026-12-25T13:04:05Z (flipped 12:53:32Z; supervisor pid 2461058) | `test_metrics_v2` and `test_concise_policy` green; canary `sched_metrics_v2_shadow` since 2026-12-24T10:45:35Z (PR #1601 `53dca90`): in-window 97/97 `matched=true` `flag=off`, 0 `matched=false`, 0 errors, `changed_blocks` empty; `sched_metrics_v2_soak_verify` 2026-12-25T11:15Z PASS 99/99, 97/97 slots, 0 errors (`msg_17981976185092f7408`); post-flip canary row 2026-12-25T13:15:25Z `flag=on` `matched=true` | **no** (earliest 2027-01-01T13:04:05Z) |
+| 6 expansion profile trial | #1579 merged 2026-12-23T18:15:21Z | `AGENTS_EXPANSION_PROFILE` | baseline default; trial cap profile, not a retirement router | tracked live expansion window 2026-12-24T03:15Z..2026-12-31T03:15Z under `AGENTS_EXPANSION_PROFILE=track3-expansion-2026-12` (`docs/behaviour-contract.md` sec 14, `runtime/usage/shadow/expansion_profile.window.json`, `sched_expansion_week_verify` 2026-12-31T03:30Z); one-week shadow close-out recorded 2026-12-31T03:30Z: window 2026-12-24T03:15Z..2026-12-31T03:15Z baseline 3 runs (2 completed, 1 failed; completion rate 0.6667; 0.3333 failures per run; $1.3825; 0 merges; cost per merge null) vs expansion 2,204 runs (1,989 completed, 189 failed; completion rate 0.9025; 0.0858 failures per run; $158.8177; 120 merges; $1.3235 per merge); baseline caps restored 2026-12-31T03:35Z; close-out complete before SI re-enable | **no** (earliest 2027-01-01T13:04:05Z; expansion close-out recorded 2026-12-31T03:30Z) |
 | 6 web panel static v2 (switch prep) | #1588 merged 2026-12-23T21:40:03Z (`cd8c77a`) | `AGENTS_PANEL_STATIC_V2` | default `off` (split `static/panel/` shell/assets); `on` live since 2026-12-25T13:04:03Z (flipped 12:53:32Z; web pid 2461061 build `e123a64`); canary `sched_panel_static_shadow` every 15m on home | `runtime/usage/shadow/panel_static_v2.jsonl` host-day 96/96 and verdict 112/112 `matched=true`, 0 errors, `flag=off` (`sched_panel_static_soak_verify` 2026-12-25T01:30Z PASS `msg_1798175178341e5af89`); post-flip canary row 2026-12-25T13:16:25Z `flag=on` `matched=true` | **no** (earliest 2027-01-01T13:04:03Z) |
 
 All five v2 router flags are now `on`: the four supervisor-served flags
@@ -47,14 +48,14 @@ seven-day clock starts at the observed live starts, not the file edit:
 static, so each earliest retirement date is 2027-01-01T13:04:05Z (panel
 2027-01-01T13:04:03Z). The phase 6 expansion window still ends
 2026-12-31T03:15Z (`sched_expansion_week_verify` 2026-12-31T03:30Z) and is a
-precondition dependency for re-enable; the Track 3 condition cannot be met before 2027-01-01T13:04:05Z (`docs/rewrite-retirement-audit.md:44-48` records the same dates).
+precondition dependency for re-enable; the Track 3 condition cannot be met before 2027-01-01T13:04:05Z (`docs/rewrite-retirement-audit.md:50-54` records the same dates).
 
 ### Condition 2: Track 4 D2 actually retired the old modules (zero router flags left)
 
 Track 4 D2 PR #1581 merged 2026-12-23T19:34:39Z as `35a3ef6` and delivered
 `docs/rewrite-retirement-audit.md`, a **deferred retirement audit**: zero router
 flags removed and zero old modules deleted (refreshed 2026-12-25 at origin/main
-`e123a64`: `docs/rewrite-retirement-audit.md:10-37`, `:91-108`).
+`e123a64`; anchors refreshed 2026-12-28: `docs/rewrite-retirement-audit.md:13-43`, `:99-114`).
 The five `on` router flags and their old files remain in the tree
 (`system/hooks/guard-tool.py`, `system/agentsctl/prompts.py`,
 `system/agentsctl/runner.py`, `system/agentsctl/cli.py`,
@@ -62,7 +63,7 @@ The five `on` router flags and their old files remain in the tree
 Track 4 deliverable 3 gate, a deferred retirement audit does not count. **Not met.**
 
 Earliest eligible date for the loop re-enable: **2027-01-01T13:04:05Z** at the
-earliest (matching `docs/rewrite-retirement-audit.md:44-48`, `:104-107`), and
+earliest (matching `docs/rewrite-retirement-audit.md:50-54`, `:113-114`), and
 only after (a) the 2026-12-31T03:15Z expansion window end and
 `sched_expansion_week_verify` close-out at 2026-12-31T03:30Z are recorded green,
 (b) each flag completes seven consecutive days `on` from its observed live
@@ -119,9 +120,9 @@ ok=true, unread=0 (read=19, local_override=3)
   (`docs match registry: every 15m, --max-tokens 250000000,
   --override-tokens 250000000`).
 - **Freeze**: `rewrite.freeze` is `active=true`; the guard reports
-  `rewrite_freeze=true` and `backlog_idle=true` (`system/agentsctl/cli.py:6742-6768`).
+  `rewrite_freeze=true` and `backlog_idle=true` (`system/agentsctl/cli.py:6947-7005`).
 - **Backlog ready count**: **0 `ready`** rows against the 25-`ready` floor
-  (`org/SELF-IMPROVEMENT.md:23-31`, `:188-191`). 20 rows are parked `pending`,
+  (`org/SELF-IMPROVEMENT.md:23`, `:188-191`). 20 rows are parked `pending`,
   1 is `in_progress` (SI-221), 1 is `gated`. The floor is short by 25 rows.
 - **Contract citation**: 0 of 249 backlog rows cite `docs/behaviour-contract.md`
   or a contract section in the Item or Notes cell (`grep -c behaviour-contract
@@ -155,22 +156,22 @@ Closed 2026-12-23 on branch `agent/ops/si-guard-gaps` (PR #1595); the deferred a
 records the pre-slice state. The freezes, schedules and backlog rows are
 unchanged.
 
-1. **15m cadence is not enforced by the guard.** `system/agentsctl/selfcheck.py:469-534`
+1. **15m cadence is not enforced by the guard.** `system/agentsctl/selfcheck.py:506-583`
    (`doc-drift`, lines 437-534) only compares the cadence/caps documented in
    `org/SELF-IMPROVEMENT.md` with the live schedule store; it is a documentation
-   check, not a guard refusal. `work has-work` (`system/agentsctl/cli.py:6676-6768`)
+   check, not a guard refusal. `work has-work` (`system/agentsctl/cli.py:6881-7005`)
    does not check `sched_self_improvement.every == 15m` or `enabled == true`. Gap:
    the eligible slice must make the guard check the 15m cadence and `enabled` in
    `system/config/schedules.json` (and keep `doc-drift` in agreement).
 2. **25-ready floor is not enforced.** `backlog.counts()` reports `ready`
-   (`system/agentsctl/backlog.py:185-199`) and `next_ready()` picks the first ready
+   (`system/agentsctl/backlog.py:193-207`) and `next_ready()` picks the first ready
    row (`:201-211`), but `work has-work` counts only `in_progress` rows for
    `--backlog-max-in-progress` and has no floor refusal/audit
-   (`system/agentsctl/cli.py:6742-6768`); `backlog add`/`set-status` do not enforce
+   (`system/agentsctl/cli.py:6947-7005`); `backlog add`/`set-status` do not enforce
    a floor either. Gap: the guard must check that the backlog holds at least 25
-   `ready` rows (the floor in `org/SELF-IMPROVEMENT.md:23-31`, `:188-191`).
+   `ready` rows (the floor in `org/SELF-IMPROVEMENT.md:23`, `:188-191`).
 3. **Contract citation rule is absent.** `backlog.py` parse/counts/next_ready/add
-   (`system/agentsctl/backlog.py:1-120`, `185-211`, `701-760`) have no check for a
+   (`system/agentsctl/backlog.py:1-128`, `185-211`, `701-760`) have no check for a
    `docs/behaviour-contract.md` section reference in the row or Notes; there is no
    guard that refuses or audits an uncited row. Gap: add the explicit rule that SI
    rows must cite a contract section (a section reference in the row/Notes) and a

@@ -118,6 +118,27 @@ class KillPreflightTests(unittest.TestCase):
     def test_non_shell_tool_is_untouched(self) -> None:
         self.assertIsNone(self._run(self._shell("kill $PID", tool="view")))
 
+    def test_same_script_job_pid_variable_passes(self) -> None:
+        self.assertIsNone(
+            self._run(self._shell("server & pid=$!; curl -s localhost; kill $pid"))
+        )
+        self.assertIsNone(self._run(self._shell("SRV=$!; kill \"$SRV\"")))
+
+    def test_pidfile_substitution_and_assignment_pass(self) -> None:
+        self.assertIsNone(self._run(self._shell("kill $(cat /tmp/srv.pid)")))
+        self.assertIsNone(
+            self._run(self._shell("pid=$(cat /tmp/srv.pid); kill $pid"))
+        )
+
+    def test_unknown_variable_denial_has_improved_hint(self) -> None:
+        denial = self._run(self._shell("kill $UNKNOWN_PID"))
+        self.assertIsNotNone(denial)
+        assert denial is not None
+        self.assertEqual(denial["rule"], "deny_kill_non_numeric_pid")
+        self.assertIn("numeric PID", denial["reason"])
+        self.assertIn("separate call", denial["reason"])
+        self.assertIn("pidfile", denial["reason"])
+
     def test_rule_can_be_disabled(self) -> None:
         config = self._write_config({"deny_kill_non_numeric_pid": False})
         self.assertIsNone(self._run(self._shell("kill $PID"), config=config))

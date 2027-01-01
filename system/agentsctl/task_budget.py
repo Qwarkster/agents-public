@@ -65,9 +65,9 @@ def limit_for(settings=None, org=None) -> int:
 
 def tokens_used(tokens: dict | None) -> int:
     """Canonical total tokens for one run's stored ``tokens_json``."""
-    from . import metrics
+    from . import metrics_shared
 
-    return int(metrics.token_split(tokens if isinstance(tokens, dict) else {})["total"])
+    return int(metrics_shared.token_split(tokens if isinstance(tokens, dict) else {})["total"])
 
 
 def root_tokens(conn, root_id: str | None) -> int:

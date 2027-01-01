@@ -48,6 +48,7 @@ def claim_enqueue(
     message_type: str,
     current_state: str | None,
     error: str | None,
+    has_answer: bool = False,
 ) -> ClaimEnqueuePlan:
     """Decide the message's final state and how the runner applies it."""
     state = "done"
@@ -55,7 +56,11 @@ def claim_enqueue(
         state = "needs_input"
     elif result_status == "failed":
         state = "failed"
-    elif message_type in {"report", "question"}:
+    elif has_answer or message_type == "question":
+        # A dedicated answer parks in its own pending state so the panel's
+        # Answer tab is separate from report reviews (user_review).
+        state = "user_answer"
+    elif message_type == "report":
         state = "user_review"
     finished_elsewhere = False
     if current_state == "cancelled":
@@ -118,8 +123,9 @@ def validate_result(
     result_schema: dict | None = None,
     repo_work: bool = False,
     verify_enforced: bool = False,
+    message_type: str | None = None,
 ) -> ResultValidation:
-    """Parse and validate result.json: shape, schema, verify requirement."""
+    """Parse and validate result.json: shape, schema, verify, answer requirement."""
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -133,6 +139,9 @@ def validate_result(
     errors = result_guard.verify_required_errors(
         data, repo_work=repo_work, enforce=verify_enforced
     )
+    if errors:
+        return ResultValidation(None, tuple(errors))
+    errors = result_guard.answer_required_errors(data, message_type=message_type)
     if errors:
         return ResultValidation(None, tuple(errors))
     try:
@@ -342,12 +351,15 @@ def question_event(
     external_sender: bool,
     question_asked: bool,
     review_notified: bool,
+    answer_notified: bool = False,
 ) -> str:
     """Pick the outbound email event for a finished run ('' means none)."""
     if result_status in {"needs_input", "blocked"} and has_questions:
         return "" if question_asked else "needs_input"
     if result_status in {"needs_input", "blocked"}:
         return "" if review_notified else "user_review"
+    if message_state == "user_answer":
+        return "" if answer_notified else "user_answer"
     if message_state == "user_review":
         return "" if review_notified else "user_review"
     if message_state == "dead":

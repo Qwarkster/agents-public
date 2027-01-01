@@ -387,6 +387,8 @@ class RunTrace:
                 "skill_loads",
                 "skill_body_cap",
                 "skill_body_warnings",
+                "preflight_bytes",
+                "preflight_cap",
                 "repo_map_bytes",
                 "repo_map_cap",
                 "repo_map_files",

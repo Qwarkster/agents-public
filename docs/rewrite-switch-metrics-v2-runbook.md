@@ -1,39 +1,45 @@
 # AGENTS_METRICS_V2 switch-on and rollback runbook
 
-Status: current, owner `ops`, author `generalist`, 2026-12-24. Docs-only: this
-page flips no flag and edits no code, `org.json`, `copilot.env`,
-`rewrite.freeze`, schedule or SI row. Companion to
-`docs/rewrite-switch-runbook.md` (the four static/v2 Track 4 switches).
+Status: current (refreshed 2026-12-28 against origin/main `c3c4991`), owner
+`ops`, author `generalist`, 2026-12-24. Docs-only: this page flips no flag and
+edits no code, `org.json`, `copilot.env`, `rewrite.freeze`, schedule or SI row.
+Companion to `docs/rewrite-switch-runbook.md` (the four static/v2 Track 4
+switches).
 
-Summary: `AGENTS_METRICS_V2` stays unset/off until the `sched_metrics_v2_shadow`
-canary host-day verdict at 2026-12-25T11:15Z is green; then only a host operator
-may add `AGENTS_METRICS_V2=on` to `copilot.env` and queue a restart. Keep it `on`
-for one week with a green comparison before any retirement, so the earliest
-retirement is 2027-01-01 if flipped on 2026-12-25 after the verdict.
+Summary: `AGENTS_METRICS_V2` is `on` since 2026-12-25T12:53:32Z (live
+2026-12-25T13:04:05Z, `copilot.env:41`) after the green 2026-12-25T11:15Z
+`sched_metrics_v2_shadow` host-day verdict (99/99, 97/97 slots). Keep it `on`
+for one week with a green comparison before any retirement; earliest retirement
+is 2027-01-01T13:04:05Z. The pre-switch prerequisites and the flip/rollback
+steps below remain as the record.
 
 ## 1. Flag, router and current state
 
 | Item | Value |
 |---|---|
-| Flag / modes | `AGENTS_METRICS_V2`, `off` (default) / `shadow` / `on`; unset or malformed values normalize to `off` (`metrics_router.py:30-50`) |
-| Current env | absent from `/home/user/projects/agents/copilot.env` (host-local, not committed), so `off`; no `org.json` key |
-| Router | `metrics_router.py:97-129`; `on` calls `metrics_v2.snapshot` and falls back to legacy on exception (`:109-113`) |
-| Callers | `./agentsctl metrics` (`cli.py:9054-9074`); panel `/api/metrics` and `/metrics` (`web.py:642-647`, `_metrics` `web.py:895-904`) |
-| Shadow canary | `sched_metrics_v2_shadow` (`system/config/schedules.json:70-79`, job `metrics-v2-shadow`, every 15m, home, PR #1601 `53dca90`); code `metrics_shadow.py:1-27` |
+| Flag / modes | `AGENTS_METRICS_V2`, `off` (default) / `shadow` / `on`; unset or malformed values normalize to `off` (`metrics_router.py:42-52`) |
+| Current env | `AGENTS_METRICS_V2=on` at `/home/user/projects/agents/copilot.env:41` (host-local, not committed; flipped 2026-12-25T12:53:32Z, live 13:04:05Z); no `org.json` key |
+| Router | `metrics_router.py:99-137` (`decide`) and `:140-154` (`snapshot`); `on` calls `metrics_v2.snapshot` and falls back to legacy on exception (`:111-121`) |
+| Callers | `./agentsctl metrics` (`cli.py:9360-9384`); panel `/api/metrics` and `/metrics` (`web.py:749-754`, `_metrics` `web.py:1011-1020`) |
+| Shadow canary | `sched_metrics_v2_shadow` (`system/config/schedules.json:83-91`, job `metrics-v2-shadow`, every 15m, home, PR #1601 `53dca90`); code `metrics_shadow.py:140-253` (`build_record` `:140-204`, `run` `:205-253`) |
 | Canary log | `runtime/usage/shadow/metrics_v2.jsonl`, keys-and-hashes only (digests, byte sizes, `changed_blocks`, `matched`, `error`, `check`, `flag`, `ts`) |
 | Window | host-day 2026-12-24T10:45:35Z..2026-12-25T10:45:35Z from the first live scheduled row (`runtime/usage/shadow/metrics_v2.window.json`); the 2026-12-24T05:30:09Z row is pre-schedule and excluded |
-| Soak verdict | one-shot `sched_metrics_v2_soak_verify` (`system/config/schedules.json:110-124`, cron `15 11 25 12 *` UTC, 2026-12-25T11:15Z), added by ops slice `msg_17981188289176c8fa9` (PR #1608); reports to `main` |
-| Old modules | `system/agentsctl/cli.py` and `system/agentsctl/metrics.py` stay live until retirement (`docs/rewrite-retirement-audit.md:75-76`, sec 3 `:91-108`) |
-| Contract | `docs/behaviour-contract.md:568-595` (CLI/metrics v2), `:751-756` (panel reads the same views) |
+| Soak verdict | one-shot `sched_metrics_v2_soak_verify` (`system/config/schedules.json:123-136`, cron `15 11 25 12 *` UTC, 2026-12-25T11:15Z), added by ops slice `msg_17981188289176c8fa9` (PR #1608); reports to `main` |
+| Old modules | `system/agentsctl/cli.py` and `system/agentsctl/metrics.py` stay live until retirement (`docs/rewrite-retirement-audit.md:80-81`, sec 3 `:96-112`) |
+| Contract | `docs/behaviour-contract.md:645-681` (CLI/metrics v2), `:836-843` (panel reads the same views) |
 
 At 2026-12-24T13:31Z the canary had 12 `matched=true` rows, 0 `matched=false`, 0
-errors since 2026-12-24T10:45:35Z (`docs/rewrite-retirement-audit.md:48`).
-Router `shadow` mode writes one row per metrics call (`metrics_router.py:114-129`);
-the scheduled canary writes its rows regardless of flag (`metrics_shadow.py:81-115`).
+errors since 2026-12-24T10:45:35Z (`docs/rewrite-retirement-audit.md:53`; the
+pre-flip baseline; post-flip rows carry `flag=on` `matched=true`).
+Router `shadow` mode writes one row per metrics call (`metrics_router.py:122-137`);
+the scheduled canary writes its rows regardless of flag, stamping the current
+mode in the row (`metrics_shadow.py:201,233`; `run` `:205-253`).
 
-## 2. Prerequisites (all must hold before the edit)
+## 2. Prerequisites (pre-flip record; the flip landed 2026-12-25T12:53:32Z)
 
-1. **`AGENTS_METRICS_V2` stays unset/off in `copilot.env`.** Confirm:
+1. **Pre-flip state: `AGENTS_METRICS_V2` was unset/off in `copilot.env` until
+   the 2026-12-25T12:53:32Z flip; it is now `on` at `copilot.env:41`.** Confirm
+   the current state:
    `grep -n '^AGENTS_METRICS_V2=' /home/user/projects/agents/copilot.env || echo "unset (off)"`.
 2. **Canary host-day green.** `sched_metrics_v2_soak_verify` fires
    2026-12-25T11:15Z and reports to `main`; require 0 `matched=false`, 0 `error`,
@@ -50,9 +56,9 @@ the scheduled canary writes its rows regardless of flag (`metrics_shadow.py:81-1
    ```
 3. **No flip before the verdict.** After a green verdict the earliest legal flip
    is 2026-12-25T11:15Z; one week `on` with a green comparison is required before
-   retirement, so the earliest retirement is 2027-01-01 if flipped on 2026-12-25
-   (`docs/rewrite-retirement-audit.md:104-107`). Old `cli.py` and `metrics.py`
-   stay live until that retirement PR.
+   retirement, so the earliest retirement is 2027-01-01T13:04:05Z after a flip
+   on 2026-12-25 (`docs/rewrite-retirement-audit.md:103-112`). Old `cli.py` and
+   `metrics.py` stay live until that retirement PR.
 4. **Tests and config.**
    ```bash
    python3 -m unittest system.tests.test_metrics_v2 -v
@@ -66,7 +72,7 @@ the scheduled canary writes its rows regardless of flag (`metrics_shadow.py:81-1
 
 1. **Operator edit only** `/home/user/projects/agents/copilot.env` (never
    committed): append `AGENTS_METRICS_V2=on`, mode 0600. Agent writes and shell
-   redirects into `copilot.env` are denied (`org/WORKFLOWS.md:200-202`); an
+   redirects into `copilot.env` are denied (`org/WORKFLOWS.md:201-203`); an
    agent queues the restart instead (`README.md:168-170`).
 2. **Queue a restart so both units reload the environment.** Both
    `agentsctl.service` and `agentsctl-web.service` use
@@ -91,31 +97,31 @@ the scheduled canary writes its rows regardless of flag (`metrics_shadow.py:81-1
    `./agentsctl metrics --format json > /dev/null`,
    `curl -fsS http://127.0.0.1:8787/api/metrics > /dev/null` and
    `curl -fsS http://127.0.0.1:8787/metrics | head -3`. `on` routes all three
-   through `metrics_v2.snapshot` (`metrics_router.py:109-113`); a v2 exception
+   through `metrics_v2.snapshot` (`metrics_router.py:111-113`); a v2 exception
    silently falls back to legacy, so also run `system.tests.test_metrics_v2` and
    confirm the payload shape is unchanged. Record flip timestamp, new pid/build
    and output in the run journal.
 5. **Watch the log.** In `on` mode the router no longer appends per-call shadow
-   rows (`metrics_router.py:109-113` returns before the write at `:121-128`).
-   `sched_metrics_v2_shadow` still appends 15m dual-compute rows tagged
-   `flag:"on"` (`metrics_shadow.py:76-77,102`); that stream is the one-week
+   rows (`metrics_router.py:111-113` returns before the shadow write at
+   `:122-137`). `sched_metrics_v2_shadow` still appends 15m dual-compute rows
+   tagged `flag:"on"` (`metrics_shadow.py:201,233`); that stream is the one-week
    comparison evidence, so expect the file to grow from the canary only.
 
 ## 4. Rollback to off (or shadow)
 
 1. Operator edits `copilot.env`: set `AGENTS_METRICS_V2=off`, set `shadow`, or
    remove the line. All are valid; a malformed value normalizes to `off`
-   (`metrics_router.py:40-50`). Use `shadow` only if per-call comparison rows
+   (`metrics_router.py:42-52`). Use `shadow` only if per-call comparison rows
    are wanted again.
 2. Queue or perform the same restart as step 3.2; the supervisor drains and the
    panel restarts.
 3. Verify: new `supervisor started` line, `restart status` running, live env
    shows `off`/`shadow`/absent, and `./agentsctl metrics` plus `/api/metrics`
-   and `/metrics` return the legacy payload (`metrics_router.py:107-108`). New
+   and `/metrics` return the legacy payload (`metrics_router.py:109-110`). New
    canary rows then carry `flag:"off"` (or `"shadow"`); `shadow` also resumes
-   per-call comparison rows (`:114-129`).
+   per-call comparison rows (`:122-137`).
 4. On-mode failures already fall back to legacy inside the router
-   (`metrics_router.py:109-113`); rollback is still the flag edit plus restart.
+   (`metrics_router.py:111-121`); rollback is still the flag edit plus restart.
    No code revert or flag removal is needed; old files stay until retirement.
 
 ## 5. Never touch and limits
@@ -123,8 +129,12 @@ the scheduled canary writes its rows regardless of flag (`metrics_shadow.py:81-1
 This flip or its rollback must not edit `system/config/org.json`, any schedule
 in `system/config/schedules.json`, `rewrite.freeze`, or SI rows. No `org.json`
 key exists or is added; the router is the only flag reader and reads the process
-environment. `sched_metrics_v2_soak_verify` and `sched_metrics_v2_shadow` stay
-enabled as the evidence stream.
+environment. Both rows are enabled at origin/main `c3c4991`: the one-shot
+`sched_metrics_v2_soak_verify` (`schedules.json:123-136`) is the historical
+2026-12-25T11:15Z record, and the 15m `sched_metrics_v2_shadow` canary
+(`schedules.json:83-91`) stays enabled through the 2027-01-01T13:04:05Z gate
+and retires post-gate with its legacy baseline (audit sec 4 canary retirement
+decision list).
 
 This page covers `AGENTS_METRICS_V2` only; the four static/v2 switches are in
 `docs/rewrite-switch-runbook.md`, while `AGENTS_EXPANSION_PROFILE` and the

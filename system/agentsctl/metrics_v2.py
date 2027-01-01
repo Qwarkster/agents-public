@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import db, metrics_views
-from .metrics import (
+from .metrics_shared import (
     TASK_ROLLUP_LIMIT,
     TOKEN_ROLLUP_KEYS,
     UNATTRIBUTED_MODEL,
@@ -70,6 +70,8 @@ def snapshot(
     home: Path | None = None,
     now: datetime | None = None,
     project: str | None = None,
+    deliverables_frozen: dict | None = None,
+    frozen_now: datetime | None = None,
 ) -> dict:
     days = max(1, min(int(days), 365))
     metrics_views.install(conn)
@@ -77,7 +79,11 @@ def snapshot(
     # ``rate_now`` is only a test seam for the rate window; the run window
     # still starts from the live clock below.
     rate_now = now
-    now = db.utcnow()
+    # A dual read (legacy + v2 shadow) passes one frozen clock so both
+    # snapshots share every window edge; public callers keep the live clock.
+    now = _utc_datetime(frozen_now) or db.utcnow()
+    if rate_now is None and frozen_now is not None:
+        rate_now = now
     # Start the run window at the first bucket rather than ``now - days``.
     # Buckets are anchored to UTC midnight (daily) or the bucket width, so a
     # window measured back from "now" leaves part of a leading bucket before
@@ -97,7 +103,7 @@ def snapshot(
         # ``metrics_messages`` SQL view, keeping the same window and edges.
         message_counts = metrics_views.message_counts(conn, since)
         queue_counts = metrics_views.queue_counts(conn)
-    oldest = metrics_views.oldest_queued(conn) if has_messages else None
+    oldest = metrics_views.oldest_queued(conn, now=now) if has_messages else None
     queued = queue_counts.get("queued", 0)
     running = queue_counts.get("running", 0) + queue_counts.get("claimed", 0)
 
@@ -739,7 +745,11 @@ def snapshot(
         bucket["est_usd"] = round(bucket["est_usd"], 6)
     context_totals["segment_cost"] = segment_cost_assumption()
     deliverable_block = deliverables(
-        home, since=since, until=db.iso(now), usd=cost_totals["usd"]
+        home,
+        since=since,
+        until=db.iso(now),
+        usd=cost_totals["usd"],
+        inputs=deliverables_frozen,
     )
 
     data = {
@@ -749,7 +759,7 @@ def snapshot(
         "messages": message_counts,
         "queued": queued,
         "running": running,
-        "oldest_queued_seconds": _seconds_since(oldest["created_at"] if oldest else None),
+        "oldest_queued_seconds": _seconds_since(oldest["created_at"] if oldest else None, now=now),
         "runs": {
             "total": len(run_rows),
             "by_status": runs_by_status,
@@ -804,7 +814,7 @@ def snapshot(
         # the state even if a payload ever lacks cost.current_peak.
         "peak_window": _effective_peak_window().describe(),
         # SI-074: scheduled ticks moved out of the paid peak window.
-        "deferred_by_window": deferred_by_window(conn, days=days),
+        "deferred_by_window": deferred_by_window(conn, days=days, now=now),
         "models": [models_totals[key] for key in sorted(models_totals)],
         "models_coverage": models_coverage,
         "context": context_totals,
@@ -826,7 +836,7 @@ def snapshot(
         # (metrics.tool_output.*), same numbers as "context".
         "tool_output": context_totals,
         "nano_aiu": nano_aiu_total,
-        "cancellations": cancellations(conn, days=days),
+        "cancellations": cancellations(conn, days=days, now=now),
         "agents": [agents[name] for name in sorted(agents)],
         "daily": [daily[day] for day in sorted(daily)],
         # Intraday token series for the panel: 1h buckets for 1d, 4h for 3d,
@@ -845,5 +855,5 @@ def snapshot(
         "cost_per_artifact": deliverable_block["cost_per_artifact"],
     }
     if schedules:
-        data["schedules"] = schedule_costs(conn, days=days)
+        data["schedules"] = schedule_costs(conn, days=days, now=now)
     return data

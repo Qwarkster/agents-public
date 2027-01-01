@@ -30,6 +30,12 @@ agents/*/work/
 shared/memory/
 shared/reports/
 
+# root-level agent output (misplaced QA/scratch artifacts). Deliverables belong
+# under agents/<agent>/artifacts/ or runtime/artifacts/; an untracked root
+# artifacts/ blocked checkout_guard.recover() on 2026-12-28 and crash-looped
+# the supervisor. Ignored and treated as bookkeeping by the guard.
+/artifacts/
+
 # agent scratch worktrees: full repo copies, never committed. Leaving them
 # visible made tgrep index 118k throwaway files and grow a 3.9 GB cache.
 agents/*/worktrees/

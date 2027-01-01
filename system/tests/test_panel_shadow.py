@@ -14,11 +14,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-for _ambient in [key for key in os.environ if key.startswith("AGENTS_")]:
-    del os.environ[_ambient]
-
+# Import both before stripping the ambient AGENTS_* env so the corpus path is
+# still readable (unittest imports every Step 2 suite before any test runs, and
+# a bare loop here used to delete AGENTS_PROMPT_CORPUS for later modules).
 from agentsctl import db, panel_router, panel_shadow, scheduler, shadow, web  # noqa: E402
 from agentsctl.config import Org, Settings  # noqa: E402
+
+_CORPUS_ENV = {key: os.environ[key] for key in
+               ("AGENTS_PROMPT_CORPUS", "AGENTS_CORPUS_DIR") if key in os.environ}
+for _ambient in [key for key in os.environ if key.startswith("AGENTS_")]:
+    del os.environ[_ambient]
+os.environ.update(_CORPUS_ENV)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

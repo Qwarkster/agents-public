@@ -86,6 +86,13 @@ GUARD_APPROVE_REASON = (
     " shell may not approve its own blocked call; ask the human at the"
     " keyboard to run guard approve"
 )
+FORCE_PUSH_REASON = (
+    "force-push is forbidden: it can rewrite a shared branch; any --force,"
+    " --force-with-lease, -f or a leading '+' force refspec such as"
+    " +HEAD:refs/heads/x is denied. Use a merge commit instead:"
+    " `git merge origin/main` into your branch and push without force"
+    " (shared memory key org.force-push-forbidden-use-merge-commit)"
+)
 RULE_BASH_READ_REASON = "deny_bash_read"
 RULE_GUARD_ROUTED = "guard_routed"
 RULE_GUARD_APPROVED = "guard_approved"
@@ -1049,20 +1056,12 @@ SEND_OPERATOR_BOOL_FLAGS = {
 SEND_OPERATOR_FLAGS = SEND_OPERATOR_VALUE_FLAGS | SEND_OPERATOR_BOOL_FLAGS
 
 
-def _read_body_file(path: str, cwd: str) -> str | None:
-    """Text of ``path``; ``None`` when it cannot be inspected.
-
-    ``""`` is a genuinely empty path, ``-`` (stdin), an unreadable file, a file
-    larger than ``MAX_BODY_BYTES`` and a non-regular file such as ``/dev/stdin``
-    or a FIFO all yield ``None`` so a caller that must stay fail-closed can deny
-    instead of treating unread content as an empty, harmless body. Refusing a
-    too-large file keeps the scan from truncating, and refusing non-regular
-    files keeps opening a FIFO from blocking the hook.
-    """
+def _resolve_body_path(path: str, cwd: str) -> str:
+    """Expand ``$TMPDIR``/``$HOME`` and resolve ``path`` like the shell does."""
     if not path:
         return ""
     if path == "-":
-        return None
+        return "-"
     for name in ("TMPDIR", "HOME"):
         value = os.environ.get(name) or ""
         if value:
@@ -1070,6 +1069,130 @@ def _read_body_file(path: str, cwd: str) -> str | None:
     resolved = os.path.expanduser(path)
     if not os.path.isabs(resolved) and cwd:
         resolved = os.path.join(cwd, resolved)
+    return os.path.normpath(resolved)
+
+
+def _shell_words(line: str) -> list[str]:
+    """Shell-word split with punctuation, so redirects tokenize cleanly."""
+    try:
+        lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except ValueError:
+        return line.split()
+
+
+def _redirect_target(words: list[str]) -> str:
+    """File a redirect (or ``tee``) writes on one header line, or ""."""
+    target = ""
+    for index, word in enumerate(words):
+        if word in {">", ">>", ">|"} and index + 1 < len(words):
+            candidate = words[index + 1]
+            if candidate and not candidate.startswith("&"):
+                target = candidate
+    if target:
+        return target
+    for index, word in enumerate(words):
+        if os.path.basename(word) == "tee":
+            for candidate in words[index + 1:]:
+                if candidate in {"<<", "&&", "||", ";", "|", "&"}:
+                    break
+                if not candidate.startswith("-"):
+                    return candidate
+    return ""
+
+
+def _heredoc_delimiter(text: str) -> str:
+    """Delimiter of the first heredoc in ``text``, or ""."""
+    match = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", text)
+    return match.group(2) if match else ""
+
+
+def _same_command_bodies(
+    text: str, cwd: str
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Inline bodies written in the same command, keyed by path and delimiter.
+
+    ``cat > f <<EOF ... EOF`` (or ``cat <<EOF > f``, ``tee f <<EOF``) in the
+    same command as the send is inspected instead of failing closed because
+    the pre-hook ran before the shell created ``f``. Simple ``echo``/``printf``
+    redirects are scanned too. The second map keeps heredoc bodies for
+    ``--body-file -`` (stdin) in the segment carrying the heredoc.
+    """
+    by_path: dict[str, str] = {}
+    by_delim: dict[str, str] = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        words = _shell_words(line)
+        heredoc_at = -1
+        for pos, word in enumerate(words):
+            if word == "<<" and pos + 1 < len(words):
+                heredoc_at = pos
+                break
+        if heredoc_at >= 0:
+            delim = words[heredoc_at + 1]
+            strip_tabs = False
+            if delim.startswith("-") and len(delim) > 1:
+                strip_tabs = True
+                delim = delim[1:]
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", delim):
+                index += 1
+                continue
+            body_lines: list[str] = []
+            end = index + 1
+            while end < len(lines):
+                candidate = lines[end].lstrip("\t") if strip_tabs else lines[end]
+                if candidate == delim:
+                    break
+                body_lines.append(lines[end])
+                end += 1
+            body = "\n".join(body_lines)
+            if body_lines:
+                body += "\n"
+            by_delim.setdefault(delim, body)
+            target = _redirect_target(words)
+            if target and target != "/dev/null":
+                by_path[_resolve_body_path(target, cwd)] = body
+            index = end + 1 if end < len(lines) else len(lines)
+            continue
+        target = _redirect_target(words)
+        if target and target != "/dev/null" and words:
+            head = os.path.basename(words[0])
+            if head in {"echo", "printf"}:
+                active: list[str] = []
+                for word in words[1:]:
+                    if word in {">", ">>", ">|", "&&", "||", ";", "|", "&"}:
+                        break
+                    active.append(word)
+                by_path[_resolve_body_path(target, cwd)] = " ".join(active)
+        index += 1
+    return by_path, by_delim
+
+
+def _read_body_file(
+    path: str, cwd: str, inline: dict[str, str] | None = None
+) -> str | None:
+    """Text of ``path``; ``None`` when it cannot be inspected.
+
+    ``""`` is a genuinely empty path, ``-`` (stdin), an unreadable file, a file
+    larger than ``MAX_BODY_BYTES`` and a non-regular file such as ``/dev/stdin``
+    or a FIFO all yield ``None`` so a caller that must stay fail-closed can deny
+    instead of treating unread content as an empty, harmless body. Refusing a
+    too-large file keeps the scan from truncating, and refusing non-regular
+    files keeps opening a FIFO from blocking the hook. ``inline`` holds bodies
+    the same command writes to ``path`` via heredoc/redirect before the shell
+    has run, so those are inspected from the command text itself.
+    """
+    if not path:
+        return ""
+    if path == "-":
+        return None
+    resolved = _resolve_body_path(path, cwd)
+    if inline and resolved in inline:
+        return inline[resolved]
     if not os.path.isfile(resolved):
         return None
     try:
@@ -1080,6 +1203,20 @@ def _read_body_file(path: str, cwd: str) -> str | None:
     if len(raw) > MAX_BODY_BYTES:
         return None
     return raw.decode("utf-8", errors="replace")
+
+
+def _body_value_for(
+    path: str,
+    cwd: str,
+    inline: dict[str, str] | None = None,
+    stdin_body: str | None = None,
+) -> tuple[str | None, str]:
+    """``(body, resolved path)`` for one body-file flag value."""
+    if path == "-" and stdin_body is not None:
+        return (None if "\x00" in stdin_body else stdin_body, "-")
+    resolved = _resolve_body_path(path, cwd)
+    body = _read_body_file(path, cwd, inline)
+    return (None if body is None or "\x00" in body else body, resolved)
 
 
 def _resolve_long_flag(name: str, flags: set[str]) -> str:
@@ -1121,28 +1258,34 @@ def _flag_value(token: str, flags: set[str]) -> tuple[bool, str | None]:
     return False, None
 
 
-def _body_values(segment: list[str], cwd: str) -> list[str | None]:
-    """Texts passed through ``--body``/``--body-file`` (or ``-b``/``-F``).
+def _body_values(
+    segment: list[str],
+    cwd: str,
+    inline: dict[str, str] | None = None,
+    stdin_body: str | None = None,
+) -> list[tuple[str | None, str]]:
+    """``(text, path)`` for each body passed through ``--body``/``--body-file``.
 
     Attached short-flag values (``-btext``, ``-Fpath``) count, matching how
     ``gh`` parses them, and so does a body shorthand inside a pflag cluster
     (``-fb <body>`` is ``-f`` then ``-b <body>``, ``-dF <file>`` is ``-d`` then
     ``-F <file>``). ``None`` marks a named body this process could not inspect:
     an unreadable or non-regular file, stdin (``-``), or binary content. The
-    caller denies so an outbound body is never sent unscanned.
+    caller denies so an outbound body is never sent unscanned. ``path`` is the
+    resolved file path (``-`` for stdin, "" for inline ``--body``).
     """
-    values: list[str | None] = []
+    values: list[tuple[str | None, str]] = []
     index = 1
     while index < len(segment):
         token = segment[index]
         matched, attached = _flag_value(token, BODY_FLAGS)
         if matched:
             if attached is not None:
-                values.append(attached)
+                values.append((attached, ""))
                 index += 1
             else:
                 if index + 1 < len(segment):
-                    values.append(segment[index + 1])
+                    values.append((segment[index + 1], ""))
                 index += 2
             continue
         matched, attached = _flag_value(token, BODY_FILE_FLAGS)
@@ -1152,10 +1295,7 @@ def _body_values(segment: list[str], cwd: str) -> list[str | None]:
             else:
                 path = segment[index + 1] if index + 1 < len(segment) else ""
                 index += 2
-            body = _read_body_file(path, cwd)
-            # A NUL byte means binary content that did not decode to text; it
-            # is as uninspectable as an unreadable file.
-            values.append(None if body is None or "\x00" in body else body)
+            values.append(_body_value_for(path, cwd, inline, stdin_body))
             continue
         cluster = _shorthand_cluster(token)
         if cluster:
@@ -1165,19 +1305,18 @@ def _body_values(segment: list[str], cwd: str) -> list[str | None]:
                     continue
                 if letter == "b":
                     if attached is not None:
-                        values.append(attached)
+                        values.append((attached, ""))
                     else:
                         takes_next = True
                         values.append(
-                            segment[index + 1] if index + 1 < len(segment) else ""
+                            (segment[index + 1] if index + 1 < len(segment) else "", "")
                         )
                 else:
                     path = attached
                     if path is None:
                         takes_next = True
                         path = segment[index + 1] if index + 1 < len(segment) else ""
-                    body = _read_body_file(path, cwd)
-                    values.append(None if body is None or "\x00" in body else body)
+                    values.append(_body_value_for(path, cwd, inline, stdin_body))
                 # pflag's value shorthand ends the cluster: later letters are
                 # part of the value, not flags.
                 break
@@ -1383,10 +1522,24 @@ def _fill_body(
     return text
 
 
+def _outbound_uninspectable_reason(label: str, path: str) -> str:
+    detail = f" at {path}" if path and path != "-" else ""
+    return (
+        f"{label} could not be inspected{detail}: the body source was absent"
+        " or unreadable at pre-hook time; refusing to send a body that was"
+        " not scanned for secrets. Write the body in a separate bash call"
+        " under $TMPDIR (runtime/tmp), not /tmp, then send it"
+    )
+
+
 def _outbound_bodies(
-    segment: list[str], cwd: str, deadline: float | None = None
-) -> list[tuple[str, str | None]]:
-    """``(label, text)`` for each outbound body in one shell segment.
+    segment: list[str],
+    cwd: str,
+    deadline: float | None = None,
+    inline: dict[str, str] | None = None,
+    stdin_body: str | None = None,
+) -> list[tuple[str, str | None, str]]:
+    """``(label, text, path)`` for each outbound body in one shell segment.
 
     ``text`` is ``None`` when the body source could not be inspected.
     ``deadline`` is the caller's budget for any ``--fill`` commit read.
@@ -1396,19 +1549,26 @@ def _outbound_bodies(
         words = _gh_words(segment)
         if words not in (["pr", "create"], ["pr", "edit"]):
             return []
-        bodies = [("pull request body", text) for text in _body_values(segment, cwd)]
+        bodies = [
+            ("pull request body", text, path)
+            for text, path in _body_values(segment, cwd, inline, stdin_body)
+        ]
         if words == ["pr", "create"] and _pr_fill_requested(segment):
             bodies.append(
                 (
                     "pull request body (commit message)",
                     _fill_body(segment, cwd, deadline),
+                    "",
                 )
             )
         return bodies
     if head == "agentsctl":
         if _sub_words(segment, AGENTCTL_VALUE_OPTS) != ["outbox", "send"]:
             return []
-        return [("outbound mail body", text) for text in _body_values(segment, cwd)]
+        return [
+            ("outbound mail body", text, path)
+            for text, path in _body_values(segment, cwd, inline, stdin_body)
+        ]
     return []
 
 
@@ -1482,15 +1642,19 @@ def _guard_approve_denial(tokens: list[str], rules: dict) -> dict | None:
 
 def _outbound_secret(
     text: str, cwd: str, deadline: float | None = None
-) -> tuple[str, str | None] | None:
-    """``(label, secret class)`` for the first outbound body carrying a secret.
+) -> tuple[str, str | None, str] | None:
+    """``(label, secret class, path)`` for the first outbound body with a secret.
 
     ``klass`` is ``None`` when a body source could not be inspected: a real
-    secret still wins, otherwise the body is denied rather than sent unscanned.
-    ``deadline`` bounds every ``--fill`` git read this scan triggers, so several
-    fill segments cannot each spend a full budget past the hook timeout.
+    secret still wins, otherwise the body is denied rather than sent unscanned
+    and ``path`` names the resolved file that was absent or unreadable at
+    pre-hook time. A body written to the same path by a heredoc/redirect in the
+    same command is inspected from the command text. ``deadline`` bounds every
+    ``--fill`` git read this scan triggers, so several fill segments cannot
+    each spend a full budget past the hook timeout.
     """
-    uninspectable: str | None = None
+    inline, by_delim = _same_command_bodies(text, cwd)
+    uninspectable: tuple[str, str] | None = None
     current = cwd
     for chunk, separator in _text_segments(text):
         if separator is not None and separator not in SEQUENTIAL_SEPARATORS:
@@ -1510,23 +1674,30 @@ def _outbound_secret(
                 else os.path.join(current or ".", target)
             )
             continue
-        for label, body in _outbound_bodies(segment, current, deadline):
+        delim = _heredoc_delimiter(chunk)
+        stdin_body = by_delim.get(delim) if delim else None
+        for label, body, path in _outbound_bodies(
+            segment, current, deadline, inline, stdin_body
+        ):
             if body is None:
-                uninspectable = uninspectable or label
+                if uninspectable is None:
+                    uninspectable = (label, path)
                 continue
             klass = _secret_class(body)
             if klass:
-                return label, klass
+                return label, klass, path
     if uninspectable is not None:
-        return uninspectable, None
+        return uninspectable[0], None, uninspectable[1]
     return None
 
 
 def _force_push(tokens: list[str]) -> bool:
     for token in tokens:
-        if token in {"--force", "-f"} or token == "--force-with-lease" or token.startswith(
-            "--force-with-lease="
-        ):
+        if token in {"--force", "-f"} or token.startswith("--force-with-lease"):
+            return True
+        # A leading '+' refspec (``git push origin +HEAD:refs/heads/x``) forces
+        # the same way --force does.
+        if token.startswith("+") and len(token) > 1:
             return True
         if token.startswith("-") and not token.startswith("--") and "f" in token[1:]:
             return True
@@ -1649,7 +1820,73 @@ KILL_REDIRECT_OPS = {
 }
 
 
-def _kill_bad_operand(tokens: list[str]) -> str:
+PID_ASSIGNMENT = re.compile(
+    r"(?:^|[;&|({\n])\s*(?:export\s+|local\s+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(?:[\"']?\$![\"']?|"
+    r"[\"']?\$\(\s*cat\b[^)]*\)[\"']?|"
+    r"[\"']?`\s*cat\b[^`]*`[\"']?)"
+)
+VAR_REFERENCE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$")
+
+
+def _merge_substitutions(tokens: list[str]) -> list[str]:
+    """Re-join ``$(cat file)`` / backtick substitutions split by shlex."""
+    merged: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("$(") and token.count("(") > token.count(")"):
+            buf = token
+            index += 1
+            while index < len(tokens) and buf.count("(") > buf.count(")"):
+                buf += " " + tokens[index]
+                index += 1
+            merged.append(buf)
+            continue
+        if token.startswith("`") and token.count("`") % 2 == 1:
+            buf = token
+            index += 1
+            while index < len(tokens) and buf.count("`") % 2 == 1:
+                buf += " " + tokens[index]
+                index += 1
+            merged.append(buf)
+            continue
+        merged.append(token)
+        index += 1
+    return merged
+
+
+def _pidfile_substitution(operand: str) -> bool:
+    text = operand.strip()
+    if text.startswith("$(") and text.endswith(")"):
+        inner = text[2:-1].strip()
+    elif text.startswith("`") and text.endswith("`"):
+        inner = text[1:-1].strip()
+    else:
+        return False
+    tokens = _tokens(inner)
+    return bool(tokens) and os.path.basename(tokens[0]) == "cat" and len(tokens) >= 2
+
+
+def _pid_assigned_vars(text: str) -> set[str]:
+    """Variables assigned earlier in the script from ``$!`` or ``$(cat file)``."""
+    return {match.group(1) for match in PID_ASSIGNMENT.finditer(text)}
+
+
+def _kill_reason(shown: str) -> str:
+    return (
+        f"kill operand {shown!r} is not a numeric PID; the shell expands it"
+        " at run time and can signal the wrong process. Capture the numeric"
+        " PID in a separate call (e.g. pgrep -f ... or write/read a pidfile),"
+        " then run kill <numeric-pid>; in one compound script assign it first"
+        " (pid=$! or pid=$(cat <pidfile>)) so the guard can verify it"
+    )
+
+
+def _kill_bad_operand(
+    tokens: list[str], allowed_vars: set[str] | None = None
+) -> str:
     """First non-numeric ``kill`` operand in ``tokens``, or "" when all numeric."""
     args = tokens[1:]
     operands: list[str] = []
@@ -1672,8 +1909,14 @@ def _kill_bad_operand(tokens: list[str]) -> str:
         if "<" in token or ">" in token:
             continue
         operands.append(token)
+    allowed = allowed_vars or set()
     for operand in operands:
         if operand.isdigit():
+            continue
+        ref = VAR_REFERENCE.match(operand)
+        if ref and (ref.group(1) or ref.group(2)) in allowed:
+            continue
+        if _pidfile_substitution(operand):
             continue
         return operand
     return ""
@@ -1681,13 +1924,14 @@ def _kill_bad_operand(tokens: list[str]) -> str:
 
 def _kill_preflight(text: str) -> str:
     """Offending ``kill`` operand anywhere in ``text``, or "" when clean."""
+    allowed = _pid_assigned_vars(text)
     for chunk, _separator in _text_segments(text):
-        tokens = _tokens(chunk.strip())
+        tokens = _merge_substitutions(_tokens(chunk.strip()))
         if not tokens:
             continue
         if os.path.basename(tokens[0]) != KILL_NAME:
             continue
-        bad = _kill_bad_operand(tokens)
+        bad = _kill_bad_operand(tokens, allowed)
         if bad:
             return bad
     return ""
@@ -1914,20 +2158,59 @@ def _gh_api_graphql(tokens: list[str]) -> bool:
     return any(token == "graphql" for token in tokens[1:])
 
 
-def _gh_api_merge(tokens: list[str], cwd: str, segment: str = "") -> bool:
-    """True when a ``gh api`` call targets a pull-request merge.
+def _gh_api_endpoint(tokens: list[str]) -> str:
+    """First positional endpoint after ``gh api`` and its value flags, or ""."""
+    try:
+        api_at = tokens.index("api")
+    except ValueError:
+        return ""
+    value_opts = (
+        GH_API_FIELD_OPTS
+        | GH_API_INPUT_OPTS
+        | {
+            "-X", "--method", "-H", "--header", "--hostname", "-q", "--jq",
+            "-t", "--template", "--cache", "--preview", "-R", "--repo",
+            "--type",
+        }
+    )
+    index = api_at + 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token.startswith("-") and token != "-":
+            name, sep, _value = token.partition("=")
+            if name in value_opts and not sep:
+                index += 1
+            continue
+        if token == "graphql":
+            return "graphql"
+        return token
+    return ""
+
+
+def _gh_api_merge(tokens: list[str], cwd: str, segment: str = "") -> str:
+    """Endpoint/trigger when a ``gh api`` call can merge a PR, else "".
 
     Covers the REST route ``PUT /repos/{owner}/{repo}/pulls/{n}/merge`` and the
-    GraphQL ``mergePullRequest`` mutation. Field values and ``--input`` files are
-    read so ``-f query=@mutation.graphql``, ``--field=query=@mutation.graphql``
-    and ``--input payload.json`` are still visible. A body this process cannot
-    inspect (stdin, a shell expansion or an unreadable file) counts as a match so
-    the non-lead deny stays fail-closed.
+    GraphQL ``mergePullRequest`` mutation. The endpoint/query is inspected
+    first: a non-merge endpoint (a PR body ``PATCH`` or a branch-protection
+    ``PUT``) is allowed even when its ``--input``/field body is uninspectable.
+    Only a call that can be a merge fails closed on an unreadable body, and the
+    returned trigger names that endpoint so the denial can cite it.
     """
     if _gh_words(tokens)[:1] != ["api"]:
-        return False
-    if _gh_api_graphql(tokens) and SHELL_EXPANSION.search(segment):
-        return True
+        return ""
+    graphql = _gh_api_graphql(tokens)
+    if graphql and SHELL_EXPANSION.search(segment):
+        return "graphql (shell-expanded query)"
+    endpoint = _gh_api_endpoint(tokens)
+    if not graphql and endpoint:
+        if PULL_MERGE_PATH.search(endpoint) or re.search(
+            r"/pulls/[^/?#]+/merge(?:$|[?#])", endpoint
+        ):
+            return endpoint
+        if not SHELL_EXPANSION.search(endpoint):
+            return ""
     index = 1
     while index < len(tokens):
         token = tokens[index]
@@ -1939,7 +2222,7 @@ def _gh_api_merge(tokens: list[str], cwd: str, segment: str = "") -> bool:
                 index += 1
             body = _read_body_file(inline, cwd)
             if body is None:
-                return True
+                return endpoint or "gh api --input (unreadable body)"
             token = body
         elif name in GH_API_FIELD_OPTS:
             if not sep:
@@ -1949,14 +2232,23 @@ def _gh_api_merge(tokens: list[str], cwd: str, segment: str = "") -> bool:
                 token = inline
             token = _at_file_text(token, cwd)
             if token is None:
-                return True
+                return endpoint or "gh api field (unreadable body)"
         else:
             token = _at_file_text(token, cwd)
             if token is None:
-                return True
+                return endpoint or "gh api (unreadable body)"
         if PULL_MERGE_PATH.search(token) or MERGE_MUTATION.search(token):
-            return True
-    return False
+            if MERGE_MUTATION.search(token):
+                return f"{endpoint or 'graphql'} mergePullRequest".strip()
+            return endpoint or token
+    return ""
+
+
+def _pr_merge_endpoint(tokens: list[str], cwd: str, segment: str = "") -> str:
+    """Endpoint/trigger for a PR merge command, or "" when it is not one."""
+    if _gh_words(tokens)[:2] == ["pr", "merge"]:
+        return "gh pr merge"
+    return _gh_api_merge(tokens, cwd, segment)
 
 
 def _deny_pr_merge(
@@ -1964,9 +2256,7 @@ def _deny_pr_merge(
 ) -> bool:
     if not rules.get("deny_pr_merge_non_lead", True):
         return False
-    if _gh_words(tokens)[:2] != ["pr", "merge"] and not _gh_api_merge(
-        tokens, cwd, segment
-    ):
+    if not _pr_merge_endpoint(tokens, cwd, segment):
         return False
     agent = str(event.get("agent") or "").strip()
     return agent not in rules.get("lead_agents", [])
@@ -2000,12 +2290,13 @@ def _deny_pr_self_review(tokens: list[str], rules: dict) -> bool:
     return bool(rules.get("deny_pr_self_review", True)) and _pr_self_review_flag(tokens)
 
 
-def _pr_merge_reason(event: dict, rules: dict) -> str:
+def _pr_merge_reason(event: dict, rules: dict, endpoint: str = "") -> str:
     agent = str(event.get("agent") or "supervisor")
     leads = ", ".join(rules.get("lead_agents", [])) or "the lead agent"
+    via = f" via {endpoint}" if endpoint and endpoint != "gh pr merge" else ""
     return (
-        f"agent {agent!r} may not merge a pull request (lead agents: {leads});"
-        " open the PR and hand it to the lead"
+        f"agent {agent!r} may not merge a pull request{via} (lead agents:"
+        f" {leads}); open the PR and hand it to the lead"
     )
 
 
@@ -2062,10 +2353,7 @@ def _rule_kill_non_numeric_pid(text: str, rules: dict) -> dict | None:
     return _denial(
         rules,
         RULE_KILL_NON_NUMERIC_PID,
-        f"kill operand {shown!r} is not a numeric PID; the shell"
-        " expands it at run time and can signal the wrong process."
-        " Resolve the PID first (e.g. pgrep -f ...) and pass the"
-        " number: kill <numeric-pid>",
+        _kill_reason(shown),
     )
 
 
@@ -2150,14 +2438,12 @@ def _rule_outbound_secrets(text: str, rules: dict, current: str) -> dict | None:
     outbound = _outbound_secret(text, current, time.monotonic() + FILL_SCAN_SECONDS)
     if outbound is None:
         return None
-    label, klass = outbound
+    label, klass, path = outbound
     if klass is None:
         return _denial(
             rules,
             RULE_OUTBOUND_SECRETS,
-            f"{label} could not be inspected (unreadable or oversized"
-            " file, non-regular file, stdin or binary content);"
-            " refusing to send a body that was not scanned for secrets",
+            _outbound_uninspectable_reason(label, path),
         )
     return _denial(rules, RULE_OUTBOUND_SECRETS, f"{label} carries a {klass}")
 
@@ -2186,9 +2472,10 @@ def _rule_git_and_gh(
         if head != "git" and not head.endswith("/git"):
             if head != "gh" and not head.endswith("/gh"):
                 continue
-            if _deny_pr_merge(tokens, event, rules, current, segment):
+            endpoint = _pr_merge_endpoint(tokens, current, segment)
+            if endpoint and _deny_pr_merge(tokens, event, rules, current, segment):
                 return _denial(
-                    rules, RULE_PR_MERGE, _pr_merge_reason(event, rules)
+                    rules, RULE_PR_MERGE, _pr_merge_reason(event, rules, endpoint)
                 )
             if _deny_pr_self_review(tokens, rules):
                 return _denial(rules, RULE_PR_SELF_REVIEW, PR_SELF_REVIEW_REASON)
@@ -2206,7 +2493,7 @@ def _rule_git_and_gh(
             return _denial(
                 rules,
                 RULE_FORCE_PUSH,
-                "force-push is forbidden: it can rewrite a shared branch",
+                FORCE_PUSH_REASON,
             )
         if subcommand in rules.get("deny_git_in_org_root", []) and _same_dir(
             git_dir, root
@@ -2259,7 +2546,7 @@ def _no_git_gh_rule(rule_id: str, text: str, event: dict, rules: dict, current: 
             ):
                 return _denial(
                     rules, RULE_FORCE_PUSH,
-                    "force-push is forbidden: it can rewrite a shared branch",
+                    FORCE_PUSH_REASON,
                 )
             if rule_id == "deny_git_in_org_root" and (
                 subcommand in rules.get("deny_git_in_org_root", [])
@@ -2271,10 +2558,14 @@ def _no_git_gh_rule(rule_id: str, text: str, event: dict, rules: dict, current: 
                     " create a private worktree with `./agentsctl worktree private` first",
                 )
             continue
-        if rule_id == "deny_pr_merge_non_lead" and _deny_pr_merge(
-            tokens, event, rules, current, segment
-        ):
-            return _denial(rules, RULE_PR_MERGE, _pr_merge_reason(event, rules))
+        if rule_id == "deny_pr_merge_non_lead":
+            endpoint = _pr_merge_endpoint(tokens, current, segment)
+            if endpoint and _deny_pr_merge(
+                tokens, event, rules, current, segment
+            ):
+                return _denial(
+                    rules, RULE_PR_MERGE, _pr_merge_reason(event, rules, endpoint)
+                )
         if rule_id == "deny_pr_self_review" and _deny_pr_self_review(tokens, rules):
             return _denial(rules, RULE_PR_SELF_REVIEW, PR_SELF_REVIEW_REASON)
     return None
@@ -2297,8 +2588,10 @@ PRE_BASH_RULES = (
             text, rules
         ),
         "tool_guards.deny_kill_non_numeric_pid",
-        "kill operand is not a numeric PID; resolve the PID first"
-        " (e.g. pgrep -f ...) and pass the number",
+        "kill operand is not a numeric PID; capture the numeric PID in a"
+        " separate call (e.g. pgrep -f ... or write/read a pidfile) and"
+        " pass the number, or assign it in the same script (pid=$! or"
+        " pid=$(cat <pidfile>))",
         "deny_kill_non_numeric_pid, SI-112",
     ),
     _rule(
@@ -2389,7 +2682,7 @@ RULES = (
             RULE_FORCE_PUSH, text, event, rules, current, root
         ),
         "tool_guards.deny_force_push",
-        "force-push is forbidden: it can rewrite a shared branch",
+        FORCE_PUSH_REASON,
         "deny_force_push, SI-085",
     ),
     _rule(

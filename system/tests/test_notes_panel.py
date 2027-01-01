@@ -119,7 +119,7 @@ class NotesMarkupTests(unittest.TestCase):
 
     def test_notes_css_has_a_visible_focus_ring_and_light_dark_tokens(self) -> None:
         css = _block(self.html, "/* ---- Notes: freeform, autosaved markdown",
-                     "/* ---- Projects:")
+                     "/* ---- Markdown (Help, project dashboard docs)")
         self.assertIn(".notes-tab [role=\"tab\"]:focus-visible", css)
         self.assertIn("outline: 2px solid var(--accent);", css)
         self.assertIn("background: var(--panel-2);", css)
@@ -616,7 +616,7 @@ class NotesMobileRenderedTests(unittest.TestCase):
                         "the drive-first mobile shell did not activate at 600px")
         self.assertTrue(report["appShown"])
         self.assertTrue(report["hasTab"])
-        self.assertEqual(report["tabs"], ["home", "queue", "waiting", "send"])
+        self.assertEqual(report["tabs"], ["home", "queue", "info", "waiting", "send"])
         self.assertTrue(report["page"])
         self.assertTrue(report["inView"])
         self.assertTrue(report["noHOverflow"])

@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agentsctl import db, inbox, result_guard, runner  # noqa: E402
-from agentsctl.config import Org, ProjectConfig  # noqa: E402
-from agentsctl.models import AgentResult  # noqa: E402
+from agentsctl.config import AgentConfig, Org, ProjectConfig, Settings  # noqa: E402
+from agentsctl.models import AgentResult, Envelope  # noqa: E402
 from test_core import OrgTestCase  # noqa: E402
 
 
@@ -1105,6 +1105,191 @@ class DeployAskRunTests(OrgTestCase):
         )
         self.assertEqual(row["state"], "done")
 
+
+REPAIR_LAUNCHER = """#!{python}
+import json
+import os
+import sys
+from pathlib import Path
+
+if "--version" in sys.argv:
+    print("GitHub Copilot CLI 1.0.129.")
+    raise SystemExit(0)
+prompt = sys.stdin.read()
+calls_file = Path.cwd() / "gate-calls.txt"
+with calls_file.open("a", encoding="utf-8") as handle:
+    handle.write("call\\n")
+attempt = len(calls_file.read_text(encoding="utf-8").splitlines())
+result_path = (
+    Path.cwd() / "runtime" / "out" / os.environ["AGENTS_RUN_ID"] / "result.json"
+)
+result_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def emit(payload):
+    print(json.dumps(payload), flush=True)
+
+
+emit({{"type": "session.start", "data": {{"sessionId": "sess-gate"}}}})
+emit({{"type": "user.message", "data": {{"content": prompt[:4000]}}}})
+if attempt == 1:
+    emit({{"type": "assistant.message", "data": {{"content": "primary attempt"}}}})
+    result_path.write_text(
+        json.dumps({{"status": "done", "summary": ""}}), encoding="utf-8"
+    )
+    emit({{
+        "type": "result",
+        "timestamp": "2026-12-28T00:00:01Z",
+        "exitCode": 0,
+        "usage": {{}},
+    }})
+else:
+    emit({{"type": "assistant.message", "data": {{"content": "repair attempt"}}}})
+    result_path.write_text(
+        json.dumps({{
+            "status": "done",
+            "summary": "repaired summary",
+            "artifacts": [],
+            "questions": [],
+            "next_actions": [],
+            "memories": [],
+        }}),
+        encoding="utf-8",
+    )
+    emit({{
+        "type": "result",
+        "timestamp": "2026-12-28T00:00:02Z",
+        "exitCode": 0,
+        "usage": {{}},
+    }})
+"""
+
+
+class ResultEventGateTests(unittest.TestCase):
+    """A shape-check repair must not stream done/exit before validation."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        self.launcher = self.home / "bin" / "copilot"
+        self.launcher.parent.mkdir(parents=True)
+        self.launcher.write_text(
+            REPAIR_LAUNCHER.format(python=sys.executable), encoding="utf-8"
+        )
+        self.launcher.chmod(0o755)
+        self.settings = Settings(
+            home=self.home,
+            file_env={},
+            env={"AGENTS_COPILOT_BIN": str(self.launcher)},
+        )
+        self.settings.ensure_dirs()
+        self.conn = db.connect(self.settings.db_path)
+        db.init_db(self.conn)
+        self.addCleanup(self.conn.close)
+        self.mailbox = inbox.Mailbox(self.settings.mail_dir)
+        self.agent = AgentConfig(name="main", role="Chief of Staff")
+        self.org = Org(
+            agents={"main": self.agent},
+            projects={},
+            schedules=[],
+            defaults={},
+            source=self.home / "system" / "config" / "org.json",
+        )
+
+    def test_no_result_event_before_shape_check_and_single_terminal_result(self) -> None:
+        message_id = inbox.enqueue(
+            self.conn,
+            Envelope.from_dict(
+                {
+                    "to": "main",
+                    "from": "human",
+                    "type": "task",
+                    "subject": "mis-shaped result",
+                    "body": "write a result.json",
+                }
+            ),
+            self.mailbox,
+            ["main"],
+        )
+        inbox.claim(self.conn, "main", self.settings.lease_seconds)
+        message = self.conn.execute(
+            "SELECT * FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        with mock.patch.object(runner, "_journal"), mock.patch.object(
+            runner, "_persist_memories"
+        ), mock.patch.object(runner, "_enqueue_actions"), mock.patch.object(
+            runner, "_queue_email"
+        ):
+            outcome = runner.run_message(
+                conn=self.conn,
+                settings=self.settings,
+                org=self.org,
+                message=message,
+                mailbox=self.mailbox,
+            )
+        run = self.conn.execute(
+            "SELECT * FROM runs WHERE id = ?", (outcome.run_id,)
+        ).fetchone()
+        events = [
+            {
+                "seq": row["seq"],
+                "type": row["type"],
+                "payload": json.loads(row["payload"]),
+            }
+            for row in self.conn.execute(
+                "SELECT seq, type, payload FROM events WHERE run_id = ? ORDER BY seq",
+                (outcome.run_id,),
+            ).fetchall()
+        ]
+        audits = [
+            row["action"]
+            for row in self.conn.execute(
+                "SELECT action FROM audit WHERE target = ? ORDER BY id",
+                (outcome.run_id,),
+            )
+        ]
+
+        # One primary attempt plus exactly one repair attempt.
+        calls = (self.home / "gate-calls.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(calls), 2)
+
+        # Recovery still produces the same validated result as before.
+        self.assertEqual(outcome.status, "done")
+        self.assertEqual(run["status"], "completed")
+        self.assertTrue(
+            json.loads(run["result_json"])["summary"].startswith("repaired summary")
+        )
+        self.assertIn("run.result_guard", audits)
+        self.assertNotIn("run.result_rejected", audits)
+
+        # The only terminal result event is released after validation/repair.
+        results = [
+            index for index, event in enumerate(events) if event["type"] == "result"
+        ]
+        self.assertEqual(len(results), 1, [event["type"] for event in events])
+        result_index = results[0]
+        self.assertEqual(result_index, len(events) - 1)
+        self.assertFalse(events[result_index]["payload"].get("synthetic", False))
+
+        # Validating/repairing are non-terminal indicators; the repair prompt
+        # and its tools all precede the single terminal result.
+        types = [event["type"] for event in events]
+        self.assertIn("run.validating", types)
+        self.assertIn("run.repairing", types)
+        validating = types.index("run.validating")
+        repairing = types.index("run.repairing")
+        prompt_index = next(
+            index
+            for index, event in enumerate(events)
+            if event["type"] == "user.message"
+            and "failed the supervisor's shape check"
+            in (event["payload"].get("data") or {}).get("content", "")
+        )
+        self.assertLess(validating, repairing)
+        self.assertLess(repairing, prompt_index)
+        self.assertLess(prompt_index, result_index)
+        self.assertEqual(events[result_index]["payload"]["exitCode"], 0)
 
 
 if __name__ == "__main__":

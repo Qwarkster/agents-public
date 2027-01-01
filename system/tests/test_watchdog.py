@@ -154,6 +154,8 @@ class WatchdogTestCase(unittest.TestCase):
             report = watchdog.check_and_remediate(self.settings)
         self.assertFalse(report["action"]["ok"])
         self.assertIn("rollback cannot repair", report["action"]["escalate"])
+        self.assertIn("agents/<agent>/artifacts/", report["action"]["escalate"])
+        self.assertIn("agentsctl update --json", report["action"]["escalate"])
         rollback.assert_not_called()
         ensure.assert_not_called()
         self.assertTrue(alert.call_args.args[1].startswith("watchdog:escalate:"))
@@ -298,6 +300,42 @@ class WatchdogTestCase(unittest.TestCase):
             report = watchdog.check_and_remediate(self.settings)
         self.assertEqual(report["state"], "down")
         self.assertIsNone(report["action"])
+
+    def test_down_supervisor_alerts_after_threshold(self) -> None:
+        # Dead-man's switch: a supervisor that is down without crash-loop
+        # evidence must still escalate over direct SMTP, not wait for the
+        # next hourly update tick.
+        now = time.time()
+        watchdog._save_state(self.settings, {"down_since": now - 700})
+        with mock.patch.object(watchdog.restart_mod, "describe",
+                               return_value={"running": False}), \
+             mock.patch.object(watchdog, "tick_age", return_value=1200.0), \
+             mock.patch.object(watchdog, "unit_status", return_value=None), \
+             mock.patch.object(watchdog, "_read_log_tail",
+                               return_value=("", now - 3600)), \
+             mock.patch.object(watchdog.notifier, "alert_once", return_value=True) as alert:
+            report = watchdog.check_and_remediate(self.settings)
+        self.assertEqual(report["state"], "down")
+        self.assertIsNone(report["action"])
+        self.assertTrue(report["alerted"])
+        alert.assert_called_once()
+        self.assertTrue(alert.call_args.args[1].startswith("watchdog:down:"))
+        self.assertIs(alert.call_args.kwargs.get("direct"), True)
+
+    def test_down_observation_starts_the_clock_without_alerting(self) -> None:
+        with mock.patch.object(watchdog.restart_mod, "describe",
+                               return_value={"running": False}), \
+             mock.patch.object(watchdog, "tick_age", return_value=1200.0), \
+             mock.patch.object(watchdog, "unit_status", return_value=None), \
+             mock.patch.object(watchdog, "_read_log_tail",
+                               return_value=("", time.time() - 3600)), \
+             mock.patch.object(watchdog.notifier, "alert_once") as alert:
+            report = watchdog.check_and_remediate(self.settings)
+        self.assertEqual(report["state"], "down")
+        self.assertFalse(report["alerted"])
+        alert.assert_not_called()
+        saved = json.loads(watchdog.state_path(self.settings).read_text())
+        self.assertIn("down_since", saved)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,16 @@ STATUS_STYLES: dict[str, dict[str, str]] = {
         "dark_bg": "#221a33",
         "dark_border": "#3d2b5c",
     },
+    # A dedicated answer is pending a human read, distinct from review.
+    "user_answer": {
+        "label": "Answer",
+        "fg": "#0969da",
+        "bg": "#ddf4ff",
+        "border": "#b6e3ff",
+        "dark_fg": "#4c9aff",
+        "dark_bg": "#0d1f33",
+        "dark_border": "#1e3a5f",
+    },
     "needs_input": {
         "label": "Needs input",
         "fg": "#9a6700",
@@ -457,6 +467,7 @@ def render_html(**kwargs: object) -> str:
     .link {{ color:#4c9aff !important; }}
     .badge.st-done {{ color:#3fb950 !important; background:#12261e !important; border-color:#23442c !important; }}
     .badge.st-user_review {{ color:#a371f7 !important; background:#221a33 !important; border-color:#3d2b5c !important; }}
+    .badge.st-user_answer {{ color:#4c9aff !important; background:#0d1f33 !important; border-color:#1e3a5f !important; }}
     .badge.st-needs_input, .badge.st-blocked {{ color:#d29922 !important; background:#2a2113 !important; border-color:#5a4a1c !important; }}
     .badge.st-failed {{ color:#f85149 !important; background:#2d1417 !important; border-color:#5a2422 !important; }}
     .badge.st-report {{ color:#4c9aff !important; background:#0d1f33 !important; border-color:#1e3a5f !important; }}

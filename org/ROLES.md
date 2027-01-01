@@ -34,7 +34,7 @@ dispatches, project leads assign contributors, and `triage` decomposes large req
 | `scout` | Staff / advisory | Low-context reconnaissance: answer one bounded repository question and return a digest of `path:line` findings, never a transcript or a change | A bounded lookup whose raw reads would cost the caller more than the answer ("where is X defined", "what changed in Y") | No |
 | `generalist` | Worker | Default contributor for small, bounded, cross-cutting work | Small fix, docs, config, investigation, glue, unblock | No |
 | `implementer` | Specialist worker | Software engineering: feature/fix, tests, PR, review response | Project code with a clear technical deliverable | No |
-| `ops` | Specialist worker | Org infrastructure (control plane): supervisor, scheduler, guards, CLI, service units, CI, non-role org config and org-repo maintenance. Excludes the presentation layer. | Scheduler/agent-run failures, guard/CLI bugs, config and CI changes, hosting/service units, org-repo maintenance | No |
+| `ops` | Specialist worker | Org infrastructure (control plane): supervisor, scheduler, guards, CLI, service units, CI, control-plane org config (agents, schedules, policies, guards, tools, locations, workspace grants) and org-repo maintenance; registry-only `projects.<slug>` entries belong to `generalist`. Excludes the presentation layer. | Scheduler/agent-run failures, guard/CLI bugs, control-plane config and CI changes, hosting/service units, org-repo maintenance | No |
 | `frontend` | Specialist worker | Presentation layer (UI/design): web-panel markup, CSS and client JS, HTML email templates, static site shells, mobile/responsive and visual consistency | Any deliverable that is visual/markup/template/CSS/JS: panel UI, notification email HTML, static shells, layout polish | No |
 | `reviewer` | Specialist worker | Independent review of diffs/PRs against criteria, tests and policy | PR review request or pre-merge check | No |
 | `researcher` | Specialist worker | External evidence, docs/API research, market/technical briefs | Unknown external behavior, options analysis, source verification | No |
@@ -100,8 +100,15 @@ lane health only.
 7. **Role/capacity questions**: `resources`. It defines roles and spots gaps; it does not
    assign individual tasks.
 8. **Org infrastructure (control plane)**: scheduler/agent-run failures, supervisor,
-   guards, CLI, service units, CI, non-role org config and org-repo maintenance → `ops`.
-   Role questions still go to `resources`.
+   guards, CLI, service units, CI, control-plane org config and org-repo maintenance → `ops`.
+   Role questions still go to `resources`. A registry-only project entry in
+   `system/config/org.json` (one `projects.<slug>` object, delivered as a single-entry PR
+   validated by `Org.load` and `system/tests/check_registry_canary.py`) is administrative
+   and routes directly to `generalist`; `ops` owns every other `org.json` key (`agents`,
+   `schedules`, `policies`, `tool_guards`, `locations`, `workspace`, `external_callers`)
+   and any registry entry coupled to a control-plane change. Approved by the human
+   2026-12-28 (`msg_1798418991032961baa`, proposal `art-20261228-f214dd`; see
+   *Workload decisions*).
 9. **UI/design (presentation layer)**: any deliverable whose acceptance is "it looks and
    reads right" — web-panel markup/CSS/client JS, HTML email templates, static site
    shells, mobile layout, visual consistency → `frontend`. A one-line CSS/text tweak
@@ -398,7 +405,8 @@ straddles two agents.
 | Surface | Owner | Not owner |
 |---|---|---|
 | Supervisor/scheduler state machine, guards, `cli.py`, scheduler policy | `ops` | `frontend` |
-| Service units, hosting, workspace grants, `org.json`, CI, backups | `ops` | `frontend` |
+| Service units, hosting, workspace grants, control-plane `org.json` keys (`agents`, `schedules`, `policies`, `tool_guards`, `locations`, `workspace`, `external_callers`), CI, backups | `ops` | `frontend` |
+| Registry-only `projects.<slug>` entries in `system/config/org.json` (single-entry PR, `Org.load` + `check_registry_canary.py`) | `generalist` | `ops` (keeps any registry entry coupled to a control-plane change), `frontend` |
 | Unprivileged host-system upkeep at `home` (user-level packages, timezone/locale checks, org service restarts, disk/queue hygiene) | `ops` | every other role |
 | Root-requiring host change (system packages, `/etc`, system units, sudoers) | host owner (human), escalated by `ops` via `main` | agents (no `sudo`, no privileged grants — `no-self-granted-sudo`) |
 | `system/agentsctl/static/*`, panel markup/CSS/client JS, panel-scoped read JSON | `frontend` | `ops` (may review for API/auth constraints) |
@@ -406,6 +414,32 @@ straddles two agents.
 | Project static-site shells and styling | `frontend` (or the project's `implementer` when the shell carries app logic) | `ops` |
 
 ## Workload decisions
+
+### 2026-12-28 — registry-only project entries route to `generalist`, not `ops` (approved)
+
+Human approved Option A on 2026-12-28 (`msg_1798418991032961baa`, answering
+`msg_1798418067905dd4e03`; proposal `art-20261228-f214dd`, feedback
+`msg_1798417793779923dfe`). Evidence: at 2026-12-28T00:40Z `ops` held 12 queued and 1
+running message — 11 of the 12 were Track 4 / rewrite-gate or PR rebase work and none was
+project registration — and the towerrpg registration task sat in that queue until `main`
+reassigned it urgent to `generalist`. This also follows the 2026-12-24 human directive
+that project work must not line up behind `ops` (shared fact
+`main.project-lanes-not-behind-ops-2026-12-24`).
+
+Decision: a registry-only project entry in `system/config/org.json` (one `projects.<slug>`
+object — `repo`, `path`, `site`, `scope`, `lead`, `contributors`, `merge_policy`, `allow`,
+`deny`, `pr_triage` — delivered as a single-entry PR validated by `Org.load` and
+`system/tests/check_registry_canary.py`) is administrative work owned by `generalist`;
+`main` routes it directly with no `ops` step or queue. `ops` keeps every other `org.json`
+key (`agents`, `schedules`, `policies`, `tool_guards`, `locations`, `workspace`,
+`external_callers`), any registry entry coupled to a control-plane change, workspace
+grants (`agentsctl workspace add`), service units, CI and org-repo maintenance. Unchanged:
+human approval of a new project's proposed registry entry, `pm` merge authority under
+policy, role onboarding (`resources` still registers roles in `org.json`), and no new
+role. `system/config/routing.json` needs no functional change: it is a warn-only check
+and `generalist` already allows the categories a registration task classifies as.
+`generalist` is already a contributor on `agents` (`projects.agents.contributors`), so no
+config permission change is needed.
 
 ### 2026-11-23 — `frontend` and `ops` are permanent contributors of `agents` (decided)
 

@@ -24,7 +24,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agentsctl import db, ingress, web  # noqa: E402
+from agentsctl import db, ingress, inbox, pause, web  # noqa: E402
 from agentsctl.config import AgentConfig, Org, ProjectConfig, Settings  # noqa: E402
 from agentsctl.inbox import Mailbox  # noqa: E402
 from system.tests.web_peers import LanPeer  # noqa: E402
@@ -147,6 +147,22 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         return body
 
+    def post(self, path: str, payload: dict | None = None,
+             token: str | None = "panel-token"):
+        headers = {"X-Agents-Token": token} if token else {}
+        headers["Content-Type"] = "application/json"
+        request = Request(
+            self.base + path,
+            data=json.dumps(payload or {}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._opener.open(request, timeout=5) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
     def ids(self, body) -> list[str]:
         return [item["id"] for item in body["messages"]]
 
@@ -235,6 +251,25 @@ class WebMessagesTests(unittest.TestCase):
         # Untagged rows never match a project, and no param means all rows.
         self.assertEqual(self.list_messages(state="done", project="unknown")["total"], 0)
         self.assertEqual(self.list_messages(state="done")["total"], 4)
+
+    def test_inbox_read_rows_carry_project_slug(self) -> None:
+        # Both inbox sources (the /api/overview slice and a narrowed
+        # /api/messages read) must carry project for every row so the panel
+        # can show the slug, and untagged rows stay null/blank/"-".
+        self.add("a1", project="agents", state="queued")
+        self.add("u1", project="-", state="queued")
+        self.add("n1", state="queued")
+        self.conn.commit()
+        rows = {m["id"]: m for m in self.list_messages(state="queued")["messages"]}
+        self.assertEqual(rows["a1"]["project"], "agents")
+        self.assertEqual(rows["u1"]["project"], "-")
+        self.assertIsNone(rows["n1"]["project"])
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        ov = {m["id"]: m for m in overview["messages"]}
+        self.assertEqual(ov["a1"]["project"], "agents")
+        self.assertEqual(ov["u1"]["project"], "-")
+        self.assertIsNone(ov["n1"]["project"])
 
     def test_project_facet_carries_counts_for_scope(self) -> None:
         self.add("a1", project="agents", state="done", completed_at="2026-01-01T00:00:00Z")
@@ -380,6 +415,43 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(detail["message"]["duration_seconds"], 90.0)
 
     # -- live run telemetry ----------------------------------------------
+    def test_run_events_are_chronological_and_result_carries_exit_code(self) -> None:
+        self.add("msg_ev_order", state="done")
+        self._run(
+            "run_ev_order", "msg_ev_order", status="completed",
+            started_at="2026-01-05T00:00:00Z", ended_at="2026-01-05T00:01:00Z",
+        )
+        rows = [
+            (2, "2026-01-05T00:00:02Z", "assistant.message",
+             {"type": "assistant.message", "timestamp": "2026-01-05T00:00:02Z",
+              "data": {"content": "final answer"}}),
+            (1, "2026-01-05T00:00:01Z", "session.start",
+             {"type": "session.start", "timestamp": "2026-01-05T00:00:01Z", "data": {}}),
+            (3, "2026-01-05T00:00:03Z", "result",
+             {"type": "result", "timestamp": "2026-01-05T00:00:03Z",
+              "sessionId": "s1", "exitCode": 0,
+              "usage": {"totalApiDurationMs": 1500}}),
+        ]
+        for seq, ts, kind, payload in rows:
+            self.conn.execute(
+                "INSERT INTO events (run_id, seq, ts, type, payload) VALUES (?, ?, ?, ?, ?)",
+                ("run_ev_order", seq, ts, kind, json.dumps(payload)),
+            )
+        self.conn.commit()
+        status, body = self.get("/api/runs/run_ev_order/events")
+        self.assertEqual(status, 200, body)
+        events = body["events"]
+        self.assertEqual([event["seq"] for event in events], [1, 2, 3])
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["session.start", "assistant.message", "result"],
+        )
+        self.assertEqual(events[-1]["exitCode"], 0)
+        # The panel reads ev.data.exitCode / ev.data.usage; the CLI result
+        # event stores those at the top level, so the API mirrors them.
+        self.assertEqual(events[-1]["data"]["exitCode"], 0)
+        self.assertEqual(events[-1]["data"]["usage"]["totalApiDurationMs"], 1500)
+
     def _run(self, run_id: str, message_id: str, status: str = "running",
              mode: str = "job", tokens: dict | None = None,
              started_at: str = "2026-01-05T00:00:00Z",
@@ -419,6 +491,37 @@ class WebMessagesTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
+
+    def test_restarted_run_payload_exposes_restart_contract(self) -> None:
+        message_id = self.add("msg_restart", state="queued")
+        self.conn.execute(
+            "INSERT INTO runs (id, message_id, agent, mode, status, stop_cause,"
+            " error, result_json, started_at, ended_at) VALUES (?, ?, 'alpha', 'acp',"
+            " 'restarted', ?, ?, ?, ?, ?)",
+            (
+                "run_restart",
+                message_id,
+                "restart",
+                "supervisor stopped run for restart: external_sigterm",
+                json.dumps(
+                    {"status": "restarted", "summary": "checkpoint saved"}
+                ),
+                "2026-01-05T00:00:00Z",
+                "2026-01-05T00:00:01Z",
+            ),
+        )
+        self.conn.commit()
+        status, body = self.get("/api/runs/run_restart")
+        self.assertEqual(status, 200, body)
+        run = body["run"]
+        self.assertEqual(run["status"], "restarted")
+        self.assertEqual(run["stop_cause"], "restart")
+        self.assertEqual(run["result"]["status"], "restarted")
+        self.assertIn("for restart", run["error"])
+        status, body = self.get(f"/api/messages/{message_id}")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["runs"][0]["status"], "restarted")
+        self.assertEqual(body["runs"][0]["stop_cause"], "restart")
 
     def test_live_run_payload_exposes_turn_and_token_telemetry(self) -> None:
         self.add("msg_live", state="running")
@@ -652,8 +755,77 @@ class WebMessagesTests(unittest.TestCase):
         frame = json.loads(usage_line.removeprefix("data: "))
         self.assertEqual(frame["run_id"], "run_stream")
         self.assertEqual(frame["turns"], 1)
+        self.assertEqual(frame["turn_seed"], 0)
+        self.assertEqual(frame["turn_limit"], 0)
         self.assertEqual(frame["usage"]["running_total"], 120)
         self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
+
+    def test_event_stream_emits_resumed_turn_seed(self) -> None:
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        config.joinpath("org.json").write_text(
+            json.dumps({"stop_policy": {"turn_budget": 120}}), encoding="utf-8"
+        )
+        self.add("msg_stream_seed", state="running")
+        self._run("run_stream_prev", "msg_stream_seed", status="restarted")
+        self._event("run_stream_prev", 1, "assistant.turn_start", {"turnId": "0"})
+        self._event("run_stream_prev", 2, "assistant.turn_start", {"turnId": "1"})
+        self._run("run_stream_seed", "msg_stream_seed", status="completed",
+                  tokens={"inputTokens": 10, "outputTokens": 2})
+        self._event("run_stream_seed", 1, "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+        request = Request(
+            self.base + "/api/runs/run_stream_seed/stream?after=0",
+            headers={"X-Agents-Token": "panel-token"},
+        )
+        with self._opener.open(request, timeout=5) as response:
+            payload = response.read().decode("utf-8")
+        usage_line = next(
+            line for line in payload.splitlines() if line.startswith('data: {"run_id"')
+        )
+        frame = json.loads(usage_line.removeprefix("data: "))
+        self.assertEqual(frame["turn_seed"], 2)
+        self.assertEqual(frame["turns"], 3)
+
+    def test_turn_limit_on_overview_run_and_stream_surfaces(self) -> None:
+        self.add("msg_limit_live", state="running")
+        self._run("run_limit_live", "msg_limit_live", status="running", mode="job")
+        self.add("msg_limit_done", state="done", completed_at="2026-01-05T00:10:00Z")
+        self._run("run_limit_done", "msg_limit_done", status="completed", mode="job",
+                  tokens={"inputTokens": 100, "outputTokens": 20})
+        self._event("run_limit_done", 1, "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+        config = self.home / "system" / "config"
+        config.mkdir(parents=True, exist_ok=True)
+
+        def assert_limit(expected: int) -> None:
+            status, overview = self.get("/api/overview")
+            self.assertEqual(status, 200, overview)
+            row = next(item for item in overview["active"]
+                       if item["run_id"] == "run_limit_live")
+            self.assertEqual(row["turn_limit"], expected)
+            status, body = self.get("/api/runs/run_limit_live")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["run"]["turn_limit"], expected)
+            request = Request(
+                self.base + "/api/runs/run_limit_done/stream?after=0",
+                headers={"X-Agents-Token": "panel-token"},
+            )
+            with self._opener.open(request, timeout=5) as response:
+                payload = response.read().decode("utf-8")
+            usage_line = next(
+                line for line in payload.splitlines() if line.startswith('data: {"run_id"')
+            )
+            self.assertEqual(json.loads(usage_line.removeprefix("data: "))["turn_limit"], expected)
+
+        config.joinpath("org.json").write_text(
+            json.dumps({"stop_policy": {"turn_budget": 120}}), encoding="utf-8"
+        )
+        assert_limit(120)
+        config.joinpath("org.json").write_text(
+            json.dumps({"stop_policy": {"turn_budget": 0}}), encoding="utf-8"
+        )
+        assert_limit(0)
 
     def test_event_stream_forwards_live_model_call_start(self) -> None:
         # The Following panel's in-flight model-call spinner depends on
@@ -714,6 +886,59 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(start["seq"], 2)
         self.assertEqual(start["data"]["turnId"], "0")
         self.assertIn("model.call_finished", types)
+        self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
+
+    def test_event_stream_rolls_past_deadline_while_run_is_running(self) -> None:
+        # A live run that outlives AGENTS_WEB_STREAM_SECONDS must not be cut
+        # off with event: end; the server emits a keepalive, rolls the window
+        # and still forwards later events until the run is terminal.
+        self.settings.env["AGENTS_WEB_STREAM_SECONDS"] = "0.3"
+        self.add("msg_stream_deadline", state="running")
+        self._run("run_stream_deadline", "msg_stream_deadline", status="running", mode="job")
+        self._event("run_stream_deadline", 1, "assistant.turn_start", {"turnId": "0"})
+        self.conn.commit()
+
+        def publish() -> None:
+            time.sleep(1.0)
+            writer = db.connect(self.settings.db_path)
+            try:
+                writer.execute(
+                    "INSERT INTO events (run_id, seq, ts, type, payload)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    ("run_stream_deadline", 2, "2026-01-05T00:00:02Z",
+                     "tool.execution_complete",
+                     json.dumps({"type": "tool.execution_complete",
+                                 "data": {"toolCallId": "c1", "success": True}})),
+                )
+                writer.commit()
+                time.sleep(0.3)
+                writer.execute(
+                    "UPDATE runs SET status = 'completed', ended_at = ? WHERE id = ?",
+                    ("2026-01-05T00:00:05Z", "run_stream_deadline"),
+                )
+                writer.commit()
+            finally:
+                writer.close()
+
+        worker = threading.Thread(target=publish, daemon=True)
+        worker.start()
+        request = Request(
+            self.base + "/api/runs/run_stream_deadline/stream?after=0",
+            headers={"X-Agents-Token": "panel-token"},
+        )
+        with self._opener.open(request, timeout=10) as response:
+            payload = response.read().decode("utf-8")
+        worker.join(timeout=5)
+        self.assertIn("event: keepalive", payload)
+        batches = [
+            json.loads(line.removeprefix("data: "))
+            for line in payload.splitlines()
+            if line.startswith("data: [")
+        ]
+        forwarded = [event for batch in batches for event in batch]
+        self.assertIn(
+            "tool.execution_complete", [event["type"] for event in forwarded]
+        )
         self.assertTrue(payload.rstrip().endswith("event: end\ndata: {}"))
 
     def test_run_timing_exposes_api_wait_phases_and_tool_stats(self) -> None:
@@ -981,14 +1206,18 @@ class WebMessagesTests(unittest.TestCase):
         )
 
     # -- overview slice --------------------------------------------------
-    def test_overview_messages_slice_is_capped_at_150(self) -> None:
-        # The inbox all-on view reads /api/overview: the slice is newest-first
-        # and bounded at 150 messages.
+    def test_overview_messages_slice_is_active_only_capped_at_150(self) -> None:
+        # The default inbox reads /api/overview: the slice is the newest 150
+        # ACTIVE messages (queued/claimed/running/paused/needs_input/
+        # user_review/user_answer) newest-first; completed history stays out.
         for i in range(160):
             self.add(
                 f"msg_{i:03d}",
+                state="queued",
                 created_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
             )
+        self.add("msg_done_newest", state="done", created_at="2026-01-02T00:00:00Z")
+        self.add("msg_cancelled_newest", state="cancelled", created_at="2026-01-02T00:00:01Z")
         self.conn.commit()
         status, overview = self.get("/api/overview")
         self.assertEqual(status, 200, overview)
@@ -996,7 +1225,27 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(len(rows), 150)
         self.assertEqual(rows[0]["id"], "msg_159")
         self.assertEqual(rows[-1]["id"], "msg_010")
-        self.assertNotIn("msg_000", {row["id"] for row in rows})
+        ids = {row["id"] for row in rows}
+        self.assertNotIn("msg_000", ids)
+        self.assertNotIn("msg_done_newest", ids)
+        self.assertNotIn("msg_cancelled_newest", ids)
+        self.assertTrue(all(row["state"] == "queued" for row in rows))
+
+    def test_overview_messages_include_every_active_actionable_state(self) -> None:
+        for state in ("queued", "claimed", "running", "paused", "needs_input",
+                      "user_review", "user_answer"):
+            self.add("msg_" + state, state=state, created_at="2026-01-01T00:00:00Z")
+        self.add("msg_waiting", state="waiting", created_at="2026-01-01T00:00:01Z")
+        self.add("msg_failed", state="failed", created_at="2026-01-01T00:00:02Z")
+        self.add("msg_restarted", state="restarted", created_at="2026-01-01T00:00:03Z")
+        self.conn.commit()
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        ids = {row["id"] for row in overview["messages"]}
+        self.assertEqual(ids, {
+            "msg_queued", "msg_claimed", "msg_running", "msg_paused",
+            "msg_needs_input", "msg_user_review", "msg_user_answer",
+        })
 
     # -- caller scoping --------------------------------------------------
     def test_caller_scope_survives_search_and_paging(self) -> None:
@@ -1063,6 +1312,251 @@ class WebMessagesTests(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertNotIn("agents", body)
             self.assertNotIn("projects", body)
+
+
+    # -- control plane: queued cancel + run pause/resume ------------------
+    def test_cancel_queued_message_endpoint_and_claim_race(self) -> None:
+        queued = self.add("msg_queued", state="queued", subject="queued task")
+        deferred = self.add(
+            "msg_deferred", state="queued", subject="deferred task",
+            refs={"defer": {"requested_at": "2026-01-01T00:00:00Z", "reason": "user"}},
+        )
+        self.conn.execute(
+            "UPDATE messages SET not_before = '2999-01-01T00:00:00Z' WHERE id = ?",
+            (deferred,),
+        )
+        running = self.add("msg_running", state="running")
+        claimed = self.add("msg_claimed", state="claimed")
+        done = self.add("msg_done", state="done", completed_at="2026-01-02T00:00:00Z")
+        self.conn.commit()
+
+        status, body = self.post(
+            f"/api/messages/{queued}/cancel", {"reason": "cancelled from panel"}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "cancelled")
+        self.assertFalse(body["already"])
+        self.assertEqual(body["reason_code"], "operator")
+        row = self.conn.execute(
+            "SELECT * FROM messages WHERE id = ?", (queued,)
+        ).fetchone()
+        self.assertEqual(row["state"], "cancelled")
+        self.assertEqual(row["cancel_reason"], "cancelled from panel")
+        self.assertEqual(db.loads(row["cancel_detail"], {})["code"], "operator")
+        self.assertTrue(
+            self.conn.execute(
+                "SELECT 1 FROM audit WHERE action = 'message.queued_cancelled' AND target = ?",
+                (queued,),
+            ).fetchone()
+        )
+        status, body = self.post(f"/api/messages/{queued}/cancel", {})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["already"])
+
+        # Deferred-but-unstarted counts as queued (not_before in the future);
+        # cancel clears the pending defer.
+        status, body = self.post(
+            f"/api/messages/{deferred}/cancel",
+            {"reason_code": "operator", "reason": "cancelled from panel"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "cancelled")
+        row = self.conn.execute(
+            "SELECT state, not_before FROM messages WHERE id = ?", (deferred,)
+        ).fetchone()
+        self.assertEqual(row["state"], "cancelled")
+        self.assertIsNone(row["not_before"])
+
+        # Non-queued states (including a claim race the supervisor won) are 409.
+        for mid in (running, claimed, done):
+            status, body = self.post(f"/api/messages/{mid}/cancel", {})
+            self.assertEqual(status, 409, body)
+            self.assertIn("not queued", body["error"])
+        status, body = self.post("/api/messages/msg_unknown/cancel", {})
+        self.assertEqual(status, 404, body)
+
+        race = self.add("msg_race_claim", state="queued")
+        self.conn.commit()
+        claimed_row = inbox.claim(self.conn, "alpha", 600)
+        self.assertEqual(claimed_row["id"], race)
+        status, body = self.post(f"/api/messages/{race}/cancel", {})
+        self.assertEqual(status, 409, body)
+        self.assertIn("claimed", body["error"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT state FROM messages WHERE id = ?", (race,)
+            ).fetchone()["state"],
+            "claimed",
+        )
+
+        # Cancel wins the race: the supervisor claim cannot pick the row.
+        other = self.add("msg_race_cancel", state="queued")
+        self.conn.commit()
+        status, body = self.post(f"/api/messages/{other}/cancel", {})
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(inbox.claim(self.conn, "alpha", 600))
+
+        badcode = self.add("msg_badcode", state="queued")
+        self.conn.commit()
+        status, body = self.post(
+            f"/api/messages/{badcode}/cancel", {"reason_code": "bogus"}
+        )
+        self.assertEqual(status, 400, body)
+
+    def test_pause_resume_endpoints_overview_payloads_and_errors(self) -> None:
+        message_id = self.add("msg_pause", state="running", subject="long task")
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, mode, session_id, status,"
+            " started_at, heartbeat_at)"
+            " VALUES ('run_pause', ?, 'alpha', 'job', 'sess_pause', 'running', ?, ?)",
+            (message_id, now, now),
+        )
+        self.conn.commit()
+
+        status, overview = self.get("/api/overview")
+        self.assertEqual(status, 200, overview)
+        row = next(item for item in overview["active"] if item["run_id"] == "run_pause")
+        self.assertEqual(row["status"], "running")
+        self.assertFalse(row["paused"])
+        self.assertFalse(row["pausing"])
+        self.assertEqual(overview["paused"], [])
+
+        status, body = self.post("/api/runs/run_pause/pause", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "pausing")
+        self.assertEqual(body["message_id"], message_id)
+        self.assertTrue(body["pausing"])
+        self.assertFalse(body["paused"])
+        self.assertFalse(body["already"])
+        intent = self.conn.execute(
+            "SELECT kind, state, requested_at FROM restart_resumes WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        self.assertEqual((intent["kind"], intent["state"]), ("pause", "pending"))
+        status, body = self.post("/api/runs/run_pause/pause", {})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["already"])
+        self.assertEqual(body["state"], "pausing")
+        status, overview = self.get("/api/overview")
+        row = next(item for item in overview["active"] if item["run_id"] == "run_pause")
+        self.assertFalse(row["paused"])
+        self.assertTrue(row["pausing"])
+
+        parked = pause.park(
+            self.conn,
+            message_id=message_id,
+            run_id="run_pause",
+            agent="alpha",
+            session_id="sess_pause",
+            checkpoint={"state": "in_progress", "summary": "halfway"},
+            checkpoint_path=str(self.home / "cp.json"),
+            reason="operator pause",
+            requested_at=intent["requested_at"],
+            summary="halfway",
+            tokens={},
+            exit_code=143,
+        )
+        self.assertIsNotNone(parked)
+
+        status, overview = self.get("/api/overview")
+        self.assertEqual(
+            [item["run_id"] for item in overview["paused"]], ["run_pause"]
+        )
+        row = overview["paused"][0]
+        self.assertEqual(row["status"], "paused")
+        self.assertTrue(row["paused"])
+        self.assertTrue(row["resumable"])
+        self.assertIsNotNone(row["paused_at"])
+        self.assertEqual(row["message_id"], message_id)
+        status, run_payload = self.get("/api/runs/run_pause")
+        run = run_payload["run"]
+        self.assertEqual(run["status"], "paused")
+        self.assertTrue(run["paused"])
+        self.assertTrue(run["resumable"])
+        self.assertEqual(run["message_state"], "paused")
+        status, state = self.get("/api/state")
+        row = next(item for item in state["active"] if item["run_id"] == "run_pause")
+        self.assertTrue(row["paused"])
+        status, message_payload = self.get(f"/api/messages/{message_id}")
+        self.assertEqual(message_payload["message"]["state"], "paused")
+        self.assertTrue(message_payload["message"]["paused"])
+        self.assertTrue(message_payload["runs"][0]["resumable"])
+        status, queue = self.get("/api/queue")
+        alpha = next(item for item in queue["agents"] if item["name"] == "alpha")
+        self.assertEqual(alpha["paused"], 1)
+        item = next(i for i in alpha["items"] if i["id"] == message_id)
+        self.assertEqual(item["state"], "paused")
+        self.assertTrue(item["paused"])
+        self.assertEqual(item["run_id"], "run_pause")
+        self.assertTrue(queue["capabilities"]["pause_resume"])
+        self.assertTrue(queue["capabilities"]["cancel_queued"])
+
+        status, body = self.post("/api/runs/run_pause/pause", {})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["already"])
+        self.assertEqual(body["state"], "paused")
+        self.assertTrue(body["paused"])
+        status, body = self.post(f"/api/messages/{message_id}/cancel", {})
+        self.assertEqual(status, 409, body)
+
+        status, body = self.post("/api/runs/run_pause/resume", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "queued")
+        self.assertEqual(body["message_state"], "queued")
+        self.assertTrue(body["resumed"])
+        self.assertFalse(body["already"])
+        status, body = self.post("/api/runs/run_pause/resume", {})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["already"])
+        status, overview = self.get("/api/overview")
+        self.assertEqual(overview["paused"], [])
+        status, run_payload = self.get("/api/runs/run_pause")
+        self.assertFalse(run_payload["run"]["resumable"])
+        self.assertEqual(run_payload["run"]["message_state"], "queued")
+
+        status, body = self.post("/api/runs/run_missing/pause", {})
+        self.assertEqual(status, 404, body)
+        status, body = self.post("/api/runs/run_missing/resume", {})
+        self.assertEqual(status, 404, body)
+        self.conn.execute("UPDATE runs SET status = 'completed' WHERE id = 'run_pause'")
+        self.conn.execute(
+            "UPDATE messages SET state = 'done' WHERE id = ?", (message_id,)
+        )
+        self.conn.commit()
+        status, body = self.post("/api/runs/run_pause/pause", {})
+        self.assertEqual(status, 409, body)
+        self.assertIn("completed", body["error"])
+        status, body = self.post("/api/runs/run_pause/resume", {})
+        self.assertEqual(status, 409, body)
+
+    def test_resume_while_pause_pending_cancels_request(self) -> None:
+        message_id = self.add("msg_live", state="running", subject="live task")
+        now = db.iso()
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, mode, session_id, status,"
+            " started_at, heartbeat_at)"
+            " VALUES ('run_live', ?, 'alpha', 'job', 'sess_live', 'running', ?, ?)",
+            (message_id, now, now),
+        )
+        self.conn.commit()
+        status, body = self.post("/api/runs/run_live/pause", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "pausing")
+        status, body = self.post("/api/runs/run_live/resume", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["state"], "running")
+        self.assertTrue(body["pause_cancelled"])
+        self.assertFalse(body["already"])
+        status, overview = self.get("/api/overview")
+        row = next(item for item in overview["active"] if item["run_id"] == "run_live")
+        self.assertFalse(row["pausing"])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT state FROM restart_resumes WHERE message_id = ?", (message_id,)
+            ).fetchone()["state"],
+            "resumed",
+        )
 
 
 if __name__ == "__main__":

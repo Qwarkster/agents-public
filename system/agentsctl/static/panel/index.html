@@ -38,6 +38,18 @@
     </div>
     <button type="button" id="dock-add-box" class="box-add"
             title="Add a layout container that stacks panels dropped into it">+ Box</button>
+    <div id="dock-add-dashboard">
+      <button type="button" id="dock-add-dashboard-btn" class="box-add"
+              aria-expanded="false" aria-controls="dock-dash-menu"
+              aria-label="Add Dashboard"
+              title="Add Dashboard: drag a project onto a box to open its dashboard">+ Dashboard</button>
+      <div id="dock-dash-menu" class="dash-menu" role="group"
+           aria-label="Add a project dashboard" hidden>
+        <div id="dock-dash-projects"></div>
+        <div id="dock-dash-dests" class="dash-dests" role="group"
+             aria-label="Project dashboard destination" hidden></div>
+      </div>
+    </div>
   </div>
   <div id="clock-strip">
     <span id="queue-total" title="Queue totals"></span>
@@ -77,25 +89,41 @@
       <div id="d-side">
         <div id="run-progress" class="run-progress" aria-label="Run progress" hidden>
           <div id="rp-subject" class="rp-subject" hidden></div>
-          <div class="rp-line">
-            <span id="rp-agent" class="rp-agent"></span>
-            <span id="rp-status" class="rp-status" role="status" aria-live="polite"></span>
-            <span id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"></span>
-            <span id="rp-turn" class="rp-turn" hidden></span>
-            <span id="rp-tokens" class="rp-tokens" hidden></span>
-            <span id="rp-last" class="rp-last" hidden></span>
-            <span id="rp-tools" class="rp-tools"></span>
+          <div class="rp-head">
+            <div class="rp-left">
+              <div class="rp-line rp-main">
+                <span id="rp-agent" class="rp-agent"></span>
+                <span id="rp-status" class="rp-status" role="status" aria-live="polite"></span>
+                <span id="rp-tokens" class="rp-tokens" hidden></span>
+                <span id="rp-last" class="rp-last" hidden></span>
+                <span id="rp-tools" class="rp-tools"></span>
+              </div>
+              <div id="rp-turntiming" class="rp-turntiming" hidden></div>
+              <div id="rp-phases" class="rp-phases" hidden></div>
+              <div id="rp-action" class="rp-action" role="status" aria-live="polite"></div>
+            </div>
+            <div class="rp-side">
+              <span id="rp-elapsed" class="rp-elapsed" role="timer" aria-label="Elapsed time"></span>
+              <div id="rp-turn" class="rp-turn neutral" role="img" hidden></div>
+              <div id="rp-timing" class="rp-timing" hidden>
+                <div class="rp-timing-track" aria-hidden="true">
+                  <span id="rp-api" class="rp-api" hidden></span>
+                  <span id="rp-tooltime" class="rp-tooltime" hidden></span>
+                </div>
+                <div class="rp-timing-labels">
+                  <span id="rp-api-label" class="rp-tlabel" hidden></span>
+                  <span id="rp-tooltime-label" class="rp-tlabel" hidden></span>
+                </div>
+              </div>
+            </div>
           </div>
-          <div id="rp-timing" class="rp-line rp-timing" hidden>
-            <span id="rp-api" class="rp-api" hidden></span>
-            <span id="rp-tooltime" class="rp-tooltime" hidden></span>
-            <span id="rp-turntiming" class="rp-turntiming" hidden></span>
-          </div>
-          <div id="rp-phases" class="rp-phases" hidden></div>
-          <div id="rp-action" class="rp-action" role="status" aria-live="polite"></div>
         </div>
         <div id="d-failure" role="status" aria-live="polite" hidden></div>
         <div id="d-actions"></div>
+        <details id="prev-runs" class="prev-runs" hidden>
+          <summary id="prev-runs-summary">Previous runs</summary>
+          <div id="prev-runs-list" class="prev-runs-list"></div>
+        </details>
         <div id="transcript" class="empty">live transcript appears here</div>
       </div>
       </div>
@@ -103,8 +131,6 @@
     <div class="panel" data-panel="agents" data-name="Agents"><div class="panel-head"><h2>Agents</h2></div><div id="agents" class="panel-body"><div class="empty">loading…</div></div></div>
     <div class="panel" id="queue-panel" data-panel="queue" data-name="Queue">
       <div class="panel-head"><h2>Queue</h2>
-        <button id="queue-clear-reviews" type="button" class="q-done review-clear"
-                title="Acknowledge all review rows" hidden>Clear reviews</button>
         <div class="q-legend" id="queue-legend" role="note" aria-label="Queue legend">
           <span class="q-legend-item"><span class="q-bar-swatch running" aria-hidden="true"></span>running</span>
           <span class="q-legend-item"><span class="q-bar-swatch runnable" aria-hidden="true"></span>ready</span>
@@ -165,40 +191,6 @@
         <div class="art-tabs pr-tabs" id="pr-tabs" role="tablist" aria-label="Project pull requests"></div>
       </div>
       <div id="prs" class="panel-body" role="tabpanel"><div class="empty">loading…</div></div>
-    </div>
-    <div class="panel" id="projects-panel" data-panel="projects" data-name="Projects">
-      <div class="panel-head"><h2>Projects <span id="projects-count" class="dim"></span></h2></div>
-      <div id="projects" class="panel-body project-browser">
-        <div class="pb-controls">
-          <div class="pb-field">
-            <label for="pb-project">Project</label>
-            <select id="pb-project" class="select-ctl" aria-label="Project"></select>
-          </div>
-          <div class="pb-field">
-            <label for="pb-doc">Doc</label>
-            <select id="pb-doc" class="select-ctl" aria-label="Markdown doc"></select>
-          </div>
-        </div>
-        <div class="pb-foot">
-          <button type="button" id="pb-refresh" class="pb-refresh" title="Reload projects and docs">Reload</button>
-          <div id="pb-status" class="dim" role="status" aria-live="polite">loading…</div>
-        </div>
-        <div id="pb-dash" class="pb-dash" hidden>
-          <button type="button" id="pb-dash-chip" class="pb-dash-chip" draggable="true"
-                  disabled aria-disabled="true" aria-expanded="false"
-                  aria-controls="pb-dash-dests"
-                  aria-describedby="pb-dash-hint"
-                  title="Drag onto a box or workspace to open this project's dashboard">
-            <span class="pb-dash-grip" aria-hidden="true">&#x2807;</span>
-            <span>Dashboard</span>
-            <span id="pb-dash-project" class="pb-dash-slug"></span>
-          </button>
-          <span id="pb-dash-hint" class="dim pb-dash-hint">Drag into a box or workspace, or press Enter to choose a destination</span>
-          <div id="pb-dash-dests" class="pb-dash-dests" role="group"
-               aria-label="Project dashboard destination" hidden></div>
-        </div>
-        <article id="pb-doc-body" class="markdown"></article>
-      </div>
     </div>
     <div class="panel" id="metrics-panel" data-panel="metrics" data-name="Metrics">
       <div class="panel-head">
@@ -349,26 +341,53 @@
         <div class="empty">loading…</div>
       </div>
     </div>
+    <div class="panel" id="routines-panel" data-panel="routines" data-name="Routines">
+      <div class="panel-head">
+        <h2>Routines <span id="routines-count" class="dim"></span></h2>
+        <button type="button" id="routines-refresh" class="ghost routines-refresh"
+                title="Reload schedules and live run state">Reload</button>
+      </div>
+      <div id="routines" class="panel-body routines-body" role="region"
+           aria-label="Agent routines and schedules">
+        <div id="routines-summary" class="routines-summary"></div>
+        <div id="routines-status" class="routines-status" role="status"
+             aria-live="polite"></div>
+        <div id="routines-list" class="routines-list">
+          <div class="empty">loading…</div>
+        </div>
+      </div>
+    </div>
     <div class="ws-empty" id="ws-empty" role="status" aria-live="polite" hidden></div>
   </section>
 
-  <section class="panel composer" id="compose-panel" data-dock="compose" data-name="Send work">
+  <section class="panel composer" id="compose-panel" data-dock="compose" data-name="Interact">
     <div class="panel-head compose-head">
-      <h2>Send work</h2>
+      <h2>Interact</h2>
       <div class="compose-tabs" id="compose-tabs" role="tablist"
-           aria-label="Send work sections">
+           aria-label="Interact sections">
         <button type="button" class="compose-tab" id="compose-tab-send"
                 data-compose-tab="send" role="tab" aria-selected="true"
-                aria-controls="compose-pane-send" tabindex="0">Send work</button>
+                aria-controls="compose-pane-send" tabindex="0">New</button>
         <button type="button" class="compose-tab respond-tab" id="compose-tab-respond"
                 data-compose-tab="respond" role="tab" aria-selected="false"
-                aria-controls="compose-pane-respond" tabindex="-1"
+                aria-controls="compose-pane-respond" tabindex="-1" hidden
                 aria-label="Respond">Respond<span id="respond-badge"
+                class="respond-badge" aria-hidden="true" hidden></span></button>
+        <button type="button" class="compose-tab review-tab" id="compose-tab-review"
+                data-compose-tab="review" role="tab" aria-selected="false"
+                aria-controls="compose-pane-review" tabindex="-1" hidden
+                aria-label="Review">Review<span id="review-badge"
+                class="respond-badge" aria-hidden="true" hidden></span></button>
+        <button type="button" class="compose-tab answer-tab" id="compose-tab-answer"
+                data-compose-tab="answer" role="tab" aria-selected="false"
+                aria-controls="compose-pane-answer" tabindex="-1" hidden
+                aria-label="Answer">Answer<span id="answer-badge"
                 class="respond-badge" aria-hidden="true" hidden></span></button>
       </div>
       <span id="respond-cue" class="respond-cue" role="status"
             aria-live="polite" hidden></span>
     </div>
+    <div class="panel-body compose-body">
     <div class="compose-pane" id="compose-pane-send" role="tabpanel"
          aria-labelledby="compose-tab-send">
       <div class="row compose-controls">
@@ -414,6 +433,8 @@
             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
             stroke-linejoin="round"><title>Send</title><path d="M21 3 3 10.4l7.2 3.4L14 21z"/><path d="M21 3 10.2 13.8"/></svg></button>
         </div>
+        <div class="compose-refs" id="send-refs" role="list"
+             aria-label="Referenced messages" hidden></div>
         <label class="check"><input type="checkbox" name="notify_email" value="all">
           Email me all notifications for this task</label>
       </form>
@@ -425,6 +446,19 @@
       <div id="d-answer" class="respond-answer"></div>
       <div id="respond-empty" class="empty respond-empty">Nothing waiting on you.</div>
     </div>
+    <div class="compose-pane" id="compose-pane-review" role="tabpanel"
+         aria-labelledby="compose-tab-review" hidden>
+      <div id="review-pane-list" class="review-pane" role="group"
+           aria-label="Reviews waiting for acknowledgement" hidden></div>
+      <div id="review-empty" class="empty">Nothing waiting on you.</div>
+    </div>
+    <div class="compose-pane" id="compose-pane-answer" role="tabpanel"
+         aria-labelledby="compose-tab-answer" hidden>
+      <div id="answer-pane-list" class="answer-pane" role="group"
+           aria-label="Answers waiting to be read" hidden></div>
+      <div id="answer-empty" class="empty">No answers waiting.</div>
+    </div>
+    </div>
   </section>
 </main>
 
@@ -434,14 +468,14 @@
           aria-label="Items waiting on you">
     <span id="mobile-needs-count">0</span><span>waiting</span>
   </button>
-  <button type="button" id="mobile-send">Send work</button>
+  <button type="button" id="mobile-send">Interact</button>
 </div>
 
 <!-- /log-follower -->
 
 <!-- Mobile drive-first shell (Option A): hidden on desktop. Under the mobile
-     gate it replaces the header/main presentation with four destinations
-     (Home / Queue / Waiting / Send) and a bottom tab bar. -->
+     gate it replaces the header/main presentation with five destinations
+     (Home / Queue / Info / Waiting / Send) and a bottom tab bar. -->
 <div id="mapp" class="ms-app" data-ms-theme="dark" hidden>
   <header class="ms-top">
     <div class="ms-brand">
@@ -466,10 +500,24 @@
     <section id="ms-queue" class="ms-screen" aria-label="Queue" tabindex="-1" hidden>
       <div id="ms-queue-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
+    <section id="ms-info" class="ms-screen" aria-label="Info" tabindex="-1" hidden>
+      <div class="ms-infotabs" role="tablist" aria-label="Info sections">
+        <button type="button" class="ms-infotab ms-on" role="tab" id="ms-info-tab-header"
+                data-ms-info-tab="header" aria-selected="true" aria-controls="ms-info-head">Status</button>
+        <button type="button" class="ms-infotab" role="tab" id="ms-info-tab-terminal"
+                data-ms-info-tab="terminal" aria-selected="false" aria-controls="ms-info-term">Terminal</button>
+      </div>
+      <div id="ms-info-head" class="ms-infopane" role="tabpanel"
+           aria-labelledby="ms-info-tab-header">
+        <div id="ms-info-empty" class="ms-empty-row">No active run yet.</div>
+      </div>
+      <div id="ms-info-term" class="ms-infopane" role="tabpanel"
+           aria-labelledby="ms-info-tab-terminal" hidden></div>
+    </section>
     <section id="ms-waiting" class="ms-screen" aria-label="Waiting on you" tabindex="-1" hidden>
       <div id="ms-waiting-body"><div class="ms-empty-row">Loading…</div></div>
     </section>
-    <section id="ms-send" class="ms-screen" aria-label="Send work" tabindex="-1" hidden>
+    <section id="ms-send" class="ms-screen" aria-label="Interact" tabindex="-1" hidden>
       <form id="ms-send-form" novalidate>
         <div class="ms-field">
           <label class="ms-field-label" for="ms-project">Project</label>
@@ -490,6 +538,7 @@
           <span class="ms-field-label" id="ms-priority-label">Priority</span>
           <div class="ms-seg" id="ms-priority" role="group"
                aria-labelledby="ms-priority-label">
+            <button type="button" data-ms-priority="low" aria-pressed="false">Low</button>
             <button type="button" data-ms-priority="normal" aria-pressed="true">Normal</button>
             <button type="button" data-ms-priority="high" aria-pressed="false">High</button>
             <button type="button" data-ms-priority="urgent" aria-pressed="false">Urgent</button>
@@ -514,6 +563,9 @@
     <button type="button" class="ms-tab" data-ms-tab="queue">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.2" fill="currentColor" stroke="none"/></svg>
       <span>Queue</span><span class="ms-tab-badge" id="ms-queue-badge" aria-hidden="true" hidden></span></button>
+    <button type="button" class="ms-tab" data-ms-tab="info">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.6" r=".9" fill="currentColor" stroke="none"/></svg>
+      <span>Info</span></button>
     <button type="button" class="ms-tab" data-ms-tab="waiting">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.6 2H4.4z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/></svg>
       <span>Waiting</span><span class="ms-tab-badge" id="ms-waiting-badge" aria-hidden="true" hidden></span></button>
@@ -562,6 +614,56 @@
   </aside>
 </div>
 
+<div id="art-modal" role="dialog" aria-modal="true" aria-labelledby="art-modal-title">
+  <div class="art-scrim" data-art-modal-close="1"></div>
+  <section class="art-modal-sheet">
+    <header class="art-modal-head">
+      <h2 id="art-modal-title"></h2>
+      <div class="art-zoom" id="art-zoom" role="group" aria-label="Image zoom controls" hidden>
+        <button type="button" class="art-zoom-btn" id="art-zoom-out" aria-label="Zoom out" title="Zoom out">−</button>
+        <span class="art-zoom-val" id="art-zoom-val" role="status" aria-live="polite">100%</span>
+        <button type="button" class="art-zoom-btn" id="art-zoom-in" aria-label="Zoom in" title="Zoom in">+</button>
+        <button type="button" class="art-zoom-btn" id="art-zoom-fit" aria-label="Fit to window" title="Fit to window">Fit</button>
+      </div>
+      <a class="art-modal-dl" id="art-modal-download" download hidden>Download</a>
+      <button type="button" class="art-close" id="art-modal-close" aria-label="Close larger artifact view">Close</button>
+    </header>
+    <div class="art-modal-body" id="art-modal-body"></div>
+  </section>
+</div>
+
+<div id="ob-drawer" role="dialog" aria-modal="true" aria-labelledby="ob-drawer-title">
+  <div class="art-scrim" data-ob-close="1"></div>
+  <aside class="art-sheet">
+    <button type="button" class="art-close" id="ob-close" aria-label="Close outbox message details">Close</button>
+    <div id="ob-drawer-body"></div>
+  </aside>
+</div>
+
+<div class="msg-edit" id="msg-edit" hidden>
+  <button type="button" class="msg-edit-backdrop" id="msg-edit-backdrop"
+          aria-label="Close edit dialog"></button>
+  <div class="msg-edit-sheet" role="dialog" aria-modal="true"
+       aria-labelledby="msg-edit-title" aria-describedby="msg-edit-note">
+    <h2 id="msg-edit-title">Edit queued message</h2>
+    <p class="msg-edit-note" id="msg-edit-note">Change the subject or body
+      before this queued message starts.</p>
+    <p class="msg-edit-loading" id="msg-edit-loading" role="status">Loading…</p>
+    <p class="msg-edit-error" id="msg-edit-error" role="alert" hidden></p>
+    <label for="msg-edit-subject">Subject</label>
+    <input id="msg-edit-subject" type="text" maxlength="200" autocomplete="off"
+           spellcheck="false" disabled>
+    <label for="msg-edit-body">Body</label>
+    <textarea id="msg-edit-body" rows="8" maxlength="100000" spellcheck="false"
+              disabled></textarea>
+    <div class="msg-edit-actions">
+      <button type="button" class="msg-edit-btn" id="msg-edit-cancel">Cancel</button>
+      <button type="button" class="msg-edit-btn primary" id="msg-edit-save" disabled>Save</button>
+    </div>
+  </div>
+</div>
+<div class="msg-edit-toast" id="msg-edit-toast" role="status" aria-live="polite"></div>
+
 <script src="/static/panel/panel-core.js"></script>
 <script src="/static/panel/panel-dock.js"></script>
 <script src="/static/panel/panel-queue.js"></script>
@@ -569,5 +671,7 @@
 <script src="/static/panel/panel-views.js"></script>
 <script src="/static/panel/panel-send-project.js"></script>
 <script src="/static/panel/panel-notes-mobile.js"></script>
+<script src="/static/panel/panel-routines.js"></script>
+<script src="/static/panel/panel-links.js"></script>
 </body>
 </html>

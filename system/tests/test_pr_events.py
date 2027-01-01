@@ -271,7 +271,11 @@ class PrEventDispatchTests(PrEventTestCase):
         tick = next(s for s in org.schedules if s.get("subject") == "PR triage tick")
         self.assertTrue(tick["enabled"])
         self.assertEqual(tick["every"], "20m")
-        self.assertEqual(tick["guard"], "./agentsctl pr has-work --lead pm --skip-queued")
+        self.assertEqual(
+            tick["guard"],
+            "./agentsctl pr has-work --lead pm --skip-queued && "
+            "./agentsctl canary-slot clear --span 240",
+        )
 
     def test_pr_events_config_is_validated(self) -> None:
         base = json.loads(self.config_path.read_text(encoding="utf-8"))

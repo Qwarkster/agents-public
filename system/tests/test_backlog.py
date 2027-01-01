@@ -23,9 +23,17 @@ def _row(item_id: str, status: str, notes: str, item: str = "test row") -> str:
     return f"| {item_id} | tooling | {item} | S | {status} | {notes} |\n"
 
 
+def _write_contract(home: Path, extra: str = "") -> None:
+    path = home / "docs" / "behaviour-contract.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    headings = "".join(f"## {number}. Section {number}\n\n" for number in range(1, 17))
+    path.write_text("# contract\n\n" + headings + extra, encoding="utf-8")
+
+
 class MissingVerifyModuleTests(unittest.TestCase):
     def _home(self, tmp: str) -> Path:
         home = Path(tmp)
+        _write_contract(home)
         (home / "system" / "tests").mkdir(parents=True)
         (home / "system" / "tests" / "test_exists.py").write_text("", encoding="utf-8")
         return home
@@ -235,6 +243,191 @@ class BacklogConflictGuardTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["findings"], [])
             self.assertIn("conflict marker", payload["error"])
+
+
+class ReadyRestaffTests(unittest.TestCase):
+    """backlog set-status --state ready re-staffs an existing ready row in place."""
+
+    def _sample(self) -> str:
+        return HEADER + (
+            _row("SI-001", "ready", "owner ops; source researcher.md")
+            + _row("SI-002", "pending", "owner implementer; parked")
+            + _row("SI-003", "done 2026-12-20", "owner generalist")
+        )
+
+    def test_set_status_ready_rewrites_only_the_row(self) -> None:
+        source = self._sample().replace("\n", "\r\n")
+        updated = backlog.set_status(
+            source, "SI-002", "ready",
+            note="owner implementer; docs/behaviour-contract.md §6",
+        )
+        self.assertEqual(updated.count("\r\n"), source.count("\r\n"))
+        before = source.splitlines()
+        after = updated.splitlines()
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(before[:5], after[:5])
+        self.assertEqual(before[6:], after[6:])
+        self.assertEqual(
+            after[5],
+            "| SI-002 | tooling | test row | S | ready | owner implementer; docs/behaviour-contract.md §6 |",
+        )
+        item = [row for row in backlog.parse(updated) if row["id"] == "SI-002"][0]
+        self.assertEqual((item["state"], item["status"]), ("ready", "ready"))
+
+    def test_cli_set_status_ready_json_returns_updated_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "org" / "SELF-IMPROVEMENT.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(self._sample(), encoding="utf-8")
+            args = argparse.Namespace(
+                home=tmp, file=None, id="SI-001", state="ready",
+                note="owner ops; docs/behaviour-contract.md §6", json=True,
+            )
+            buffer = io.StringIO()
+            with mock.patch("sys.stdout", buffer):
+                self.assertEqual(cli.cmd_backlog_set_status(args), 0)
+            payload = json.loads(buffer.getvalue())
+            self.assertEqual(payload["item"]["id"], "SI-001")
+            self.assertEqual((payload["item"]["state"], payload["item"]["status"]), ("ready", "ready"))
+            self.assertEqual(payload["item"]["notes"], "owner ops; docs/behaviour-contract.md §6")
+            saved = path.read_text(encoding="utf-8")
+            self.assertEqual(backlog.parse(saved)[0]["state"], "ready")
+
+    def test_set_status_unknown_states_still_rejected(self) -> None:
+        for state in ("gated", "bogus"):
+            with self.assertRaises(backlog.BacklogError) as caught:
+                backlog.set_status(self._sample(), "SI-001", state)
+            self.assertIn("choose from", str(caught.exception))
+            self.assertIn("ready", str(caught.exception))
+
+
+
+class ContractCitationValidationTests(unittest.TestCase):
+    """Citations must name a section that exists in docs/behaviour-contract.md."""
+
+    BASE = HEADER + _row("SI-001", "ready", "docs/behaviour-contract.md §6")
+
+    def test_add_item_rejects_fabricated_section_with_valid_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_contract(home)
+            with self.assertRaises(backlog.BacklogError) as caught:
+                backlog.add_item(
+                    self.BASE,
+                    "SI-002",
+                    "tooling",
+                    "new row",
+                    "S",
+                    note="docs/behaviour-contract.md §99",
+                    home=home,
+                )
+            message = str(caught.exception)
+            self.assertIn("SI-002", message)
+            self.assertIn("§99", message)
+            self.assertIn("§1-§16", message)
+
+    def test_add_item_accepts_valid_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_contract(home)
+            updated = backlog.add_item(
+                self.BASE,
+                "SI-003",
+                "tooling",
+                "new row",
+                "S",
+                note="docs/behaviour-contract.md §6",
+                home=home,
+            )
+            self.assertIn("| SI-003 |", updated)
+
+    def test_add_item_fails_closed_when_contract_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with self.assertRaises(backlog.BacklogError) as caught:
+                backlog.add_item(
+                    self.BASE,
+                    "SI-004",
+                    "tooling",
+                    "new row",
+                    "S",
+                    note="docs/behaviour-contract.md §6",
+                    home=home,
+                )
+            self.assertIn("cannot be validated", str(caught.exception))
+
+    def test_add_item_requires_heading_for_dotted_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_contract(home)
+            with self.assertRaises(backlog.BacklogError):
+                backlog.add_item(
+                    self.BASE,
+                    "SI-005",
+                    "tooling",
+                    "new row",
+                    "S",
+                    note="docs/behaviour-contract.md §6.1",
+                    home=home,
+                )
+            _write_contract(home, extra="### 6.1. Detail\n\n")
+            updated = backlog.add_item(
+                self.BASE,
+                "SI-006",
+                "tooling",
+                "new row",
+                "S",
+                note="docs/behaviour-contract.md §6.1",
+                home=home,
+            )
+            self.assertIn("| SI-006 |", updated)
+
+    def test_doctor_flags_invalid_citation_and_keeps_valid_rows_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_contract(home)
+            text = HEADER + (
+                _row("SI-101", "ready", "docs/behaviour-contract.md §99", "bad citation")
+                + _row("SI-102", "ready", "docs/behaviour-contract.md §6", "valid citation")
+                + _row("SI-103", "pending", "behaviour-contract.md section 8", "another valid")
+                + _row("SI-104", "done 2026-12-30", "docs/behaviour-contract.md §99", "closed row")
+            )
+            report = backlog.doctor(backlog.parse(text), lambda _number: None, home=home)
+            self.assertEqual(
+                [(row["id"], row["kind"]) for row in report["findings"]],
+                [("SI-101", "invalid_contract_citation")],
+            )
+            finding = report["findings"][0]
+            self.assertEqual(finding["section"], "99")
+            self.assertIn("§99", finding["message"])
+            self.assertIn("§1-§16", finding["message"])
+
+    def test_doctor_fails_closed_when_contract_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            report = backlog.doctor(backlog.parse(self.BASE), lambda _number: None, home=home)
+            self.assertEqual(
+                [(row["id"], row["kind"]) for row in report["findings"]],
+                [("SI-001", "invalid_contract_citation")],
+            )
+            self.assertIn("could not be read", report["findings"][0]["message"])
+
+    def test_doctor_keeps_missing_citation_distinct_from_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_contract(home)
+            text = HEADER + (
+                _row("SI-201", "ready", "owner ops", "uncited row")
+                + _row("SI-202", "ready", "docs/behaviour-contract.md §99", "bad citation")
+            )
+            report = backlog.doctor(backlog.parse(text), lambda _number: None, home=home)
+            self.assertEqual(
+                sorted((row["id"], row["kind"]) for row in report["findings"]),
+                [
+                    ("SI-201", "missing_contract_citation"),
+                    ("SI-202", "invalid_contract_citation"),
+                ],
+            )
 
 
 if __name__ == "__main__":

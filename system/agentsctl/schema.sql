@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS runs (
     stale_since     TEXT,
     started_at      TEXT NOT NULL,
     heartbeat_at    TEXT,
-    ended_at        TEXT
+    ended_at        TEXT,
+    paused_at       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_runs_message ON runs(message_id, started_at);
@@ -287,6 +288,7 @@ CREATE TABLE IF NOT EXISTS restart_resumes (
     requested_at    TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
-    resumed_at      TEXT
+    resumed_at      TEXT,
+    kind            TEXT NOT NULL DEFAULT 'restart'
 );
 CREATE INDEX IF NOT EXISTS idx_restart_resumes_state ON restart_resumes(state);

@@ -110,6 +110,51 @@ class CodexPilotTests(unittest.TestCase):
         )
         self.assertEqual(usage[0]["data"], {"inputTokens": 1000, "outputTokens": 50, "cacheReadTokens": 900})
 
+    def test_file_change_preserves_patch_and_old_text(self) -> None:
+        item = {
+            "id": "fc1",
+            "type": "file_change",
+            "status": "in_progress",
+            "changes": [{"path": "a.py", "kind": "update", "diff": "@@ -1 +1 @@\n-old\n+new"}],
+            "patch": "*** Begin Patch\n*** Update File: a.py\n@@\n-old\n+new\n*** End Patch",
+            "old_text": "old",
+            "new_text": "new",
+            "aggregated_output": "old -> new",
+        }
+        start = codex_runner.translate_event({"type": "item.started", "item": item})
+        self.assertEqual(start[0]["type"], "tool.execution_start")
+        self.assertEqual(start[0]["data"]["toolName"], "apply_patch")
+        args = start[0]["data"]["arguments"]
+        self.assertEqual(args["changes"], item["changes"])
+        self.assertEqual(args["patch"], item["patch"])
+        self.assertEqual(args["old_text"], "old")
+        self.assertEqual(args["new_text"], "new")
+        self.assertEqual(args["aggregated_output"], "old -> new")
+
+        done = codex_runner.translate_event(
+            {"type": "item.completed", "item": {**item, "status": "completed"}}
+        )
+        self.assertEqual(done[0]["type"], "tool.execution_complete")
+        self.assertTrue(done[0]["data"]["success"])
+        self.assertEqual(done[0]["data"]["arguments"], args)
+        payload = json.loads(done[0]["data"]["result"]["content"])
+        self.assertEqual(payload["changes"], item["changes"])
+        self.assertEqual(payload["old_text"], "old")
+        self.assertEqual(payload["patch"], item["patch"])
+
+    def test_file_change_without_old_text_keeps_changes_fallback(self) -> None:
+        changes = [{"path": "gone.py", "kind": "delete"}]
+        item = {"id": "fc2", "type": "file_change", "status": "completed", "changes": changes}
+        start = codex_runner.translate_event({"type": "item.started", "item": item})
+        self.assertEqual(start[0]["data"]["arguments"], {"changes": changes})
+        done = codex_runner.translate_event({"type": "item.completed", "item": item})
+        self.assertEqual(done[0]["data"]["arguments"], {"changes": changes})
+        self.assertEqual(done[0]["data"]["result"]["content"], json.dumps(changes))
+        command = codex_runner.translate_event(
+            {"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "echo hi"}}
+        )
+        self.assertEqual(command[0]["data"]["arguments"], {"command": "echo hi"})
+
     def test_resume_argv_uses_resume_flag_set(self) -> None:
         fake = self.home / "fake-codex.js"
         fake.write_text("", encoding="utf-8")

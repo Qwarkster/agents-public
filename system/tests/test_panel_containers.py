@@ -362,6 +362,8 @@ class ContainerRenderTests(unittest.TestCase):
     def test_add_control_and_container_builder_exist(self) -> None:
         self.assertIn('id="dock-add-box"', self.html)
         self.assertIn("class=\"box-add\"", self.html)
+        self.assertIn('id="dock-add-dashboard-btn"', self.html)
+        self.assertIn(">+ Dashboard</button>", self.html)
         for fragment in ("function buildBoxEl(", "function syncBoxes(",
                          "function applyBoxMembership(", "function wireBoxDrop("):
             self.assertIn(fragment, self.html)
@@ -583,12 +585,18 @@ out({ staged, restored: compose.parentNode === main, still: inbox.parentNode ===
         self.assertFalse(result["emptyAfter"])
 
     def test_pinned_composer_keeps_the_box_column_width(self) -> None:
-        # .composer.ws-fixed is (0,3,1) and would otherwise win inside the box.
-        rule = find_rule(css_rules(INDEX.read_text(encoding="utf-8")),
-                         ".panel.box > .box-body > .composer.ws-fixed")
-        self.assertIsNotNone(rule)
-        self.assertIn("width: auto", rule)
-        self.assertIn("max-width: none", rule)
+        # Interact is a plain .panel box member now, so the standard child
+        # rule overrides a pinned width exactly as it does for every other
+        # panel; no composer-only override is needed or allowed.
+        rules = css_rules(INDEX.read_text(encoding="utf-8"))
+        child = find_rule(rules, ".panel.box > .box-body > .panel")
+        self.assertIsNotNone(child)
+        for decl in ("flex: 1 1 0", "width: auto", "height: auto",
+                     "align-self: stretch"):
+            self.assertIn(decl, child)
+        self.assertIsNone(find_rule(rules, ".panel.box > .box-body > .composer"))
+        self.assertIsNone(find_rule(
+            rules, ".panel.box > .box-body > .composer.ws-fixed"))
 
     def test_assign_panel_rehomes_into_a_container_on_the_target(self) -> None:
         # N4: a panel pulled to another workspace must leave its old box (it
@@ -905,13 +913,18 @@ class StackedPanelScrollTests(unittest.TestCase):
 
     def test_each_box_member_owns_its_scrollport(self) -> None:
         # The box body clips instead of scrolling, so every member has to
-        # carry its own scrollport: a dock panel's .panel-body, and — since
-        # Send work has no .panel-body — the composer itself (#805).
+        # carry its own scrollport: the same .panel-body chain now covers
+        # Interact too (it used to be the scrollport itself, #805).
         for selector in (".panel.box > .box-body > .panel > .panel-body",
-                         ".panel.box > .box-body > .composer"):
+                         ".composer > .panel-body"):
             rule = find_rule(self.rules, selector, media="")
             self.assertIsNotNone(rule, f"no top-level rule for {selector!r}")
             self.assertIn("overflow-y: auto", rule)
+        self.assertIsNone(find_rule(
+            self.rules, ".panel.box > .box-body > .composer", media=""))
+        composer = self.html[self.html.index('id="compose-panel"'):]
+        composer = composer[:composer.index("</section>")]
+        self.assertIn('class="panel-body compose-body"', composer)
 
 
 class BoxBorderStateTests(unittest.TestCase):
@@ -998,7 +1011,7 @@ class MobileDockChromeTests(unittest.TestCase):
     """
 
     HIDDEN = ("#dock-workspaces", "#dock-add-panel", "#dock-pull",
-              "#dock-add-box")
+              "#dock-add-box", "#dock-add-dashboard")
 
     @classmethod
     def setUpClass(cls) -> None:

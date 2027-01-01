@@ -113,6 +113,63 @@ class CitationLivenessTest(unittest.TestCase):
             self.assertIn("D5", _triggers(findings))
             self.assertIn("branch missing: agent/ops/gone", findings[0].observed)
 
+    def test_sha_shaped_branch_citation_resolves_as_a_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            _git(repo, "commit", "--allow-empty", "-qm", "init")
+            sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            for artifact in (
+                {"type": "branch", "url": sha},
+                {"type": "branch", "branch": sha},
+            ):
+                with self.subTest(artifact=artifact):
+                    findings = self.evaluate([artifact], repo=repo)
+                    self.assertNotIn("D5", _triggers(findings))
+
+    def test_sha_shaped_branch_citation_resolves_against_the_result_repo(self) -> None:
+        sha = "b3a9ea8f1e64b306295fc558f2c557eeb3153336"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            _git(repo, "commit", "--allow-empty", "-qm", "init")
+            seen = []
+
+            def commit_checker(slug: str, candidate: str) -> bool:
+                seen.append((slug, candidate))
+                return True
+
+            findings = self.evaluate(
+                [
+                    {"type": "pr", "url": "https://github.com/Qwarkster/chess-trainer/pull/14"},
+                    {"type": "branch", "url": sha},
+                ],
+                repo=repo,
+                pr_checker=lambda _url: True,
+                branch_checker=lambda _slug, _branch: False,
+                commit_checker=commit_checker,
+            )
+            self.assertNotIn("D5", _triggers(findings))
+            self.assertEqual(seen, [("Qwarkster/chess-trainer", sha)])
+
+    def test_sha_shaped_branch_citation_absent_as_branch_and_commit_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-q")
+            _git(repo, "commit", "--allow-empty", "-qm", "init")
+            findings = self.evaluate(
+                [{"type": "branch", "url": "deadbeef"}],
+                repo=repo,
+                commit_checker=lambda _slug, _sha: False,
+            )
+            self.assertIn("D5", _triggers(findings))
+            self.assertIn("branch missing: deadbeef", findings[0].observed)
+
     def test_deleted_branch_that_was_a_merged_pr_head_is_clean(self) -> None:
         pr_url = "https://github.com/Qwarkster/agents/pull/1516"
         branch = "agent/ops/si-245-guard-approval"

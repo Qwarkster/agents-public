@@ -26,7 +26,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import metrics
+from . import metrics_shared
 from .failure_corpus import canonical_json, sha256 as canonical_sha256
 
 CORPUS_VERSION = 1
@@ -443,7 +443,7 @@ def _extract_result(
                     },
                     "out_result_status": _out_result_status(out_dir, run_id),
                 },
-                "output": {"failure_class": metrics.classify_error(error)},
+                "output": {"failure_class": metrics_shared.classify_error(error)},
             }
         )
     return _sort_records(records), {"from": _format_ts(cutoff), "to": _format_ts(latest)}

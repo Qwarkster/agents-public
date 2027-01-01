@@ -255,37 +255,93 @@ class ProjectBrowserTests(unittest.TestCase):
 
 
 class StaticProjectPanelTests(unittest.TestCase):
-    """The panel shell itself: dock registration, two-step controls, mobile CSS."""
+    """The panel shell: retired Projects panel and the header + Dashboard menu."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.html = (
-            Path(__file__).resolve().parents[1] / "agentsctl" / "static" / "index.html"
-        ).read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1] / "agentsctl" / "static"
+        cls.html = (root / "index.html").read_text(encoding="utf-8")
+        cls.shell = (root / "panel" / "index.html").read_text(encoding="utf-8")
+        cls.css = (root / "panel" / "panel.css").read_text(encoding="utf-8")
+        cls.js = (root / "panel" / "panel-send-project.js").read_text(encoding="utf-8")
 
-    def test_panel_is_a_dock_section_with_two_step_controls(self) -> None:
-        self.assertIn('data-panel="projects" data-name="Projects"', self.html)
-        self.assertIn('id="projects-panel"', self.html)
-        self.assertIn('id="pb-project"', self.html)
-        self.assertIn('id="pb-doc"', self.html)
-        self.assertIn('id="pb-doc-body" class="markdown"', self.html)
+    def test_projects_panel_markup_and_registry_are_gone(self) -> None:
+        for name, html in (("legacy", self.html), ("split", self.shell)):
+            self.assertNotIn('id="projects-panel"', html, name)
+            self.assertNotIn('data-panel="projects"', html, name)
+            self.assertNotIn('class="panel-body project-browser"', html, name)
+            for gone in ('id="projects-count"', 'id="pb-project"', 'id="pb-doc"',
+                         'id="pb-doc-body"', 'id="pb-refresh"', 'id="pb-status"',
+                         'id="pb-dash"', 'id="pb-dash-chip"', 'id="pb-dash-dests"',
+                         'id="pb-dash-project"', 'id="pb-dash-hint"'):
+                self.assertNotIn(gone, html, name)
         self.assertIn("const PANELS = [", self.html)
-        self.assertIn('"projects"', self.html.split("const PANELS = [", 1)[1].split("]", 1)[0])
-        self.assertIn("initProjects();", self.html)
+        panels = self.html.split("const PANELS = [", 1)[1].split("]", 1)[0]
+        self.assertNotIn('"projects"', panels)
+        for gone in ("initProjects();", "function initProjects(", "function loadProjects(",
+                     "pbProjects", "pbClearDoc", "renderProjectPicker",
+                     'projects: "w2"', "LEGACY_WORKSPACE_PANELS = {\n  w1: [\"inbox\", \"active\"],\n  w2: [\"projects\""):
+            self.assertNotIn(gone, self.html, gone)
 
-    def test_browser_uses_existing_tokens_and_handles_mobile(self) -> None:
+    def test_dashboard_control_sits_beside_add_box_in_the_header(self) -> None:
+        for name, html in (("legacy", self.html), ("split", self.shell)):
+            header = html[html.index("<header>"):html.index("</header>")]
+            box = header.index('id="dock-add-box"')
+            dash = header.index('id="dock-add-dashboard-btn"')
+            self.assertLess(box, dash, name)
+            button = header[dash:header.index("</button>", dash)]
+            self.assertIn('class="box-add"', button, name)
+            self.assertIn(">+ Dashboard", button, name)
+            self.assertIn('aria-expanded="false"', button, name)
+            self.assertIn('aria-controls="dock-dash-menu"', button, name)
+            self.assertIn('aria-label="Add Dashboard"', button, name)
+            self.assertNotIn("aria-haspopup", button, name)
+            self.assertIn('id="dock-dash-menu"', header, name)
+            self.assertIn('class="dash-menu"', header, name)
+            self.assertIn('role="group"', header, name)
+            self.assertIn('aria-label="Add a project dashboard"', header, name)
+            self.assertIn('id="dock-dash-projects"', header, name)
+            self.assertIn('id="dock-dash-dests"', header, name)
+        gate = re.search(
+            r"@media \(max-width: 900px\), \(pointer: coarse\) and "
+            r"\(max-width: 1024px\) \{[^@]*?"
+            r"#dock-workspaces, #dock-pull, #dock-add-box, #dock-add-dashboard "
+            r"\{ display: none; \}", self.html)
+        self.assertIsNotNone(gate)
+
+    def test_dashboard_menu_loads_projects_with_shared_tokens(self) -> None:
+        self.assertIn('api("/api/projects")', self.js)
+        for fn in ("function refreshDashProjects(", "function renderDashProjects(",
+                   "function dashProjectButton(", "function toggleDashMenu(",
+                   "function activateDashProject(", "function dashMenuOpen(",
+                   "function setDashMenuOpen("):
+            self.assertIn(fn, self.html, fn)
         for token in ("var(--panel)", "var(--panel-2)", "var(--line)", "var(--accent)",
                       "var(--mono)", "var(--dim)", "var(--bad)"):
             self.assertIn(token, self.html)
         self.assertIn("@media (max-width: 600px)", self.html)
-        self.assertIn(".pb-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }",
-                      self.html)
+        self.assertIn("#dock-dash-menu {", self.css)
+        self.assertIn(".dash-proj {", self.css)
+        self.assertIn(".dash-dests button, .pd-head-actions button", self.css)
+        self.assertNotIn(".pb-dash-chip", self.css)
+        self.assertNotIn(".project-browser", self.css)
+
+    def test_menu_close_behavior_matches_the_add_panel_disclosure(self) -> None:
+        init = self._block("function initProjectDashboards",
+                           "// --8<-- end project-dashboard:panel")
+        # Only the button, Escape and an outside click close the menu.
+        self.assertIn('button.addEventListener("click"', init)
+        self.assertIn('document.addEventListener("click"', init)
+        self.assertIn("host.contains(ev.target)", init)
+        self.assertIn('ev.key !== "Escape"', init)
+        self.assertIn("setDashMenuOpen(false)", init)
+        # A drag/drop keeps the menu open, like Add Panel.
+        drop = init[init.index('left.addEventListener("drop"'):]
+        drop = drop[:drop.index('if (typeof document !== "undefined"')]
+        self.assertIn("spawnProjectDashboardByDrag", drop)
+        self.assertNotIn("setDashMenuOpen(false)", drop)
 
     def test_dropdowns_share_one_class_and_stack_vertically(self) -> None:
-        # Both panels use the same class list, and the styling lives in a single
-        # rule keyed on that class instead of a Projects-only copy.
-        # The invariant is one shared class, not a fixed dropdown count: the
-        # Logs dock added a source picker after this test was written.
         selects = re.findall(r"<select\b[^>]*>", self.html)
         self.assertGreaterEqual(len(selects), 5)
         for tag in selects:
@@ -297,33 +353,21 @@ class StaticProjectPanelTests(unittest.TestCase):
         )
         self.assertIn(".composer input, .composer textarea, .select-ctl {", self.html)
         self.assertNotIn(".pb-controls select", self.html)
+        self.assertNotIn(".pb-controls {", self.html)
         self.assertNotIn(".composer select", self.html)
 
-        # One dropdown per row, full width: a column, never an inline wrap.
-        self.assertIn(".pb-controls { display: flex; flex-direction: column; gap: 8px; }",
-                      self.html)
-        self.assertNotIn(".pb-controls { display: flex; flex-wrap: wrap", self.html)
-        controls = self.html.split('<div class="pb-controls">', 1)[1].split(
-            '<div class="pb-foot">', 1)[0]
-        self.assertEqual(controls.count('<div class="pb-field">'), 2)
-        self.assertIn('id="pb-project" class="select-ctl"', controls)
-        self.assertIn('id="pb-doc" class="select-ctl"', controls)
-
-        # Reload moved out of the dropdown group onto the current-file row.
-        self.assertNotIn("pb-refresh", controls)
-        foot = self.html.split('<div class="pb-foot">', 1)[1].split("</div>", 1)[0]
-        self.assertIn('id="pb-refresh"', foot)
-        self.assertIn('id="pb-status"', foot)
-
-    def test_errors_clear_stale_content_and_render_without_innerHTML(self) -> None:
-        self.assertIn("pbClearDoc();", self.html)
-        self.assertIn("body.innerHTML = data.html", self.html)
-        self.assertIn('pre.textContent = data.content || "";', self.html)
-        self.assertIn('box.textContent = text || "";', self.html)
-        # Project/doc lists are built with DOM nodes and textContent only.
-        self.assertIn("picker.appendChild(pbOption(project.slug, label, !project.exists));",
-                      self.html)
+    def test_dashboard_docs_render_safely_without_raw_trust(self) -> None:
+        self.assertIn("docBody.innerHTML = data.html || \"\";", self.js)
+        self.assertIn('pre.textContent = data.content || "";', self.js)
+        self.assertIn('btn.textContent = missing ? slug + " (missing)" : slug;', self.js)
+        self.assertIn("note.textContent = text;", self.js)
         self.assertNotIn("innerHTML = path", self.html)
+        self.assertNotIn("function pbClearDoc(", self.html)
+
+    def _block(self, start: str, end: str) -> str:
+        a = self.html.index(start)
+        b = self.html.index(end, a)
+        return self.html[a:b]
 
 
 class ProjectDashboardTests(unittest.TestCase):
@@ -354,22 +398,17 @@ class ProjectDashboardTests(unittest.TestCase):
 
     def test_spawner_markup_is_draggable_keyboard_and_mobile_reachable(self) -> None:
         for name, html in (("legacy", self.html), ("split", self.shell)):
-            self.assertIn('id="pb-dash" class="pb-dash"', html, name)
-            self.assertIn('id="pb-dash-chip"', html, name)
-            chip = html[html.index('id="pb-dash-chip"'):html.index('id="pb-dash-project"')]
-            self.assertIn('draggable="true"', chip, name)
-            self.assertIn('aria-expanded="false"', chip, name)
-            self.assertIn('aria-controls="pb-dash-dests"', chip, name)
-            self.assertIn('aria-describedby="pb-dash-hint"', chip, name)
-            self.assertIn('id="pb-dash-dests"', html, name)
+            self.assertIn('id="dock-add-dashboard-btn"', html, name)
+            self.assertIn(">+ Dashboard", html, name)
+            self.assertIn('aria-controls="dock-dash-menu"', html, name)
+            self.assertIn('id="dock-dash-menu"', html, name)
+            self.assertIn('id="dock-dash-projects"', html, name)
+            self.assertIn('id="dock-dash-dests"', html, name)
             self.assertIn('role="group"', html, name)
             self.assertIn('id="ms-panels-btn"', html, name)
             self.assertIn('id="mobile-drive-back"', html, name)
-            # Projects panel still owns only its two select fields.
-            controls = html.split('<div class="pb-controls">', 1)[1].split(
-                '<div class="pb-foot">', 1)[0]
-            self.assertEqual(controls.count('<div class="pb-field">'), 2, name)
-        for rule in (".pb-dash-chip {", ".pb-dash-dests {",
+        for rule in ("#dock-add-dashboard {", "#dock-dash-menu {",
+                     ".dash-proj {", ".dash-dests {",
                      ".project-dashboard .panel-head", ".pd-body {", ".pd-section {",
                      ".pd-doc-controls {", ".pd-tile {",
                      "body.mobile-drive.mobile-tabs-open > main {",
@@ -385,11 +424,13 @@ class ProjectDashboardTests(unittest.TestCase):
         for literal in (
                 '"/api/projects"',
                 '"/api/projects/services?project="',
+                '"/api/projects/plans?project="',
                 '"/api/project-doc?project="',
                 '"/api/prs?project="',
                 '"/api/metrics?days="',
                 '"/api/messages?state="',
-                "PROJECT_SERVICES_ACTION_API"):
+                "PROJECT_SERVICES_ACTION_API",
+                "PROJECT_PLANS_STATE_API"):
             self.assertIn(literal, self.js, literal)
         self.assertIn('const PROJECT_DASH_PREFIX = "project-dash:";', self.js)
         self.assertIn("function discoverProjectDashIds(raw)", self.js)
@@ -399,6 +440,11 @@ class ProjectDashboardTests(unittest.TestCase):
         self.assertIn("data-pd-confirm", self.js)
         self.assertIn("data-pd-history", self.js)
         self.assertIn("data-pd-follow", self.js)
+        self.assertIn("data-pd-plan-id", self.js)
+        self.assertIn("data-pd-plan-doc", self.js)
+        self.assertIn("data-pd-active-plan", self.js)
+        self.assertIn("projectDashPlansHtml(slug, s)", self.js)
+        self.assertIn("projectDashActivePlanHtml(s)", self.js)
         # A dynamic id is never inserted raw into an HTML selector/attribute.
         self.assertIn('data-panel="\' + id + \'"', self.html)
 
@@ -518,6 +564,8 @@ loadDock();
 out.load = {
   orderHas: dock.order.indexOf("project-dash:agents") >= 0,
   orderHasProjects: dock.order.indexOf("projects") >= 0,
+  placementHasProjects: Object.prototype.hasOwnProperty.call(dock.placement, "projects"),
+  boxParentHasProjects: Object.prototype.hasOwnProperty.call(dock.boxParent, "projects"),
   staticCount: PANELS.filter((p) => dock.order.indexOf(p) >= 0).length,
   placement: dock.placement["project-dash:agents"],
   boxParent: dock.boxParent["project-dash:agents"],
@@ -565,11 +613,13 @@ console.log(JSON.stringify(out));
         self.assertTrue(report["validBoxCreated"])
         self.assertIsNone(report["afterDragFlag"])
         self.assertTrue(report["load"]["orderHas"])
-        self.assertTrue(report["load"]["orderHasProjects"])
+        self.assertFalse(report["load"]["orderHasProjects"])
+        self.assertFalse(report["load"]["placementHasProjects"])
+        self.assertFalse(report["load"]["boxParentHasProjects"])
         self.assertEqual(report["load"]["staticCount"], len(
             ["follow", "agents", "queue", "backlog", "active", "inbox", "outbox",
-             "artifacts", "prs", "projects", "metrics", "history", "logs", "notes",
-             "providers", "tools", "project-services"]))
+             "artifacts", "prs", "metrics", "history", "logs", "notes",
+             "providers", "tools", "project-services", "routines"]))
         self.assertEqual(report["load"]["placement"], "w2")
         self.assertEqual(report["load"]["boxParent"], "box7")
         self.assertIn("project-dash:agents", report["load"]["ids"])
@@ -579,6 +629,219 @@ console.log(JSON.stringify(out));
         self.assertTrue(report["normalise"]["hidden"])
         self.assertEqual(report["normalise"]["parent"], "box7")
         self.assertIsNone(report["normalise"]["bad"])
+
+    def test_plus_dashboard_menu_lists_projects_and_opens_the_destination_chooser(self) -> None:
+        dock = self._block("// --8<-- project-dashboard:dock",
+                           "// --8<-- end project-dashboard:dock")
+        spawn = self._block("// --8<-- project-dashboard:spawn",
+                            "// --8<-- end project-dashboard:spawn")
+        menu = self._block("// --8<-- project-dashboard:menu",
+                           "// --8<-- end project-dashboard:menu")
+        prelude = r"""
+const WORKSPACES = ["w1", "w2", "w3", "w4"];
+const WORKSPACE_PANELS = [];
+const dock = { workspace: "w1", order: [], placement: {}, boxes: ["box1"],
+  boxPlacement: { box1: "w1" }, boxParent: {}, hidden: {},
+  hiddenWs: { w1: {}, w2: {}, w3: {}, w4: {} } };
+function workspaceById(id) { return WORKSPACES.indexOf(id) >= 0 ? id : "w1"; }
+function workspaceLabel(id) { return String(WORKSPACES.indexOf(id) + 1); }
+function workspaceBoxes(ws) { return ws === "w2" ? [] : ["box1"]; }
+function boxTitleSpoken(id) { return "Box 1"; }
+function panelEl() { return null; }
+function ensureProjectDashPanel() {}
+function loadProjectDashboard() {}
+function refreshMobileShell() {}
+function saveDock() {}
+function applyDock() {}
+function setWorkspace() {}
+function selectDockPanel() { return true; }
+const dragCalls = [];
+const spawned = [];
+const revealed = [];
+const focused = [];
+function startChipDrag(ev, id, chip) { dragCalls.push([id, !!chip]); }
+function endChipDrag() {}
+function makeEl(tag) {
+  let html = "";
+  const el = { tag: tag, attrs: {}, dataset: {}, children: [], listeners: {},
+    hidden: true, textContent: "", className: "", disabled: false,
+    draggable: false,
+    classList: { add(c) { el.className = (el.className ? el.className + " " : "") + c; } },
+    setAttribute(k, v) { el.attrs[k] = String(v); },
+    getAttribute(k) { return el.attrs[k] == null ? null : el.attrs[k]; },
+    addEventListener(t, fn) { el.listeners[t] = fn; },
+    appendChild(c) { el.children.push(c); return c; },
+    querySelectorAll(sel) {
+      if (sel === ".dash-proj") return el.children.filter(
+        (c) => String(c.className).split(" ").indexOf("dash-proj") >= 0);
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === ".dash-dest") return el.children.filter(
+        (c) => String(c.className).split(" ").indexOf("dash-dest") >= 0)[0] || null;
+      return null;
+    },
+    focus() { focused.push(el); },
+    contains(t) { return el === t || el.children.indexOf(t) >= 0; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return html; },
+    set(v) { html = String(v); if (!html) el.children.length = 0; },
+  });
+  return el;
+}
+const hosts = {
+  "#dock-dash-menu": makeEl("div"),
+  "#dock-add-dashboard-btn": makeEl("button"),
+  "#dock-dash-projects": makeEl("div"),
+  "#dock-dash-dests": makeEl("div"),
+  "#dock-add-dashboard": makeEl("div"),
+};
+hosts["#dock-dash-menu"].hidden = true;
+hosts["#dock-dash-dests"].hidden = true;
+function $(sel) { return hosts[sel] || null; }
+const document = { createElement: makeEl, addEventListener() {} };
+function api(path) {
+  if (path !== "/api/projects") throw new Error("unexpected path " + path);
+  return Promise.resolve({ projects: [
+    { slug: "alpha", exists: true, doc_count: 2 },
+    { slug: "billing", exists: true, doc_count: 1 },
+    { slug: "missing", exists: false, doc_count: 0 },
+  ] });
+}
+var projectDashSpawnSlug = "";
+"""
+        body = r"""
+(async () => {
+  const menuEl = hosts["#dock-dash-menu"];
+  const button = hosts["#dock-add-dashboard-btn"];
+  const projects = hosts["#dock-dash-projects"];
+  const dests = hosts["#dock-dash-dests"];
+  spawnProjectDashboard = function (slug, opts) { spawned.push([slug, opts]); return "project-dash:" + slug; };
+  revealProjectDashboard = function (slug, opts) {
+    revealed.push([slug, !!(opts && opts.focus)]); return true;
+  };
+  setDashMenuOpen(true);
+  await refreshDashProjects();
+  const out = { open: { hidden: menuEl.hidden, expanded: button.attrs["aria-expanded"] } };
+  out.projects = {
+    labels: projects.children.map((c) => c.textContent),
+    draggable: projects.children.map((c) => c.draggable),
+    disabled: projects.children.map((c) => c.disabled),
+    listeners: projects.children.map((c) => Object.keys(c.listeners)),
+  };
+  projects.children[0].listeners.dragstart({ dataTransfer: {} });
+  out.drag = { calls: dragCalls.slice(), spawnId: dashSpawnDragId };
+  dashSpawnDragId = null;
+  projects.children[0].listeners.click();
+  out.chooser = {
+    slug: projectDashChooserSlug, hidden: dests.hidden,
+    labels: dests.children.map((c) => c.textContent),
+    expanded: projects.children[0].attrs["aria-expanded"],
+    controls: projects.children[0].attrs["aria-controls"],
+    focused: focused.length,
+  };
+  dests.children[1].onclick();
+  out.afterDest = {
+    spawned: spawned.slice(), menuHidden: menuEl.hidden,
+    expanded: button.attrs["aria-expanded"], chooser: projectDashChooserSlug,
+  };
+  setDashMenuOpen(false);
+  dock.order.push("project-dash:beta");
+  activateDashProject("beta");
+  out.existing = {
+    revealed: revealed.slice(), menuHidden: menuEl.hidden,
+    expanded: button.attrs["aria-expanded"],
+  };
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });
+"""
+        report = self._run(prelude + "\n" + dock + "\n" + spawn + "\n" + menu + "\n" + body)
+        self.assertEqual(report["open"], {"hidden": False, "expanded": "true"})
+        self.assertEqual(report["projects"]["labels"], ["alpha", "billing", "missing (missing)"])
+        self.assertEqual(report["projects"]["draggable"], [True, True, False])
+        self.assertEqual(report["projects"]["disabled"], [False, False, True])
+        self.assertIn("dragstart", report["projects"]["listeners"][0])
+        self.assertIn("click", report["projects"]["listeners"][0])
+        self.assertIn("keydown", report["projects"]["listeners"][0])
+        self.assertEqual(report["drag"]["calls"], [["project-dash:alpha", True]])
+        self.assertEqual(report["drag"]["spawnId"], "project-dash:alpha")
+        self.assertEqual(report["chooser"]["slug"], "alpha")
+        self.assertFalse(report["chooser"]["hidden"])
+        self.assertEqual(report["chooser"]["labels"][0], "Open alpha dashboard in")
+        self.assertTrue(any("Box 1" in label for label in report["chooser"]["labels"]))
+        self.assertIn("Cancel", report["chooser"]["labels"])
+        self.assertEqual(report["chooser"]["expanded"], "true")
+        self.assertEqual(report["chooser"]["controls"], "dock-dash-dests")
+        self.assertGreaterEqual(report["chooser"]["focused"], 1)
+        self.assertEqual(report["afterDest"]["spawned"],
+                         [["alpha", {"boxId": "box1"}]])
+        self.assertTrue(report["afterDest"]["menuHidden"])
+        self.assertEqual(report["afterDest"]["expanded"], "false")
+        self.assertEqual(report["afterDest"]["chooser"], "")
+        self.assertEqual(report["existing"]["revealed"], [["beta", True]])
+        self.assertTrue(report["existing"]["menuHidden"])
+        self.assertEqual(report["existing"]["expanded"], "false")
+
+    def test_stored_payload_with_projects_purges_cleanly(self) -> None:
+        pure = self._block("// --8<-- project-dashboard:dock",
+                           "// --8<-- end project-dashboard:dock")
+        state = self._block("const PANELS =", "// --8<-- end dock-state")
+        prelude = r"""
+const __store = {};
+const localStorage = {
+  getItem: (k) => (k in __store ? __store[k] : null),
+  setItem: (k, v) => { __store[k] = String(v); },
+  removeItem: (k) => { delete __store[k]; },
+};
+function $() { return null; }
+function applyDefaultBoxes() { return false; }
+"""
+        body = r"""
+__store["agents.dock.v1"] = JSON.stringify({
+  rev: 8, workspace: "w2", selected: "projects",
+  order: ["projects", "inbox", "project-dash:agents", "result"],
+  placement: { projects: "w1", inbox: "w1", "project-dash:agents": "w2" },
+  boxes: ["box7", "box8"],
+  boxPlacement: { box7: "w2", box8: "w1" },
+  boxParent: { "project-dash:agents": "box7", projects: "box8" },
+  hidden: { projects: true },
+  hiddenWs: { w1: { projects: true }, w2: { projects: true }, w3: {}, w4: {} },
+});
+loadDock();
+const saved = JSON.parse(__store["agents.dock.v1"]);
+console.log(JSON.stringify({
+  order: dock.order,
+  boxes: dock.boxes,
+  placement: Object.keys(dock.placement).sort(),
+  boxParent: Object.keys(dock.boxParent).sort(),
+  hiddenWsW1: Object.keys(dock.hiddenWs.w1),
+  hiddenWsW2: Object.keys(dock.hiddenWs.w2),
+  selected: dock.selected,
+  savedOrder: saved.order,
+  savedBoxes: saved.boxes,
+  savedBoxParent: Object.keys(saved.boxParent || {}).sort(),
+  savedSelected: saved.selected,
+}));
+"""
+        report = self._run(prelude + "\n" + pure + "\n" + state + "\n" + body)
+        self.assertEqual(report["order"].index("projects") if "projects" in report["order"] else -1, -1)
+        self.assertEqual(report["order"].index("result") if "result" in report["order"] else -1, -1)
+        self.assertIn("project-dash:agents", report["order"])
+        self.assertIn("inbox", report["order"])
+        self.assertEqual(report["boxes"], ["box7"])
+        self.assertNotIn("projects", report["placement"])
+        self.assertIn("project-dash:agents", report["placement"])
+        self.assertIn("inbox", report["placement"])
+        self.assertEqual(report["boxParent"], ["project-dash:agents"])
+        self.assertEqual(report["hiddenWsW1"], [])
+        self.assertEqual(report["hiddenWsW2"], [])
+        self.assertEqual(report["selected"], "")
+        self.assertNotIn("projects", report["savedOrder"])
+        self.assertEqual(report["savedBoxes"], ["box7"])
+        self.assertEqual(report["savedBoxParent"], ["project-dash:agents"])
+        self.assertEqual(report["savedSelected"], "")
 
     def test_dashboard_body_escapes_project_data_and_keeps_boundaries(self) -> None:
         panel = self._block("// --8<-- project-dashboard:panel",
@@ -631,6 +894,10 @@ const s = {
   services: { slug: "agents", label: "Agents <b>", controllable: true, services: [svc] },
   servicesError: "", servicesBusy: {}, servicesConfirm: null,
   servicesResults: {}, servicesActionError: {},
+  plans: [{ id: "agents:docs/PLAN.md", project: "agents", path: "docs/PLAN.md",
+            title: "Active <img src=x plan>", state: "active", active: true,
+            exists: true }],
+  plansError: "", plansBusy: {}, plansActionError: {}, plansNotice: "",
   prs: { project: "agents", open: [{ number: 7, title: "PR <svg onload=1>",
           url: "javascript:alert(1)", author: "x", age_hours: 2, state: "open" }] },
   prsError: "", docPath: "README.md", docData: null, docLoading: false, docError: "",
@@ -648,6 +915,10 @@ console.log(JSON.stringify({ clean, confirm }));
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", clean)
         self.assertIn("&lt;script&gt;x&lt;/script&gt;", clean)
         self.assertIn("Qwarkster/&lt;agents&gt;", clean)
+        # The active plan shows in the identity summary, escaped like any other value.
+        self.assertIn('data-pd-active-plan="1"', clean)
+        self.assertIn("Active &lt;img src=x plan&gt;", clean)
+        self.assertIn('data-pd-plan-doc="docs/PLAN.md"', clean)
         self.assertIn("/tmp/&lt;checkout&gt;", clean)
         self.assertIn("Done &amp; &lt;em&gt;done&lt;/em&gt;", clean)
         # A javascript: PR URL is not linked; the title is still escaped.

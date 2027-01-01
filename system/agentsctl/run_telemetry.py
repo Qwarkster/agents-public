@@ -23,6 +23,7 @@ Shape added to a run payload (and to ``/api/overview`` active rows and
 
     {
       "turns": 27,
+      "turn_limit": 120,
       "turn_id": "26",
       "usage": {
         "running_total": 4321940,
@@ -67,7 +68,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db, metrics, trace
+from . import db, metrics, stop_policy, trace
 
 MAX_IDENTIFIER_LENGTH = 64
 MAX_MODEL_NAME_LENGTH = 120
@@ -970,18 +971,49 @@ def _run_tokens(run: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _prior_turn_seed(conn, run_id: str, turn_limit: int) -> tuple[int, int]:
+    """(main, subagent) turns from restarted/paused prior runs of this task.
+
+    Mirrors the runner's TurnBudget seeding so the live/Following turn display
+    continues at the resumed count instead of restarting at 0. A disabled
+    budget or a run with no prior restarted/paused run seeds nothing.
+    """
+    if turn_limit <= 0 or not run_id:
+        return 0, 0
+    try:
+        row = conn.execute(
+            "SELECT message_id FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        return 0, 0
+    if row is None or not row[0]:
+        return 0, 0
+    seed = stop_policy.prior_resumed_turns(
+        conn, str(row[0]), excluding_run_id=run_id
+    )
+    try:
+        return int(seed.get("turns") or 0), int(seed.get("subagent_turns") or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
 def for_run(conn, settings, run: dict) -> dict:
     """Additive telemetry fields for one run payload.
 
-    Returns ``{"turns": int, "turn_id": str | None, "usage": dict,
-    "duration_ms": float | None, "timing": dict}``. The caller's existing
-    fields are never read from disk paths; the live usage file is only opened
-    for a ``running`` job run and its id is validated.
+    Returns ``{"turns": int, "turn_limit": int, "turn_seed": int,
+    "turn_id": str | None, "usage": dict, "duration_ms": float | None,
+    "timing": dict}``.
+    ``turn_limit`` is the configured ``stop_policy.turn_budget`` resolved with
+    the runner's precedence (0 when disabled). The caller's existing fields
+    are never read from disk paths; the live usage file is only opened for a
+    ``running`` job run and its id is validated.
     """
     run_id = _run_id(run)
     status = str(run.get("status") or "")
     live = status == "running"
     tokens = _run_tokens(run)
+    turn_limit = stop_policy.turn_budget_for(settings)
+    seed_turns, seed_subagent_turns = _prior_turn_seed(conn, run_id, turn_limit)
 
     if live:
         file_data = _read_usage_file(settings, run_id)
@@ -1004,36 +1036,48 @@ def for_run(conn, settings, run: dict) -> dict:
                 if not subagent_turns:
                     subagent_turns = state["subagent_turn_starts"]
             result = {
-                "turns": _turn_number(turn_starts, turn_id),
-                "subagent_turns": subagent_turns,
+                "turns": _turn_number(turn_starts, turn_id) + seed_turns,
+                "subagent_turns": subagent_turns + seed_subagent_turns,
                 "turn_id": turn_id,
                 "usage": snap,
             }
         else:
             state = _event_state(conn, run_id)
             result = {
-                "turns": _turn_number(state["turn_starts"], state["turn_id"]),
-                "subagent_turns": state["subagent_turn_starts"],
+                "turns": _turn_number(state["turn_starts"], state["turn_id"]) + seed_turns,
+                "subagent_turns": state["subagent_turn_starts"] + seed_subagent_turns,
                 "turn_id": state["turn_id"],
                 "usage": _snapshot_from_events(state),
             }
     else:
         snap = _snapshot_from_tokens(tokens)
         turn_starts, subagent_turns, turn_id = _turn_state_full(conn, run_id)
-        turns = _turn_number(turn_starts, turn_id)
+        raw_turns = _turn_number(turn_starts, turn_id)
+        turns = raw_turns + seed_turns if (raw_turns or seed_turns) else 0
+        stored_turns = _count(tokens.get("turns"))
         if not turns:
-            stored_turns = _count(tokens.get("turns"))
             if stored_turns is not None:
                 turns = stored_turns
+        elif stored_turns is not None:
+            turns = max(turns, stored_turns)
+        subagent_turns += seed_subagent_turns
+        stored_subagent_turns = _count(tokens.get("subagent_turns"))
+        if stored_subagent_turns:
+            subagent_turns = max(subagent_turns, stored_subagent_turns)
         if not snap.get("last_call") or not snap.get("requests") or not turn_id:
             state = _event_state(conn, run_id)
             _fill_from_events(snap, state)
             if not turn_id:
                 turn_id = state["turn_id"]
             if not turns:
-                turns = _turn_number(state["turn_starts"], state["turn_id"])
+                state_turns = _turn_number(state["turn_starts"], state["turn_id"])
+                turns = (
+                    state_turns + seed_turns
+                    if (state_turns or seed_turns)
+                    else 0
+                )
             if not subagent_turns:
-                subagent_turns = state["subagent_turn_starts"]
+                subagent_turns = state["subagent_turn_starts"] + seed_subagent_turns
         result = {
             "turns": turns,
             "subagent_turns": subagent_turns,
@@ -1041,6 +1085,8 @@ def for_run(conn, settings, run: dict) -> dict:
             "usage": snap,
         }
 
+    result["turn_limit"] = turn_limit
+    result["turn_seed"] = seed_turns
     snapshot = timing_snapshot(conn, settings, run)
     result["duration_ms"] = snapshot["duration_ms"]
     result["timing"] = snapshot["timing"]

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Rendered geometry check for the History panel's review and done blocks.
+"""Rendered check for the History panel: done rows only, no review block.
 
-Review (user_review) rows are painted in #history-review above the completed
-rows in #history-list. Inside a docked box the History panel is short, and the
-row stack used to be a shrinkable flex item: it collapsed to zero height so
-the review list painted over the done list. This boots the real page with a
-stub API and asserts, at 1440x900 and 1280x720, that the two blocks occupy
-their own vertical space with no overlapping rows and no duplicate ids.
+Pending review (user_review) rows now live in the Interact Review tab and on
+mobile Waiting. History paints only completed rows in #history-list and must
+have no #history-review block, review rows, review badges or review controls.
+Inside a docked box the History panel is short, so the row stack must keep
+its natural height and its rows must not overlap. This boots the real page
+with a stub API and asserts, at 1440x900 and 1280x720, the done-list geometry
+and the absence of the review block.
 
 Chromium comes from $PANEL_CHROMIUM or the Playwright cache; without a browser
 the check skips (exit 0). PANEL_INDEX points at another build for a red test.
@@ -86,50 +87,36 @@ setTimeout(function () {
       return { top: r.top, bottom: r.bottom, left: r.left, right: r.right,
                width: r.width, height: r.height };
     }
+    var history = document.querySelector("#history");
     var review = document.querySelector("#history-review");
     var reviewList = document.querySelector("#review-list");
     var doneList = document.querySelector("#history-list");
-    var reviewItems = Array.prototype.slice.call(
-      document.querySelectorAll("#history-review li.q-item"));
     var doneItems = Array.prototype.slice.call(
       document.querySelectorAll("#history-list li.q-item"));
-    out.review = rect(review);
-    out.reviewList = rect(reviewList);
+    out.reviewAbsent = !review;
+    out.reviewClassAbsent = document.querySelectorAll(".history-review").length === 0;
+    out.reviewListAbsent = !reviewList;
+    out.reviewBadges = document.querySelectorAll(
+      "#history .badge.user_review").length;
+    out.reviewControls = Array.prototype.slice.call(
+      document.querySelectorAll("#history button.q-done, #history .review-clear"))
+      .map(function (el) {
+        return String(el.textContent || "").replace(/\s+/g, " ").trim();
+      });
     out.doneList = rect(doneList);
-    out.reviewIds = reviewItems.map(function (el) {
-      return String(el.textContent || "").replace(/\s+/g, " ").trim();
-    });
     out.doneIds = doneItems.map(function (el) {
       return String(el.title || el.textContent || "").replace(/\s+/g, " ").trim();
     });
-    out.reviewBeforeDone = !!(review && doneList &&
-      (review.compareDocumentPosition(doneList) & Node.DOCUMENT_POSITION_FOLLOWING));
     var bad = 0;
-    var items = reviewItems.concat(doneItems);
-    for (var i = 1; i < items.length; i++) {
-      var prev = items[i - 1].getBoundingClientRect();
-      var cur = items[i].getBoundingClientRect();
+    for (var i = 1; i < doneItems.length; i++) {
+      var prev = doneItems[i - 1].getBoundingClientRect();
+      var cur = doneItems[i].getBoundingClientRect();
       if (cur.top < prev.bottom - 0.5) bad++;
     }
     out.adjacentOverlaps = bad;
-    var listOverlap = 0;
-    if (reviewList && doneList) {
-      var rl = reviewList.getBoundingClientRect();
-      var dl = doneList.getBoundingClientRect();
-      listOverlap = Math.max(0, rl.bottom - dl.top);
-      // Also test every review item against every done item.
-      reviewItems.forEach(function (a) {
-        doneItems.forEach(function (b) {
-          var ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-          if (ra.bottom > rb.top + 0.5 && rb.bottom > ra.top + 0.5) bad++;
-        });
-      });
-    }
-    out.listOverlapPx = listOverlap;
-    out.adjacentOverlaps = bad;
-    out.scroll = document.querySelector("#history") ? {
-      height: document.querySelector("#history").clientHeight,
-      scrollHeight: document.querySelector("#history").scrollHeight
+    out.scroll = history ? {
+      height: history.clientHeight,
+      scrollHeight: history.scrollHeight
     } : null;
   } catch (e) { out.errors.push(String(e && e.stack || e)); }
   var pre = document.createElement("pre");
@@ -180,32 +167,38 @@ def main():
     failures = []
     for size in SIZES:
         report = run(browser, size)
-        review = report.get("review") or {}
         done = report.get("doneList") or {}
         if report["errors"]:
             failures.append(size + " probe errors: " + json.dumps(report["errors"]))
-        if len(report["reviewIds"]) != len(REVIEWS):
-            failures.append(size + " review missing: " + json.dumps(report["reviewIds"]))
         if len(report["doneIds"]) != len(DONE):
             failures.append(size + " done missing: " + json.dumps(report["doneIds"]))
-        if set(report["reviewIds"]) & set(report["doneIds"]):
-            failures.append(size + " review ids leaked into done list")
-        if len(report["reviewIds"]) != len(set(report["reviewIds"])):
-            failures.append(size + " duplicated review rows")
-        if not report.get("reviewBeforeDone"):
-            failures.append(size + " review block is not before done list")
-        if (review.get("height") or 0) <= 0 or (done.get("height") or 0) <= 0:
-            failures.append(size + " a row block collapsed: " + json.dumps(report))
-        if report.get("listOverlapPx", 0) > 0.5:
-            failures.append(size + " review list overlaps done list by "
-                            + str(report["listOverlapPx"]) + "px")
+        if any("review row" in text for text in report["doneIds"]):
+            failures.append(size + " review rows leaked into done list: "
+                            + json.dumps(report["doneIds"]))
+        if len(report["doneIds"]) != len(set(report["doneIds"])):
+            failures.append(size + " duplicated done rows")
+        if not report.get("reviewAbsent"):
+            failures.append(size + " #history-review is still painted in History")
+        if not report.get("reviewClassAbsent") or not report.get("reviewListAbsent"):
+            failures.append(size + " review markup is still present in History: "
+                            + json.dumps({k: report.get(k) for k in (
+                                "reviewClassAbsent", "reviewListAbsent")}))
+        if report.get("reviewBadges", 0):
+            failures.append(size + " user_review badges in History: "
+                            + str(report["reviewBadges"]))
+        if report.get("reviewControls"):
+            failures.append(size + " review controls still in History: "
+                            + json.dumps(report["reviewControls"]))
+        if (done.get("height") or 0) <= 0:
+            failures.append(size + " done list collapsed: " + json.dumps(report))
         if report.get("adjacentOverlaps", 0):
             failures.append(size + " overlapping History rows: "
                             + str(report["adjacentOverlaps"]))
     if failures:
-        print("FAIL: history review overlap\n- " + "\n- ".join(failures))
+        print("FAIL: history panel review block\n- " + "\n- ".join(failures))
         return 1
-    print("HISTORY OVERLAP OK: review block above done rows at " + ", ".join(SIZES))
+    print("HISTORY OVERLAP OK: done rows only, no review block at "
+          + ", ".join(SIZES))
     return 0
 
 

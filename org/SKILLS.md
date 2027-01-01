@@ -24,6 +24,8 @@ and open gaps: `agents/resources/notes/skills-library-2026-12-15.md`.
 | `inbox-task-intake` | workflow | Start of every task message; scope is unclear | human `msg_17973029950348e88a2`, seed 2026-12-15 | `main` | seed |
 | `handoff-delegation` | workflow | Work is not yours to execute or needs a second owner | human `msg_17973029950348e88a2`, seed 2026-12-15 | `resources` | seed |
 | `dead-letter-triage` | workflow | A queue stops draining or one agent's work dies repeatedly | human `msg_17973029950348e88a2`, seed 2026-12-15 | `ops` | seed |
+| `visual-a11y-qa-run` | workflow | A UI change needs local headless-Chromium screenshots, axe serious/critical 0, keyboard/focus and baseline evidence | `msg_1798582216457b82644` / `msg_1798591933270728dde`, 2026-12-29 | `frontend` | proposed |
+| `creators-glb-pipeline` | programming | A task creates or changes a 3D chess piece or board GLB and needs a deterministic SolidCraft recipe, GLB inspect, offline preview or provenance manifest | `msg_1798582216457b82644`, 2026-12-29 | `frontend` | proposed |
 
 ## Always-on profiles (catalogued, not relocatable)
 

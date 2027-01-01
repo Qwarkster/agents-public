@@ -14,7 +14,7 @@ from typing import Iterator
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Bump when schema.sql or _migrate adds something an existing database needs.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 
 # Streamed reasoning/tool deltas are useful in the transcript but not in the
 # events table: they are ~90% of all rows and turn every long run into a write
@@ -154,6 +154,12 @@ BUSY_RETRY_SECONDS = 120.0
 BUSY_BACKOFF_START = 0.05
 BUSY_BACKOFF_CAP = 2.0
 
+# Optional process-wide monotonic deadline every busy_retry loop stops at.
+# A caller with a total wall-clock budget (a scheduled job child, the
+# metrics-v2 shadow snapshot) sets it so many statements cannot each spend a
+# fresh BUSY_RETRY_SECONDS and sum past the caller's deadline.
+BUSY_RETRY_DEADLINE: float | None = None
+
 # Incremented once per retried operation; surfaced in tests and by selfcheck.
 BUSY_RETRY_COUNT = 0
 
@@ -176,15 +182,18 @@ def busy_retry(operation, *args, **kwargs):
     """
     global BUSY_RETRY_COUNT
     deadline = time.monotonic() + BUSY_RETRY_SECONDS
+    if BUSY_RETRY_DEADLINE is not None:
+        deadline = min(deadline, BUSY_RETRY_DEADLINE)
     delay = BUSY_BACKOFF_START
     while True:
         try:
             return operation(*args, **kwargs)
         except sqlite3.Error as exc:
-            if not is_busy_error(exc) or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if not is_busy_error(exc) or remaining <= 0:
                 raise
             BUSY_RETRY_COUNT += 1
-            time.sleep(min(delay, BUSY_BACKOFF_CAP))
+            time.sleep(min(delay, BUSY_BACKOFF_CAP, remaining))
             delay = min(delay * 2, BUSY_BACKOFF_CAP)
 
 
@@ -322,6 +331,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE messages ADD COLUMN parent_id TEXT")
     # outside the branch: schema.sql cannot create it before the column exists
     conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id, state)")
+    # Covering index for /api/overview's category/state chip counts, which run
+    # on every poll; created here for the same pre-column reason.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_category_state ON messages(category, state)"
+    )
     run_columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
     if "workdir" not in run_columns:
         conn.execute("ALTER TABLE runs ADD COLUMN workdir TEXT")
@@ -335,6 +349,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE runs ADD COLUMN stale_observations INTEGER NOT NULL DEFAULT 0")
     if "stale_since" not in run_columns:
         conn.execute("ALTER TABLE runs ADD COLUMN stale_since TEXT")
+    if "paused_at" not in run_columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN paused_at TEXT")
     schedule_columns = {row["name"] for row in conn.execute("PRAGMA table_info(schedules)")}
     if "deferred_json" not in schedule_columns:
         conn.execute("ALTER TABLE schedules ADD COLUMN deferred_json TEXT")
@@ -429,12 +445,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
             requested_at    TEXT,
             created_at      TEXT NOT NULL,
             updated_at      TEXT NOT NULL,
-            resumed_at      TEXT
+            resumed_at      TEXT,
+            kind            TEXT NOT NULL DEFAULT 'restart'
         );
         CREATE INDEX IF NOT EXISTS idx_restart_resumes_state
             ON restart_resumes(state);
         """
     )
+    resume_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(restart_resumes)")
+    }
+    if "kind" not in resume_columns:
+        conn.execute(
+            "ALTER TABLE restart_resumes ADD COLUMN kind TEXT NOT NULL DEFAULT 'restart'"
+        )
     _repair_acknowledged_completion_times(conn)
 
 
@@ -551,6 +575,23 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+def next_event_seq(conn: sqlite3.Connection, run_id: str) -> int:
+    """Next unused ``events.seq`` for ``run_id`` (``MAX(seq) + 1``).
+
+    Repair, retry, fallback and verify phases reuse one run id. Every phase
+    must continue the run's sequence rather than restart at 1, or duplicate
+    ``(run_id, seq)`` rows sort the terminal events above the transcript.
+    """
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
+            (str(run_id),),
+        ).fetchone()
+        return int(row["max_seq"] or 0) + 1
+    except (sqlite3.Error, TypeError, ValueError):
+        return 1
 
 
 def audit(

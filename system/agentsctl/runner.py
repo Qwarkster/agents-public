@@ -10,6 +10,7 @@ import difflib
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -23,13 +24,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import acceptance, acp, cli_notices, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, expansion_profile, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics, notifier, outbox, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, skills as skills_store, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, version_pin, wip as wip_store, worktree as worktree_store, restart as restart_mod, restart_resume
+from . import acceptance, acp, cli_notices, codex_runner, chain_guard, context_budget, db, delegation_budget, deviation, dispatch_routing, expansion_profile, routing, gates, handoff_caps, join, hooks as hooks_store, inbox, location, metrics_shared, notifier, outbox, pause, project_scope, project_setup, proctitle, read_nudge as read_nudge_store, replay as replay_store, result_guard, runlog, shadow, skills as skills_store, stop_loss, stop_policy, task_budget, tiers, trace as trace_store, untrusted, verify_nudge as verify_nudge_store, version_pin, wip as wip_store, worktree as worktree_store, restart as restart_mod, restart_resume
 from .subject import reply_subject, subject_title
 from . import runner_router
 from . import memory as memory_store
 from .config import AgentConfig, ConfigError, Org, ProjectConfig, ProviderOverride, Settings
 from .models import AgentResult, Envelope, ValidationError
-from . import prompts as prompts_store
+from . import prompt_blocks
 from .prompts import build_prompt
 
 EVENT_PAYLOAD_LIMIT = db.EVENT_PAYLOAD_LIMIT
@@ -72,6 +73,8 @@ SESSION_IN_USE_ACTION = "run.session_in_use"
 #: Config override for SI-116: an operator can stop SIGTERM requeue/resume.
 SIGTERM_RESUME_ENV = "AGENTS_SIGTERM_RESUME"
 SIGTERM_RESUME_REASON = "external_sigterm"
+#: Seconds a pause request waits for a graceful child exit before SIGKILL.
+PAUSE_KILL_GRACE_SECONDS = 10.0
 
 
 
@@ -1323,28 +1326,86 @@ def _parse_line(line: str) -> dict:
     return payload
 
 
-def _flush_events(conn, run_id: str, batch: list[dict]) -> None:
+class ResultEventGate:
+    """Hold per-attempt ``result`` events until the run's outcome is final.
+
+    The CLI emits a ``result`` event when each attempt exits, and the dashboard
+    paints any ``result`` event as a terminal ``done · exit N`` row. A run can
+    run another attempt after that event (shape-check repair, result.pre
+    continuation, verify/acceptance feedback, model fallback), so streaming the
+    attempt's event immediately showed a premature done followed by the repair
+    prompt. While the gate holds it, the attempt still writes the raw event to
+    the transcript; the runner releases one terminal ``result`` event once the
+    validated outcome is final.
+    """
+
+    def __init__(self) -> None:
+        self.held: dict | None = None
+
+    def hold(self, event: dict) -> None:
+        self.held = dict(event)
+
+    def has_pending(self) -> bool:
+        return self.held is not None
+
+    def take(self) -> dict | None:
+        event, self.held = self.held, None
+        return event
+
+
+def _flush_events(conn, run_id: str, batch: list[tuple[int, dict]]) -> None:
     if not batch:
         return
-    rows = []
-    for seq, event in batch:
-        if db.is_ephemeral_event(event):
-            continue
-        agent_id = stop_policy.event_agent_id(event)
-        payload = db.event_payload(event)
-        rows.append(
-            (
-                run_id,
-                seq,
-                str(event.get("timestamp") or db.iso()),
-                str(event.get("type") or "unknown"),
-                agent_id,
-                payload,
+    # Side events (guards, hooks, warnings) are appended with a higher seq than
+    # the main event that triggered them. Insert in seq order: a concurrent
+    # web._stream reader advances its cursor to max(seq), so a higher seq must
+    # never be visible before a lower one.
+    items = [
+        (int(seq), event)
+        for seq, event in sorted(batch, key=lambda item: item[0])
+        if not db.is_ephemeral_event(event)
+    ]
+    if not items:
+        return
+    sql = "INSERT INTO events(run_id, seq, ts, type, agent_id, payload) VALUES (?, ?, ?, ?, ?, ?)"
+
+    def write() -> None:
+        # Allocate against the run's stored maximum inside the write
+        # transaction. A phase that failed to seed its counter from the run
+        # (or a retry reusing the same run id) must never duplicate a stored
+        # seq: bump past the floor while keeping the batch order.
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE run_id = ?",
+            (str(run_id),),
+        ).fetchone()
+        floor = int(row["max_seq"] or 0)
+        rows = []
+        for seq, event in items:
+            if seq <= floor:
+                seq = floor + 1
+            floor = seq
+            agent_id = stop_policy.event_agent_id(event)
+            payload = db.event_payload(event)
+            rows.append(
+                (
+                    run_id,
+                    seq,
+                    str(event.get("timestamp") or db.iso()),
+                    str(event.get("type") or "unknown"),
+                    agent_id,
+                    payload,
+                )
             )
-        )
-    conn.executemany(
-        "INSERT INTO events(run_id, seq, ts, type, agent_id, payload) VALUES (?, ?, ?, ?, ?, ?)", rows
-    )
+        conn.executemany(sql, rows)
+
+    # Connections are autocommit (isolation_level=None): one transaction per
+    # batch stops a reader from observing a partial batch and serialises the
+    # MAX(seq) allocation across writers.
+    if conn.in_transaction:
+        write()
+    else:
+        with db.transaction(conn):
+            write()
 
 
 def _emit_skill_adoption_warning(
@@ -1381,7 +1442,7 @@ def _emit_skill_adoption_warning(
     event = {
         "type": "session.warning",
         "data": {
-            "message": metrics.SKILL_ADOPTION_WARNING,
+            "message": metrics_shared.SKILL_ADOPTION_WARNING,
             "skill_adoption": {
                 "agent": agent.name if agent is not None else None,
                 "skills_index_items": count,
@@ -2131,8 +2192,21 @@ def _handoff(conn, settings: Settings, org: Org, agent: AgentConfig, message, ru
         agent.name,
         "run.handoff",
         message["id"],
-        {"run": run_id, "actions": created, "summary": result.summary[:500]},
+        {
+            "run": run_id,
+            "actions": created,
+            "failures": handoff_failures,
+            "summary": result.summary[:500],
+        },
     )
+    if handoff_failures:
+        db.audit(
+            conn,
+            agent.name,
+            "run.handoff_delegation_failed",
+            message["id"],
+            {"run": run_id, "failures": handoff_failures},
+        )
     return created
 
 
@@ -2199,6 +2273,39 @@ def _note_delegation_failures(summary: str, failures: list[dict]) -> str:
     ]
     note = "FAILED DELEGATIONS (not enqueued): " + "; ".join(lines)
     return f"{summary}\n\n{note}" if summary else note
+
+
+def _persist_delegation_outcome(
+    conn,
+    result_path: Path,
+    run_id: str,
+    result: AgentResult,
+    *,
+    stop_cause: str | None,
+    missing_result: bool,
+    execution,
+    checkpoint_recovery,
+) -> None:
+    """Rewrite result.json and the run row after refusal notes mutate a result.
+
+    The first final write predates ``_enqueue_actions``; without this second
+    write a dropped delegation only existed in memory and the stored result
+    still read as a clean done.
+    """
+    _write_final_result(
+        result_path,
+        result,
+        stop_cause,
+        loop_guard=execution.loop_guard,
+        cause="missing-result" if missing_result else None,
+        turns=execution.turns,
+        task_budget=execution.task_budget,
+        checkpoint_recovery=checkpoint_recovery,
+    )
+    conn.execute(
+        "UPDATE runs SET result_json = ? WHERE id = ?",
+        (db.dumps(result.to_dict()), run_id),
+    )
 
 
 def _note_routing_warnings(summary: str, warnings: list[dict]) -> str:
@@ -2293,6 +2400,7 @@ def _enqueue_actions(
         parent_type = message["type"] if "type" in message.keys() else ""
     except (AttributeError, KeyError, IndexError):
         parent_type = ""
+    parent_root = chain_guard.thread_root(conn, message)
     report_tasks = 0
     routing_table = dispatch_routing.load_table(getattr(org, "source", None))
     # The action created immediately before the current one. Reset each
@@ -2453,6 +2561,44 @@ def _enqueue_actions(
         )
         chain_reason = "" if chain_check["allowed"] else chain_check["reason"]
         chain_detail = "" if chain_check["allowed"] else chain_check["detail"]
+        # A chain_depth refusal is auto-recovered by re-rooting the reply at the
+        # thread root (depth 1, WORKFLOWS rule 11) instead of silently dropping
+        # the delegation. The root id and the delegating parent stay in refs.
+        reroot = None
+        reroot_attempt = None
+        root_exists = False
+        if (
+            chain_reason == chain_guard.REASON_DEPTH
+            and parent_root
+            and parent_root != message["id"]
+        ):
+            root_exists = bool(
+                conn.execute(
+                    "SELECT 1 FROM messages WHERE id = ?", (parent_root,)
+                ).fetchone()
+            )
+        if root_exists:
+            reroot_check = chain_guard.verdict(
+                conn,
+                sender=agent.name,
+                msg_type=action["type"],
+                reply_to=parent_root,
+                chain_policy=chain_policy,
+            )
+            reroot_attempt = {
+                "root_id": parent_root,
+                "depth": reroot_check["depth"],
+                "allowed": bool(reroot_check["allowed"]),
+            }
+            if reroot_check["allowed"]:
+                reroot = {
+                    "from": message["id"],
+                    "from_depth": chain_check["depth"],
+                    "cap": int(chain_policy.get("max_depth") or chain_guard.DEFAULT_MAX_DEPTH),
+                    "root_id": parent_root,
+                }
+                chain_reason = ""
+                chain_detail = ""
         if (
             not chain_reason
             and chain_check["enforced"]
@@ -2468,20 +2614,23 @@ def _enqueue_actions(
         if parent_type == "report" and action["type"] == "task":
             report_tasks += 1
         if chain_reason:
+            rejected_detail = {
+                "run": run_id,
+                "index": index,
+                "to": action["to"],
+                "subject": action["subject"],
+                "reason": chain_reason,
+                "depth": chain_check["depth"],
+                "detail": chain_detail,
+            }
+            if reroot_attempt is not None:
+                rejected_detail["reroot"] = reroot_attempt
             db.audit(
                 conn,
                 agent.name,
                 "action.rejected_chain",
                 message["id"],
-                {
-                    "run": run_id,
-                    "index": index,
-                    "to": action["to"],
-                    "subject": action["subject"],
-                    "reason": chain_reason,
-                    "depth": chain_check["depth"],
-                    "detail": chain_detail,
-                },
+                rejected_detail,
             )
             if failures is not None:
                 failures.append(
@@ -2500,6 +2649,32 @@ def _enqueue_actions(
                 flush=True,
             )
             continue
+        if reroot is not None:
+            db.audit(
+                conn,
+                agent.name,
+                "action.chain_rerooted",
+                message["id"],
+                {
+                    "run": run_id,
+                    "index": index,
+                    "to": action["to"],
+                    "subject": action["subject"],
+                    "reason": chain_guard.REASON_DEPTH,
+                    "depth": chain_check["depth"],
+                    "cap": reroot["cap"],
+                    "root_id": reroot["root_id"],
+                    "reply_to": reroot["root_id"],
+                    "parent": message["id"],
+                },
+            )
+            print(
+                f"notice: chain_depth rerooted for {message['id']} "
+                f"(depth={chain_check['depth']}, cap={reroot['cap']}, "
+                f"reply_to={reroot['root_id']}, index {index}): {action['subject']}",
+                file=sys.stderr,
+                flush=True,
+            )
         # SI-221: optional typed inputs on a next_action. Invalid or oversized
         # inputs refuse only this action; omitted keeps the pre-inputs payload.
         if "invalid_inputs" in action:
@@ -2603,6 +2778,13 @@ def _enqueue_actions(
         # Built before the duplicate check so a suppressed subject variant can
         # fold its rewritten body into the stored task as a coalesced note.
         refs = {"root_message": message["id"], "estimate": action.get("estimate")}
+        if reroot is not None:
+            refs["chain_rerooted"] = {
+                "from_message": reroot["from"],
+                "from_depth": reroot["from_depth"],
+                "cap": reroot["cap"],
+                "reply_to": reroot["root_id"],
+            }
         if gate_deps:
             refs["depends_on"] = gate_deps
         if gate_deadline:
@@ -2621,8 +2803,8 @@ def _enqueue_actions(
                     "body": action["body"],
                     "project": action_project,
                     "priority": action.get("priority", "normal"),
-                    "root_id": message["root_id"],
-                    "reply_to": message["id"],
+                    "root_id": (reroot["root_id"] if reroot else message["root_id"]),
+                    "reply_to": (reroot["root_id"] if reroot else message["id"]),
                     "expects_reply": action["type"] in {"task", "question", "review_request"},
                     "idempotency_key": idempotency_key,
                     "refs": refs,
@@ -3171,7 +3353,7 @@ def _write_json_atomic(path: Path, payload: dict) -> bool:
 
 def _checkpoint_result(
     path: Path, *, cause: str, summary: str = "", stop_cause: str | None = None,
-    loop_guard: dict | None = None, turns: int | None = None,
+    status: str = "failed", loop_guard: dict | None = None, turns: int | None = None,
     task_budget: dict | None = None,
 ) -> bool:
     """Write a minimal valid ``result.json`` describing an unfinished run.
@@ -3195,7 +3377,7 @@ def _checkpoint_result(
     if stop_cause:
         detail = f"incomplete run ({label}, {stop_cause}): no final message written"
     payload = {
-        "status": "failed",
+        "status": status,
         "summary": text or detail,
         "cause": label,
         CHECKPOINT_FLAG: True,
@@ -3213,6 +3395,34 @@ def _checkpoint_result(
     if task_budget:
         payload["task_budget"] = task_budget
     return _write_json_atomic(path, payload)
+
+
+def _turn_budget_for_run(conn, settings, message, run_id: str) -> stop_policy.TurnBudget:
+    """Turn budget for one run attempt, seeded from suspended runs of this task.
+
+    A supervisor restart or operator pause resumes the same message/session in a
+    new supervisor process with a new run id; its prior turns live in durable
+    ``events`` rows, so seed the counter from them instead of starting at 0.
+    With the budget disabled (or no prior restarted/paused run) this is the
+    plain fresh ``TurnBudget``.
+    """
+    limit = stop_policy.turn_budget_for(settings)
+    if limit <= 0:
+        return stop_policy.TurnBudget(limit)
+    message_id = None
+    try:
+        message_id = message["id"]
+    except (KeyError, TypeError, IndexError):
+        message_id = None
+    seed = stop_policy.prior_resumed_turns(
+        conn, message_id, excluding_run_id=run_id
+    )
+    return stop_policy.TurnBudget(
+        limit,
+        seed=seed["turns"],
+        seed_subagent_turns=seed["subagent_turns"],
+        seed_subagent_turns_by_agent=seed["subagent_turns_by_agent"],
+    )
 
 
 def _record_turn_budget_stop(conn, run_id: str, message, detail: dict) -> None:
@@ -3411,9 +3621,10 @@ def _note_checkpoint_text(run_id: str, text: str) -> None:
 
 
 def record_stop_result(
-    run_id: str, run_dir: Path | str, stop_cause: str, cause: str = "supervisor_stop"
+    run_id: str, run_dir: Path | str, stop_cause: str, cause: str = "supervisor_stop",
+    status: str = "failed",
 ) -> bool:
-    """Write a failed result.json naming ``stop_cause`` for one killed run.
+    """Write a result.json naming ``stop_cause`` and ``status`` for one killed run.
 
     Uses the in-process checkpoint (so the agent's last message is preserved)
     when available, and the conventional ``<out_dir>/<run_id>/result.json``
@@ -3427,10 +3638,14 @@ def record_stop_result(
             text = entry["get"]() if entry.get("get") else entry.get("text", "")
         except Exception:
             text = ""
-    return _checkpoint_result(path, cause=cause, summary=text, stop_cause=stop_cause)
+    return _checkpoint_result(
+        path, cause=cause, summary=text, stop_cause=stop_cause, status=status
+    )
 
 
-def checkpoint_active_runs(cause: str = "stop_signal", stop_cause: str | None = None) -> int:
+def checkpoint_active_runs(
+    cause: str = "stop_signal", stop_cause: str | None = None, status: str = "failed"
+) -> int:
     """Checkpoint every in-flight run (called from the SIGTERM stop path)."""
     written = 0
     for entry in list(_CHECKPOINTS.values()):
@@ -3438,7 +3653,9 @@ def checkpoint_active_runs(cause: str = "stop_signal", stop_cause: str | None = 
             text = entry["get"]() if entry.get("get") else entry.get("text", "")
         except Exception:
             text = ""
-        if _checkpoint_result(entry["path"], cause=cause, summary=text, stop_cause=stop_cause):
+        if _checkpoint_result(
+            entry["path"], cause=cause, summary=text, stop_cause=stop_cause, status=status
+        ):
             written += 1
     return written
 
@@ -3489,9 +3706,22 @@ def terminate_process(pid: int, sig: int = signal.SIGTERM) -> None:
         pgid = os.getpgid(pid)
     except OSError:
         pgid = None
-    if pgid is not None and pgid != os.getpgid(0):
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        own = None
+    if pgid is not None:
         try:
-            os.killpg(pgid, sig)
+            if pgid != own:
+                os.killpg(pgid, sig)
+                return
+        except OSError:
+            pass
+    elif pid != own:
+        # The wrapper was already reaped; if it led its own session the group
+        # id is its pid and the native child may still be running.
+        try:
+            os.killpg(pid, sig)
             return
         except OSError:
             pass
@@ -3499,6 +3729,51 @@ def terminate_process(pid: int, sig: int = signal.SIGTERM) -> None:
         os.kill(pid, sig)
     except OSError:
         pass
+
+
+def _process_group_alive(pid: int) -> bool:
+    """True when ``pid`` still leads a live process group (start_new_session)."""
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        return False
+    if pid is None or int(pid) == own:
+        return False
+    try:
+        os.killpg(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _ensure_child_stopped(proc: subprocess.Popen, kill_grace: float = 10.0) -> None:
+    """Make sure a finished or unwound run's process group is gone.
+
+    An exception escaping the run loop used to leave the Copilot child alive
+    and its watchdog heartbeating; the next attempt then resumed a session the
+    orphan still held (SessionInUseError). On unwind, and for any surviving
+    group member, terminate the tree and wait for it before returning.
+    """
+    if proc is None:
+        return
+    if proc.poll() is not None and not _process_group_alive(proc.pid):
+        return
+    terminate_process(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, float(kill_grace or 0.0))
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _process_group_alive(proc.pid):
+            return
+        time.sleep(0.05)
+    terminate_process(proc.pid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    settle = time.monotonic() + 2.0
+    while _process_group_alive(proc.pid) and time.monotonic() < settle:
+        time.sleep(0.05)
 
 
 _EDIT_TOOLS = frozenset(
@@ -3525,6 +3800,7 @@ _EDIT_PATH_KEYS = (
     "targetFile",
     "notebook_path",
 )
+_READ_TOOLS = frozenset({"view", "read"})
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
 
@@ -3826,6 +4102,18 @@ class LoopGuard:
     def _observe_similar(self, tool_name: str, arguments: object) -> int:
         """Count this call against the nearest known call for the same tool."""
         signature = self._signature(arguments)
+        if tool_name in _READ_TOOLS:
+            key = self._read_cluster_key(arguments)
+            if key is not None:
+                clusters = self.clusters.setdefault(tool_name, [])
+                for cluster in clusters:
+                    if cluster[0] == key:
+                        cluster[1] += 1
+                        return cluster[1]
+                clusters.append([key, 1])
+                if len(clusters) > self.max_signatures:
+                    del clusters[0]
+                return 1
         clusters = self.clusters.setdefault(tool_name, [])
         for cluster in clusters:
             if self._is_similar(cluster[0], signature):
@@ -3836,6 +4124,38 @@ class LoopGuard:
             # Forget the oldest distinct call; its count was already spent.
             del clusters[0]
         return 1
+
+    @staticmethod
+    def _read_cluster_key(arguments: object) -> str | None:
+        """Cluster key for a path-read call: path plus requested line span.
+
+        Distinct slices of one file (e.g. ``view_range`` [1, 20] then [21, 40])
+        are progress, not similar repeats, so they must not share a cluster.
+        """
+        if not isinstance(arguments, dict):
+            return None
+        path = None
+        for key in _EDIT_PATH_KEYS:
+            value = arguments.get(key)
+            if isinstance(value, str) and value.strip():
+                path = value.strip()
+                break
+        if path is None:
+            return None
+        span = arguments.get("view_range")
+        if (
+            isinstance(span, (list, tuple))
+            and len(span) == 2
+            and all(
+                isinstance(value, int) and not isinstance(value, bool)
+                for value in span
+            )
+        ):
+            first, last = max(1, span[0]), max(1, span[1])
+            range_key = f"{first}-{max(first, last)}"
+        else:
+            range_key = "all"
+        return f"{path}\x00{range_key}"
 
     def _is_similar(self, left: str, right: str) -> bool:
         if left == right:
@@ -3993,6 +4313,7 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
         external_sender=is_external_sender(org, message),
         question_asked=question_asked,
         review_notified=_already_notified(conn, message, "user_review"),
+        answer_notified=_already_notified(conn, message, "user_answer"),
         home=settings.home,
         agent=agent.name,
         run_id=run_id,
@@ -4012,6 +4333,24 @@ def _queue_email(conn, settings: Settings, org: Org, agent: AgentConfig, message
             message_id=message["id"],
             action=(
                 "Reply to this email with the decision; it is routed back to the agent."
+            ),
+        )
+    elif event == "user_answer":
+        answer_body = (result.answer or {}).get("body") or ""
+        summary = result.summary
+        if answer_body:
+            summary = f"{summary}\n\nAnswer:\n{answer_body}".strip()
+        subject = reply_subject("ANSWER", message["id"], message["subject"])
+        body = notifier.run_report(
+            agent=agent.name,
+            status="user_answer",
+            subject=message["subject"],
+            summary=summary,
+            artifacts=result.artifacts,
+            message_id=message["id"],
+            action=(
+                "Answer ready; no reply needed. Mark it read in the panel or run "
+                "`agentsctl acknowledge {id}` to mark it read."
             ),
         )
     elif event == "user_review":
@@ -4525,8 +4864,9 @@ def _heartbeat_loop(settings: Settings, run_id: str, message_id: str, stop: thre
 
 def _loop_notice(hit: LoopHit) -> str:
     """The corrective notice for a loop hit: steered on ACP, trace-only in job mode."""
+    wording = "similar arguments" if hit.kind == "similar" else "the same arguments"
     return (
-        f"You are repeating {hit.tool} with the same arguments "
+        f"You are repeating {hit.tool} with {wording} "
         f"(signature {hit.signature}, repeats {hit.repeat_count}). "
         "Do not retry it again; stop and hand off with a result naming the blocker."
     )
@@ -4793,6 +5133,35 @@ def _queue_tool_denial(
     )
 
 
+def _native_cli_guard_active(settings, notice_dir) -> bool:
+    """True when the job-mode CLI plugin runs guard-tool as preToolUse."""
+    if notice_dir is None:
+        return False
+    try:
+        plugin = cli_notices.plugin_dir(settings)
+        return (plugin / "guard_hook.py").is_file()
+    except Exception:
+        return False
+
+
+def _drop_native_guard_tool_pre(hook_runner) -> None:
+    """Drop the org guard-tool ``tool.pre`` entry the native hook replaces.
+
+    The CLI preToolUse hook runs ``system/hooks/guard-tool.py`` before dispatch
+    and reports denials through its spool; firing the same entry again from the
+    runner after ``tool.execution_start`` would evaluate the guard twice and
+    double-consume one-shot approvals. Other ``tool.pre`` hooks still run.
+    """
+    hooks = hook_runner.hooks.get("tool.pre")
+    if not hooks:
+        return
+    kept = [hook for hook in hooks if "guard-tool.py" not in str(hook)]
+    if kept:
+        hook_runner.hooks["tool.pre"] = kept
+    else:
+        hook_runner.hooks.pop("tool.pre", None)
+
+
 def _emit_terminal_closure(
     conn, run_id: str, turn_budget, *, reason: str = stop_policy.TURN_BUDGET,
     sink=None,
@@ -4882,6 +5251,41 @@ def _read_nudge_event(
     }
 
 
+def _verify_nudge_enabled(org, message, cwd: Path) -> bool:
+    """Whether a done-without-verify early notice applies to this run."""
+    policy = result_guard.verify_policy(org)
+    if not (policy.get("enabled") and policy.get("mode") == "enforce"):
+        return False
+    return _repo_work(None, message, Path(cwd))
+
+
+def _verify_nudge_event(
+    nudge,
+    event: dict,
+    *,
+    db_path,
+    run_id: str,
+    delivery: str = "steer",
+    notice_dir=None,
+) -> dict | None:
+    """One ``session.warning`` when a done result.json lacks ``verify``."""
+    hint = nudge.observe_complete(event)
+    if not hint:
+        return None
+    if db_path is not None or notice_dir is not None:
+        _queue_steer(
+            db_path, run_id, hint, actor="verify_nudge", notice_dir=notice_dir
+        )
+    return {
+        "type": "session.warning",
+        "data": {
+            "message": hint,
+            "delivery": delivery,
+            "verify_nudge": {"hints": nudge.hints},
+        },
+    }
+
+
 def _queue_loop_notice(
     db_path: Path | str, run_id: str, text: str, *, notice_dir=None
 ) -> bool:
@@ -4947,7 +5351,9 @@ def _observe_restart(
     """
     pending = restart_mod.pending(settings)
     intent = restart_resume.get_intent(conn, message["id"])
-    if pending is None and not restart_resume.is_active(intent):
+    if pending is None and (
+        not restart_resume.is_active(intent) or intent.get("kind") == "pause"
+    ):
         return False, intent, None
     if not session_id:
         row = conn.execute(
@@ -5060,6 +5466,191 @@ def live_checkpoint_text(run_id: str) -> str:
     return _live_checkpoint_text(run_id)
 
 
+def _pause_watch_loop(
+    settings: Settings,
+    run_id: str,
+    message_id: str,
+    proc_holder: dict,
+    stop: threading.Event,
+    grace_seconds: float = PAUSE_KILL_GRACE_SECONDS,
+) -> None:
+    """Stop the child of a run whose pause was requested while it is executing.
+
+    Runs on its own DB connection so the web panel (a separate process) only has
+    to write the pause intent; the runner polls it and sends SIGTERM (escalating
+    to SIGKILL after ``grace_seconds``) to the child process group. A pause
+    cancelled by resume before SIGTERM is sent leaves the run untouched.
+    """
+    conn = None
+    pid: int | None = None
+    signalled_at: float | None = None
+    killed = False
+    try:
+        while not stop.wait(0.3):
+            try:
+                if conn is None:
+                    conn = db.connect(settings.db_path)
+                if pause.requested_intent(conn, message_id) is None:
+                    pid = None
+                    signalled_at = None
+                    killed = False
+                    continue
+                proc = proc_holder.get("proc")
+                if proc is not None and proc.poll() is not None:
+                    continue
+                current_pid = proc.pid if proc is not None else None
+                if current_pid is None:
+                    row = conn.execute(
+                        "SELECT pid FROM runs WHERE id = ?", (run_id,)
+                    ).fetchone()
+                    current_pid = row["pid"] if row is not None else None
+                if not current_pid:
+                    continue
+                if pid != current_pid or signalled_at is None:
+                    pid = int(current_pid)
+                    signalled_at = time.monotonic()
+                    killed = False
+                    terminate_process(pid, signal.SIGTERM)
+                elif (
+                    not killed
+                    and grace_seconds is not None
+                    and time.monotonic() - signalled_at >= grace_seconds
+                ):
+                    killed = True
+                    terminate_process(pid, signal.SIGKILL)
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _finished_cleanly_for_pause(execution: ExecResult, result_path: Path) -> bool:
+    """True when the run produced a real non-failed result before pause landed."""
+    if execution.spawn_failed or execution.timed_out or execution.error:
+        return False
+    if execution.exit_code not in (0, None):
+        return False
+    if getattr(execution, "stop_cause", None):
+        return False
+    data = _read_result_json(result_path)
+    if not isinstance(data, dict) or result_is_checkpoint(data):
+        return False
+    try:
+        result = AgentResult.from_dict(data)
+    except Exception:
+        return False
+    return result.status != "failed"
+
+
+def _suspend_for_pause(
+    conn,
+    settings: Settings,
+    message,
+    agent: AgentConfig,
+    run_id: str,
+    execution: ExecResult,
+    *,
+    result_path: Path,
+    out_dir: Path,
+    transcript_path: Path,
+    hook_runner,
+    release_result=None,
+):
+    """Park a paused run instead of completing/failing it.
+
+    Returns None when no pause is pending (or the run already finished cleanly
+    before the pause took effect, in which case the pause intent is superseded
+    and normal finalization continues).
+    """
+    intent = pause.requested_intent(conn, message["id"])
+    if intent is None:
+        return None
+    if _finished_cleanly_for_pause(execution, result_path):
+        pause.supersede(
+            conn,
+            message_id=message["id"],
+            run_id=run_id,
+            reason="run finished cleanly before pause took effect",
+        )
+        return None
+    row = conn.execute(
+        "SELECT session_id FROM messages WHERE id = ?", (message["id"],)
+    ).fetchone()
+    session_id = (row["session_id"] if row is not None else None) or intent.get(
+        "session_id"
+    )
+    fallback_text = (
+        (execution.last_text or "").strip()
+        or _live_checkpoint_text(run_id)
+        or pause.RESUME_DEFAULT_TEXT
+    )
+    checkpoint, _agent_written, path = restart_resume.capture_checkpoint(
+        settings,
+        result_path=result_path,
+        out_dir=out_dir,
+        run_id=run_id,
+        session_id=session_id,
+        fallback_text=fallback_text,
+    )
+    tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    credits = tokens.get("totalNanoAiu")
+    summary = str(checkpoint.get("summary") or "").strip() or (
+        "paused; resume continues in the same session"
+    )
+    parked = pause.park(
+        conn,
+        message_id=message["id"],
+        run_id=run_id,
+        agent=agent.name,
+        session_id=session_id,
+        checkpoint=checkpoint,
+        checkpoint_path=path,
+        reason=intent.get("reason") or pause.PAUSE_REASON,
+        requested_at=intent.get("requested_at"),
+        summary=summary,
+        tokens=tokens,
+        exit_code=execution.exit_code,
+        credits=credits,
+    )
+    if parked is None:
+        return None
+    if release_result is not None:
+        release_result()
+    try:
+        hook_runner.fire(
+            "run.end",
+            {
+                "agent": agent.name,
+                "status": "handoff",
+                "run_status": "paused",
+                "paused": True,
+                "exit_code": execution.exit_code,
+                "error": None,
+                "summary": summary,
+            },
+        )
+    except Exception:
+        pass
+    return RunOutcome(
+        run_id,
+        "paused",
+        "paused",
+        AgentResult(status="handoff", summary=summary),
+        execution.exit_code,
+        None,
+        transcript_path,
+    )
+
+
 def _suspend_for_restart(
     conn,
     settings: Settings,
@@ -5072,6 +5663,7 @@ def _suspend_for_restart(
     out_dir: Path,
     transcript_path: Path,
     hook_runner,
+    release_result=None,
 ):
     """Park a finishing run for the queued restart instead of completing/failing.
 
@@ -5133,18 +5725,21 @@ def _suspend_for_restart(
             return None
     tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
     credits = tokens.get("totalNanoAiu")
-    stop_cause = execution.stop_cause
-    clean = (
-        execution.exit_code in (0, None)
-        and not execution.error
-        and not stop_cause
-        and not execution.timed_out
-    )
-    run_status = "completed" if clean else "failed"
+    stop_cause = stop_policy.RESTART
     summary = str(checkpoint.get("summary") or "").strip() or (
         "checkpoint saved; task resumes after the supervisor restart"
     )
-    result = AgentResult(status="handoff", summary=summary)
+    _checkpoint_result(
+        result_path,
+        cause="restart_suspend",
+        summary=summary,
+        stop_cause=stop_policy.RESTART,
+        status="restarted",
+    )
+    run_status = "restarted"
+    result = AgentResult(status="restarted", summary=summary)
+    if release_result is not None:
+        release_result()
     _finish_run(
         conn,
         settings,
@@ -5169,6 +5764,7 @@ def _suspend_for_restart(
             "checkpoint_path": path,
             "checkpoint_source": checkpoint.get("source"),
             "exit_code": execution.exit_code,
+            "execution_stop_cause": execution.stop_cause,
             "run_status": run_status,
             "reason": reason,
         },
@@ -5189,7 +5785,7 @@ def _suspend_for_restart(
         pass
     return RunOutcome(
         run_id,
-        "handoff",
+        "restarted",
         "queued",
         result,
         execution.exit_code,
@@ -5297,6 +5893,7 @@ def _execute_job(
     task_budget_guard: task_budget.TaskBudget | None = None,
     preloaded_skills: list[dict] | None = None,
     notice_dir: Path | None = None,
+    result_gate: ResultEventGate | None = None,
 ) -> ExecResult:
     deadline = time.monotonic() + timeout
     delivery_label = "steer" if notice_dir is not None else "trace_only"
@@ -5310,7 +5907,7 @@ def _execute_job(
         "task_budget": False, "task_budget_detail": None,
     }
     event_limit = settings.max_events
-    turn_budget = stop_policy.TurnBudget(stop_policy.turn_budget_for(settings))
+    turn_budget = _turn_budget_for_run(conn, settings, message, run_id)
     if task_budget_guard is None:
         task_budget_guard = task_budget.TaskBudget(0)
     live_usage = {"tokens": 0}
@@ -5344,21 +5941,29 @@ def _execute_job(
         )
     if hook_runner is None:
         hook_runner = hooks_store.HookRunner({}, run_trace)
+    native_guard = _native_cli_guard_active(settings, notice_dir)
+    if native_guard:
+        _drop_native_guard_tool_pre(hook_runner)
+        try:
+            cli_notices.guard_events_path(Path(notice_dir).parent).unlink()
+        except OSError:
+            pass
     wip = wip_store.Checkpoints(settings, wip_limits, run_id, cwd, run_trace)
     if budget is None:
         budget = context_budget.ContextBudget(0)
     tool_names: dict[str, str] = {}
     tool_args: dict[str, str] = {}
+    tool_arg_values: dict[str, object] = {}
     tool_verbs: dict[str, str] = {}
     tool_commands: dict[str, str] = {}
     tool_paths: dict[str, str] = {}
     tool_attempts: dict[str, int] = {}
     skill_loads = None
     if agent is not None:
-        skill_loads = prompts_store.SkillBodyLoads(
+        skill_loads = prompt_blocks.SkillBodyLoads(
             agent.profile_dir(settings.home),
             settings.home,
-            prompts_store._skill_body_limit(org),
+            prompt_blocks._skill_body_limit(org),
             linked_skills=getattr(agent, "skills", None),
             cwd=cwd,
             preloaded=preloaded_skills,
@@ -5401,20 +6006,6 @@ def _execute_job(
 
         stderr_reader = threading.Thread(target=drain_stderr, daemon=True)
         stderr_reader.start()
-
-        _record_worker_pid(conn, run_id, proc.pid)
-        if on_start is not None:
-            on_start(proc)
-
-        def feed_stdin() -> None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.write(prompt)
-                    proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-
-        threading.Thread(target=feed_stdin, daemon=True).start()
 
         stop = threading.Event()
 
@@ -5463,480 +6054,652 @@ def _execute_job(
 
         watcher = threading.Thread(target=watchdog, daemon=True)
         watcher.start()
+        child_reaped = False
+        try:
+            _record_worker_pid(conn, run_id, proc.pid)
+            if on_start is not None:
+                on_start(proc)
 
-        seq = 0
-        bwrap_recovered = False
-        meaningful = 0
-        edit_pending: dict[str, dict] = {}
-        read_pending: dict[str, bool] = {}
-        read_nudge = read_nudge_store.ReadNudge()
-        batch: list[tuple[int, dict]] = []
-        handoff_seen = False
-        delivery_tail = (
-            cli_notices.DeliveryTail(notice_dir) if notice_dir is not None else None
-        )
-
-        def drain_delivered() -> None:
-            nonlocal seq
-            if delivery_tail is None:
-                return
-            for item in delivery_tail.poll():
-                seq += 1
-                actor = str(item.get("actor") or "runner")
-                text = str(item.get("text") or "")
-                steer_event = {
-                    "type": "session.steer",
-                    "data": {
-                        "text": text,
-                        "channel": "cli_hook",
-                        "actor": actor,
-                        "kind": item.get("kind"),
-                    },
-                }
-                run_trace.record(steer_event, seq)
-                batch.append((seq, steer_event))
+            def feed_stdin() -> None:
                 try:
-                    conn.execute(
-                        "INSERT INTO steering (run_id, message_id, actor, text,"
-                        " state, created_at, delivered_at)"
-                        " VALUES (?, ?, ?, ?, 'delivered', ?, ?)",
-                        (
-                            run_id,
-                            message["id"],
-                            actor,
-                            text,
-                            str(item.get("ts") or db.iso()),
-                            db.iso(),
-                        ),
-                    )
-                except sqlite3.Error:
+                    if proc.stdin is not None:
+                        proc.stdin.write(prompt)
+                        proc.stdin.close()
+                except (BrokenPipeError, OSError):
                     pass
 
-        def record_stop_closure() -> None:
-            nonlocal seq
-            for closure in turn_budget.closure_events(stop_policy.TURN_BUDGET):
+            threading.Thread(target=feed_stdin, daemon=True).start()
+
+            # Repair/retry/fallback phases reuse this run_id and its events
+            # table: continue the run's seq instead of restarting at 1.
+            seq = db.next_event_seq(conn, run_id) - 1
+            result_seen = False
+            bwrap_recovered = False
+            meaningful = 0
+            edit_pending: dict[str, dict] = {}
+            read_pending: dict[str, bool] = {}
+            read_nudge = read_nudge_store.ReadNudge()
+            verify_nudge = verify_nudge_store.VerifyNudge(
+                result_path,
+                enabled=_verify_nudge_enabled(org, message, cwd),
+            )
+            batch: list[tuple[int, dict]] = []
+            handoff_seen = False
+            delivery_tail = (
+                cli_notices.DeliveryTail(notice_dir) if notice_dir is not None else None
+            )
+            guard_tail = (
+                cli_notices.GuardEventTail(Path(notice_dir).parent)
+                if notice_dir is not None
+                else None
+            )
+            pending_guard_events: dict[str, list[dict]] = {}
+            started_tool_calls: set[str] = set()
+
+            def emit_guard_record(record: dict) -> None:
+                nonlocal seq
+                kind = str(record.get("kind") or "")
+                if kind == "denied":
+                    payload = _tool_denied_event(
+                        {
+                            "tool": record.get("tool"),
+                            "call_id": record.get("call_id"),
+                            "reason": record.get("reason"),
+                            "hook": record.get("hook"),
+                            "rule": record.get("rule"),
+                            "resolved_path": record.get("resolved_path"),
+                            "warning": record.get("warning"),
+                        }
+                    )
+                elif kind == "routed":
+                    payload = _guard_routed_event(record)
+                elif kind == "approved":
+                    payload = _guard_approved_event(record)
+                else:
+                    return
                 seq += 1
-                closure.setdefault("timestamp", db.iso())
+                run_trace.record(payload, seq)
+                batch.append((seq, payload))
+
+            def drain_guard_events() -> None:
+                if guard_tail is None:
+                    return
+                for item in guard_tail.poll():
+                    call_id = str(item.get("call_id") or "")
+                    if not call_id or call_id in started_tool_calls:
+                        emit_guard_record(item)
+                    else:
+                        pending_guard_events.setdefault(call_id, []).append(item)
+
+            def drain_delivered() -> None:
+                nonlocal seq
+                if delivery_tail is None:
+                    return
+                for item in delivery_tail.poll():
+                    seq += 1
+                    actor = str(item.get("actor") or "runner")
+                    text = str(item.get("text") or "")
+                    steer_event = {
+                        "type": "session.steer",
+                        "data": {
+                            "text": text,
+                            "channel": "cli_hook",
+                            "actor": actor,
+                            "kind": item.get("kind"),
+                        },
+                    }
+                    run_trace.record(steer_event, seq)
+                    batch.append((seq, steer_event))
+                    try:
+                        conn.execute(
+                            "INSERT INTO steering (run_id, message_id, actor, text,"
+                            " state, created_at, delivered_at)"
+                            " VALUES (?, ?, ?, ?, 'delivered', ?, ?)",
+                            (
+                                run_id,
+                                message["id"],
+                                actor,
+                                text,
+                                str(item.get("ts") or db.iso()),
+                                db.iso(),
+                            ),
+                        )
+                    except sqlite3.Error:
+                        pass
+
+            def record_stop_closure() -> None:
+                nonlocal seq
+                for closure in turn_budget.closure_events(stop_policy.TURN_BUDGET):
+                    seq += 1
+                    closure.setdefault("timestamp", db.iso())
+                    try:
+                        transcript.write(json.dumps(closure, ensure_ascii=False) + "\n")
+                    except (OSError, ValueError):
+                        pass
+                    run_trace.record(closure, seq)
+                    batch.append((seq, closure))
                 try:
-                    transcript.write(json.dumps(closure, ensure_ascii=False) + "\n")
+                    transcript.flush()
                 except (OSError, ValueError):
                     pass
-                run_trace.record(closure, seq)
-                batch.append((seq, closure))
-            try:
-                transcript.flush()
-            except (OSError, ValueError):
-                pass
 
-        last_restart_watch = 0.0
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            transcript.write(line)
-            run_log.stdout(line)
-            event = _parse_line(line)
-            drain_delivered()
-            moment = time.monotonic()
-            if moment - last_restart_watch >= 1.0:
-                # Job-mode stdin is closed after the prompt, so the restart
-                # notice is trace evidence; the prompt notice and the bounded
-                # supervisor grace cover what this run can actually receive.
-                last_restart_watch = moment
+            last_restart_watch = 0.0
+            assert proc.stdout is not None
+            line_queue: queue.Queue = queue.Queue()
+
+            def pump_stdout() -> None:
                 try:
-                    _notified, _intent, notice = _observe_restart(
-                        conn,
-                        settings,
-                        message,
-                        run_id,
-                        session_id=None,
+                    for raw_line in proc.stdout:
+                        line_queue.put(raw_line)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                    line_queue.put(None)
+
+            threading.Thread(target=pump_stdout, daemon=True, name="job-stdout").start()
+
+            def lines():
+                # A long tool call emits nothing on stdout for minutes: flush
+                # the pending batch on idle so its events stay live and survive
+                # a hard kill instead of waiting for the child to exit.
+                while True:
+                    try:
+                        item = line_queue.get(timeout=0.5)
+                    except queue.Empty:
+                        if batch:
+                            _flush_events(conn, run_id, batch)
+                            batch.clear()
+                        continue
+                    if item is None:
+                        return
+                    yield item
+
+            for line in lines():
+                transcript.write(line)
+                transcript.flush()
+                run_log.stdout(line)
+                event = _parse_line(line)
+                if event.get("type") == "result":
+                    result_seen = True
+                drain_delivered()
+                drain_guard_events()
+                moment = time.monotonic()
+                if moment - last_restart_watch >= 1.0:
+                    # Job-mode stdin is closed after the prompt, so the restart
+                    # notice is trace evidence; the prompt notice and the bounded
+                    # supervisor grace cover what this run can actually receive.
+                    last_restart_watch = moment
+                    try:
+                        _notified, _intent, notice = _observe_restart(
+                            conn,
+                            settings,
+                            message,
+                            run_id,
+                            session_id=None,
+                            result_path=result_path,
+                            out_dir=result_path.parent,
+                            fallback_text=last_text,
+                            deliver=delivery_label,
+                            notice_dir=notice_dir,
+                        )
+                    except Exception as exc:
+                        notice = None
+                        print(f"restart watch error: {exc}", file=sys.stderr)
+                    if notice is not None:
+                        seq += 1
+                        run_trace.record(notice, seq)
+                        batch.append((seq, notice))
+                seq += 1
+                event_seq = seq
+                guard_denial = None
+                guard_routes: list[dict] = []
+                guard_rewrites: list[dict] = []
+                guard_approvals: list[dict] = []
+                if event.get("type") == "tool.execution_start":
+                    guard_denial = _tool_pre_guard(
+                        hook_runner,
+                        event,
+                        tool_names,
+                        agent,
+                        cwd=str(cwd),
+                        db_path=settings.db_path,
+                        run_id=run_id,
                         result_path=result_path,
-                        out_dir=result_path.parent,
-                        fallback_text=last_text,
-                        deliver=delivery_label,
+                        routed_out=guard_routes,
+                        rewritten_out=guard_rewrites,
+                        approved_out=guard_approvals,
                         notice_dir=notice_dir,
                     )
-                except Exception as exc:
-                    notice = None
-                    print(f"restart watch error: {exc}", file=sys.stderr)
-                if notice is not None:
+                context_budget.remember_tool(
+                    event, tool_names, tool_args, tool_verbs, tool_commands,
+                    tool_paths, tool_arg_values,
+                )
+                audit = context_budget.truncate_tool_event(
+                    event, budget, tool_names, tool_args, tool_verbs, tool_commands,
+                    tool_paths, tool_arg_values,
+                )
+                if audit is not None:
                     seq += 1
-                    run_trace.record(notice, seq)
-                    batch.append((seq, notice))
-            seq += 1
-            event_seq = seq
-            guard_denial = None
-            guard_routes: list[dict] = []
-            guard_rewrites: list[dict] = []
-            guard_approvals: list[dict] = []
-            if event.get("type") == "tool.execution_start":
-                guard_denial = _tool_pre_guard(
-                    hook_runner,
-                    event,
-                    tool_names,
-                    agent,
-                    cwd=str(cwd),
-                    db_path=settings.db_path,
-                    run_id=run_id,
-                    result_path=result_path,
-                    routed_out=guard_routes,
-                    rewritten_out=guard_rewrites,
-                    approved_out=guard_approvals,
-                    notice_dir=notice_dir,
-                )
-            context_budget.remember_tool(
-                event, tool_names, tool_args, tool_verbs, tool_commands, tool_paths
-            )
-            audit = context_budget.truncate_tool_event(
-                event, budget, tool_names, tool_args, tool_verbs, tool_commands,
-                tool_paths,
-            )
-            if audit is not None:
-                seq += 1
-                run_trace.record(audit, seq)
-                batch.append((seq, audit))
-            run_trace.record(event, event_seq)
-            turn_action = turn_budget.observe(event)
-            if turn_action == "warn":
-                seq += 1
-                wrap_text = turn_budget.wrap_up_text()
-                if notice_dir is not None:
-                    _queue_steer(
-                        settings.db_path,
-                        run_id,
+                    run_trace.record(audit, seq)
+                    batch.append((seq, audit))
+                run_trace.record(event, event_seq)
+                turn_action = turn_budget.observe(event)
+                if turn_action == "warn":
+                    seq += 1
+                    wrap_text = turn_budget.wrap_up_text()
+                    if notice_dir is not None:
+                        _queue_steer(
+                            settings.db_path,
+                            run_id,
+                            wrap_text,
+                            actor="turn_budget",
+                            notice_dir=notice_dir,
+                        )
+                    wrap = _notice_event(
+                        "turn_budget",
                         wrap_text,
-                        actor="turn_budget",
-                        notice_dir=notice_dir,
+                        {"turns": turn_budget.count, "limit": turn_budget.limit},
+                        delivery=delivery_label,
                     )
-                wrap = _notice_event(
-                    "turn_budget",
-                    wrap_text,
-                    {"turns": turn_budget.count, "limit": turn_budget.limit},
-                    delivery=delivery_label,
-                )
-                run_trace.record(wrap, seq)
-                batch.append((seq, wrap))
-            elif turn_action == "stop":
-                state["turn_budget"] = True
-                state["turn_budget_detail"] = turn_budget.detail()
-                batch.append((event_seq, event))
-                _checkpoint_result(
-                    result_path,
-                    cause="turn_budget",
-                    summary=last_text,
-                    stop_cause=stop_policy.TURN_BUDGET,
-                    turns=turn_budget.count,
-                )
-                record_stop_closure()
-                _terminate_after_stop(proc, kill_grace)
-                break
-            live_usage["tokens"] = max(
-                live_usage["tokens"], task_budget.event_usage_tokens(event)
-            )
-            if event.get("type") == "tool.execution_start":
-                if task_budget_guard.observe(
-                    event, extra_tokens=current_live_tokens()
-                ) == "stop":
-                    state["task_budget"] = True
-                    detail = task_budget_guard.detail(
-                        extra_tokens=current_live_tokens()
-                    )
-                    state["task_budget_detail"] = detail
+                    run_trace.record(wrap, seq)
+                    batch.append((seq, wrap))
+                elif turn_action == "stop":
+                    state["turn_budget"] = True
+                    state["turn_budget_detail"] = turn_budget.detail()
+                    batch.append((event_seq, event))
                     _checkpoint_result(
                         result_path,
-                        cause="task_budget",
+                        cause="turn_budget",
                         summary=last_text,
-                        stop_cause=stop_policy.TASK_BUDGET,
-                        task_budget=detail,
+                        stop_cause=stop_policy.TURN_BUDGET,
+                        turns=turn_budget.count,
+                    )
+                    record_stop_closure()
+                    _terminate_after_stop(proc, kill_grace)
+                    break
+                live_usage["tokens"] = max(
+                    live_usage["tokens"], task_budget.event_usage_tokens(event)
+                )
+                if event.get("type") == "tool.execution_start":
+                    if task_budget_guard.observe(
+                        event, extra_tokens=current_live_tokens()
+                    ) == "stop":
+                        state["task_budget"] = True
+                        detail = task_budget_guard.detail(
+                            extra_tokens=current_live_tokens()
+                        )
+                        state["task_budget_detail"] = detail
+                        _checkpoint_result(
+                            result_path,
+                            cause="task_budget",
+                            summary=last_text,
+                            stop_cause=stop_policy.TASK_BUDGET,
+                            task_budget=detail,
+                        )
+                        terminate_process(proc.pid)
+                        break
+                    if hook_runner.post_edit_lint is not None:
+                        hooks_store.remember_edit_target(event, tool_names, edit_pending)
+                    wip.observe_start(event, tool_names)
+                    read_nudge.observe_start(event, tool_names, read_pending)
+                    if skill_loads is not None:
+                        skill_loads.observe_start(event, tool_names)
+                        for trigger in skill_loads.observe_trigger(event, tool_names):
+                            run_trace.record_skill_trigger(trigger)
+                            trigger_event = _skill_trigger_event(
+                                trigger,
+                                db_path=settings.db_path,
+                                run_id=run_id,
+                                delivery=delivery_label,
+                                notice_dir=notice_dir,
+                            )
+                            seq += 1
+                            batch.append((seq, trigger_event))
+                    for rewrite in guard_rewrites:
+                        seq += 1
+                        rewritten_event = _guard_rewritten_event(rewrite)
+                        run_trace.record(rewritten_event, seq)
+                        batch.append((seq, rewritten_event))
+                    for route in guard_routes:
+                        seq += 1
+                        routed_event = _guard_routed_event(route)
+                        run_trace.record(routed_event, seq)
+                        batch.append((seq, routed_event))
+                    for approved in guard_approvals:
+                        seq += 1
+                        approved_event = _guard_approved_event(approved)
+                        run_trace.record(approved_event, seq)
+                        batch.append((seq, approved_event))
+                    if guard_denial is not None:
+                        seq += 1
+                        denied = _tool_denied_event(guard_denial)
+                        run_trace.record(denied, seq)
+                        batch.append((seq, denied))
+                    start_data = (
+                        event.get("data") if isinstance(event.get("data"), dict) else {}
+                    )
+                    start_call_id = str(
+                        start_data.get("toolCallId")
+                        or start_data.get("tool_call_id")
+                        or ""
+                    )
+                    if start_call_id:
+                        started_tool_calls.add(start_call_id)
+                        for record in pending_guard_events.pop(start_call_id, []):
+                            emit_guard_record(record)
+                if event.get("type") == "tool.execution_complete":
+                    # Fires once per completed tool call and must never break the run.
+                    if not bwrap_recovered:
+                        missing = bwrap_chdir_path(
+                            json.dumps(event.get("data") or {}, ensure_ascii=False)
+                        )
+                        if missing:
+                            bwrap_recovered = True
+                            action = "recreated"
+                            try:
+                                Path(missing).mkdir(parents=True, exist_ok=True)
+                            except OSError as exc:
+                                action = f"failed: {exc}"
+                            db.audit(
+                                conn,
+                                "supervisor",
+                                "run.workdir_missing",
+                                run_id,
+                                {
+                                    "action": action,
+                                    "path": missing,
+                                    "phase": "tool_failure",
+                                    "message_id": message["id"],
+                                },
+                            )
+                    post_results = hook_runner.fire(
+                        "tool.post", _tool_post_payload(event, tool_names, agent)
+                    )
+                    _record_memory_search_trace(
+                        org, settings, agent, message, event, tool_names
+                    )
+                    context_event = _tool_post_context_event(
+                        hook_runner,
+                        post_results,
+                        event,
+                        tool_names,
+                        db_path=settings.db_path,
+                        run_id=run_id,
+                        delivery=delivery_label,
+                        notice_dir=notice_dir,
+                    )
+                    if context_event is not None:
+                        _record_tool_post_context(run_trace, context_event)
+                        seq += 1
+                        batch.append((seq, context_event))
+                    if hook_runner.wants("tool.fail"):
+                        failure = hooks_store.tool_fail_payload(
+                            event, tool_names, agent, tool_attempts
+                        )
+                        if failure is not None:
+                            fail_results = hook_runner.fire(
+                                "tool.fail",
+                                {**failure, "run_id": run_id, "message_id": message["id"],
+                                 "project": dict(message).get("project")},
+                            )
+                            fail_context_event = _tool_fail_context_event(
+                                hook_runner,
+                                fail_results,
+                                event,
+                                tool_names,
+                                db_path=settings.db_path,
+                                run_id=run_id,
+                                delivery=delivery_label,
+                                notice_dir=notice_dir,
+                            )
+                            if fail_context_event is not None:
+                                _record_tool_fail_context(run_trace, fail_context_event)
+                                seq += 1
+                                batch.append((seq, fail_context_event))
+                    lint_event = _post_edit_feedback(
+                        hook_runner,
+                        event,
+                        tool_names,
+                        agent,
+                        edit_pending,
+                        cwd=str(cwd),
+                        db_path=settings.db_path,
+                        run_id=run_id,
+                        notice_dir=notice_dir,
+                        delivery=delivery_label,
+                    )
+                    if lint_event is not None:
+                        seq += 1
+                        run_trace.record(lint_event, seq)
+                        batch.append((seq, lint_event))
+                    nudge_event = _read_nudge_event(
+                        read_nudge,
+                        event,
+                        tool_names,
+                        read_pending,
+                        db_path=settings.db_path,
+                        run_id=run_id,
+                        notice_dir=notice_dir,
+                        delivery=delivery_label,
+                    )
+                    if nudge_event is not None:
+                        seq += 1
+                        run_trace.record(nudge_event, seq)
+                        batch.append((seq, nudge_event))
+                    verify_nudge_event = _verify_nudge_event(
+                        verify_nudge,
+                        event,
+                        db_path=settings.db_path,
+                        run_id=run_id,
+                        notice_dir=notice_dir,
+                        delivery=delivery_label,
+                    )
+                    if verify_nudge_event is not None:
+                        seq += 1
+                        run_trace.record(verify_nudge_event, seq)
+                        batch.append((seq, verify_nudge_event))
+                    wip.observe_complete(event, tool_names)
+                    if skill_loads is not None:
+                        outcome = skill_loads.observe_complete(event, tool_names)
+                        if outcome is not None:
+                            run_trace.record_skill(outcome["load"])
+                            warning = outcome.get("warning")
+                            if warning is not None:
+                                seq += 1
+                                warning_event = {
+                                    "type": "session.warning",
+                                    "data": {
+                                        "message": prompt_blocks.skill_body_warning_text(warning),
+                                        "skill_body": warning,
+                                    },
+                                }
+                                run_trace.record(warning_event, seq)
+                                batch.append((seq, warning_event))
+                            deprecation = outcome.get("deprecation")
+                            if deprecation is not None:
+                                seq += 1
+                                deprecation_event = {
+                                    "type": "session.warning",
+                                    "data": {
+                                        "message": prompt_blocks.skill_deprecation_warning_text(deprecation),
+                                        "skill_deprecation": deprecation,
+                                    },
+                                }
+                                run_trace.record(deprecation_event, seq)
+                                batch.append((seq, deprecation_event))
+                        for failure in skill_loads.drain_failures():
+                            seq += 1
+                            failure_data = {
+                                "skill": failure.get("skill"),
+                                "reason": failure.get("reason"),
+                                "message": prompt_blocks.skill_load_fail_text(failure),
+                            }
+                            if failure.get("detail"):
+                                failure_data["detail"] = failure["detail"]
+                            if failure.get("call_id"):
+                                failure_data["call_id"] = failure["call_id"]
+                            failure_event = {
+                                "type": "session.skill_load_fail",
+                                "data": failure_data,
+                            }
+                            run_trace.record(failure_event, seq)
+                            batch.append((seq, failure_event))
+                            hook_runner.fire(
+                                "session.skill_load_fail",
+                                {
+                                    **failure_data,
+                                    "run_id": run_id,
+                                    "message_id": message["id"],
+                                    "project": dict(message).get("project"),
+                                },
+                            )
+                    # SI-070: a kill between tool calls must still leave a result.
+                    _checkpoint_result(result_path, cause="incomplete_run", summary=last_text)
+                if not db.is_ephemeral_event(event):
+                    meaningful += 1
+                if result_gate is not None and event.get("type") == "result":
+                    result_gate.hold(event)
+                else:
+                    batch.append((event_seq, event))
+                if len(batch) >= 20:
+                    _flush_events(conn, run_id, batch)
+                    batch.clear()
+                if event.get("type") == "assistant.message_delta":
+                    data = event.get("data")
+                    if isinstance(data, dict):
+                        delta = data.get("deltaContent")
+                        if isinstance(delta, str):
+                            tail.delta(delta)
+                elif event.get("type") in ("assistant.turn_start", "tool.execution_start"):
+                    # A tool call or a new turn ends the message being streamed.
+                    tail.reset()
+                if event.get("type") == "assistant.message":
+                    data = event.get("data")
+                    content = data.get("content") if isinstance(data, dict) else None
+                    # Some CLI builds send ``assistant.message`` with empty content
+                    # and stream the text only as deltas; fall back to those.
+                    text = tail.commit(content if isinstance(content, str) else None)
+                    if text:
+                        last_text = text
+                        _note_checkpoint_text(run_id, text)
+                    if on_handoff is not None and not handoff_seen:
+                        partial = _read_handoff(result_path)
+                        if partial is not None and on_handoff(partial):
+                            handoff_seen = True
+                loop_hit = guard.observe_hit(event)
+                if loop_hit is not None and not state["loop"]:
+                    state["loop_guard"] = loop_hit.payload()
+                    if loop_hit.action == "warn":
+                        # SI-072: one corrective notice before any kill. Job-mode
+                        # stdin is closed after the prompt: queue it for the CLI
+                        # postToolUse hook when in-band notices are enabled, else
+                        # it stays trace-only and the rule is stated up front in
+                        # the prompt's # Limits block.
+                        seq += 1
+                        notice = _loop_notice(loop_hit)
+                        if notice_dir is not None:
+                            _queue_loop_notice(
+                                settings.db_path,
+                                run_id,
+                                notice,
+                                notice_dir=notice_dir,
+                            )
+                        warning = _notice_event(
+                            "loop_guard",
+                            notice,
+                            loop_hit.payload(),
+                            delivery=delivery_label,
+                        )
+                        run_trace.record(warning, seq)
+                        batch.append((seq, warning))
+                        continue
+                    state["loop"] = loop_hit.message
+                    _write_json_atomic(result_path.parent / "loop-guard.json", loop_hit.payload())
+                    _checkpoint_result(
+                        result_path,
+                        cause="loop_guard",
+                        summary=last_text,
+                        stop_cause=stop_policy.LOOP_GUARD,
+                        loop_guard=loop_hit.payload(),
                     )
                     terminate_process(proc.pid)
                     break
-                if hook_runner.post_edit_lint is not None:
-                    hooks_store.remember_edit_target(event, tool_names, edit_pending)
-                wip.observe_start(event, tool_names)
-                read_nudge.observe_start(event, tool_names, read_pending)
-                if skill_loads is not None:
-                    skill_loads.observe_start(event, tool_names)
-                    for trigger in skill_loads.observe_trigger(event, tool_names):
-                        run_trace.record_skill_trigger(trigger)
-                        trigger_event = _skill_trigger_event(
-                            trigger,
-                            db_path=settings.db_path,
-                            run_id=run_id,
-                            delivery=delivery_label,
-                            notice_dir=notice_dir,
-                        )
-                        seq += 1
-                        batch.append((seq, trigger_event))
-                for rewrite in guard_rewrites:
-                    seq += 1
-                    rewritten_event = _guard_rewritten_event(rewrite)
-                    run_trace.record(rewritten_event, seq)
-                    batch.append((seq, rewritten_event))
-                for route in guard_routes:
-                    seq += 1
-                    routed_event = _guard_routed_event(route)
-                    run_trace.record(routed_event, seq)
-                    batch.append((seq, routed_event))
-                for approved in guard_approvals:
-                    seq += 1
-                    approved_event = _guard_approved_event(approved)
-                    run_trace.record(approved_event, seq)
-                    batch.append((seq, approved_event))
-                if guard_denial is not None:
-                    seq += 1
-                    denied = _tool_denied_event(guard_denial)
-                    run_trace.record(denied, seq)
-                    batch.append((seq, denied))
-            if event.get("type") == "tool.execution_complete":
-                # Fires once per completed tool call and must never break the run.
-                if not bwrap_recovered:
-                    missing = bwrap_chdir_path(
-                        json.dumps(event.get("data") or {}, ensure_ascii=False)
-                    )
-                    if missing:
-                        bwrap_recovered = True
-                        action = "recreated"
-                        try:
-                            Path(missing).mkdir(parents=True, exist_ok=True)
-                        except OSError as exc:
-                            action = f"failed: {exc}"
-                        db.audit(
-                            conn,
-                            "supervisor",
-                            "run.workdir_missing",
-                            run_id,
-                            {
-                                "action": action,
-                                "path": missing,
-                                "phase": "tool_failure",
-                                "message_id": message["id"],
-                            },
-                        )
-                post_results = hook_runner.fire(
-                    "tool.post", _tool_post_payload(event, tool_names, agent)
+                if event_limit and meaningful > event_limit and not state["overflow"]:
+                    state["overflow"] = True
+                    terminate_process(proc.pid)
+                    break
+            drain_delivered()
+            drain_guard_events()
+            for records in list(pending_guard_events.values()):
+                for record in records:
+                    emit_guard_record(record)
+            pending_guard_events.clear()
+            _flush_events(conn, run_id, batch)
+            batch.clear()
+            # A kill mid-message leaves no ``assistant.message`` terminator: keep
+            # the pending deltas, the last words describe the run.
+            last_text = tail.commit() or last_text
+            exit_code = proc.wait()
+            child_reaped = True
+            stderr_reader.join(timeout=5)
+            stderr_tail = run_log.stderr_tail()
+            discard_share_on_success(usage_path.parent / SHARE_FILENAME, exit_code)
+            if state["overflow"]:
+                error = f"event cap exceeded ({meaningful} events, limit {event_limit})"
+            elif state["turn_budget"]:
+                error = f"turn budget reached ({turn_budget.count} turns, limit {turn_budget.limit})"
+            elif state["task_budget"]:
+                detail = state["task_budget_detail"] or {}
+                error = (
+                    f"task budget reached ({detail.get('spent', 0)} tokens, "
+                    f"limit {detail.get('limit', 0)})"
                 )
-                _record_memory_search_trace(
-                    org, settings, agent, message, event, tool_names
-                )
-                context_event = _tool_post_context_event(
-                    hook_runner,
-                    post_results,
-                    event,
-                    tool_names,
-                    db_path=settings.db_path,
-                    run_id=run_id,
-                    delivery=delivery_label,
-                    notice_dir=notice_dir,
-                )
-                if context_event is not None:
-                    _record_tool_post_context(run_trace, context_event)
-                    seq += 1
-                    batch.append((seq, context_event))
-                if hook_runner.wants("tool.fail"):
-                    failure = hooks_store.tool_fail_payload(
-                        event, tool_names, agent, tool_attempts
-                    )
-                    if failure is not None:
-                        fail_results = hook_runner.fire(
-                            "tool.fail",
-                            {**failure, "run_id": run_id, "message_id": message["id"],
-                             "project": dict(message).get("project")},
-                        )
-                        fail_context_event = _tool_fail_context_event(
-                            hook_runner,
-                            fail_results,
-                            event,
-                            tool_names,
-                            db_path=settings.db_path,
-                            run_id=run_id,
-                            delivery=delivery_label,
-                            notice_dir=notice_dir,
-                        )
-                        if fail_context_event is not None:
-                            _record_tool_fail_context(run_trace, fail_context_event)
-                            seq += 1
-                            batch.append((seq, fail_context_event))
-                lint_event = _post_edit_feedback(
-                    hook_runner,
-                    event,
-                    tool_names,
-                    agent,
-                    edit_pending,
-                    cwd=str(cwd),
-                    db_path=settings.db_path,
-                    run_id=run_id,
-                    notice_dir=notice_dir,
-                    delivery=delivery_label,
-                )
-                if lint_event is not None:
-                    seq += 1
-                    run_trace.record(lint_event, seq)
-                    batch.append((seq, lint_event))
-                nudge_event = _read_nudge_event(
-                    read_nudge,
-                    event,
-                    tool_names,
-                    read_pending,
-                    db_path=settings.db_path,
-                    run_id=run_id,
-                    notice_dir=notice_dir,
-                    delivery=delivery_label,
-                )
-                if nudge_event is not None:
-                    seq += 1
-                    run_trace.record(nudge_event, seq)
-                    batch.append((seq, nudge_event))
-                wip.observe_complete(event, tool_names)
-                if skill_loads is not None:
-                    outcome = skill_loads.observe_complete(event, tool_names)
-                    if outcome is not None:
-                        run_trace.record_skill(outcome["load"])
-                        warning = outcome.get("warning")
-                        if warning is not None:
-                            seq += 1
-                            warning_event = {
-                                "type": "session.warning",
-                                "data": {
-                                    "message": prompts_store.skill_body_warning_text(warning),
-                                    "skill_body": warning,
-                                },
-                            }
-                            run_trace.record(warning_event, seq)
-                            batch.append((seq, warning_event))
-                        deprecation = outcome.get("deprecation")
-                        if deprecation is not None:
-                            seq += 1
-                            deprecation_event = {
-                                "type": "session.warning",
-                                "data": {
-                                    "message": prompts_store.skill_deprecation_warning_text(deprecation),
-                                    "skill_deprecation": deprecation,
-                                },
-                            }
-                            run_trace.record(deprecation_event, seq)
-                            batch.append((seq, deprecation_event))
-                    for failure in skill_loads.drain_failures():
-                        seq += 1
-                        failure_data = {
-                            "skill": failure.get("skill"),
-                            "reason": failure.get("reason"),
-                            "message": prompts_store.skill_load_fail_text(failure),
-                        }
-                        if failure.get("detail"):
-                            failure_data["detail"] = failure["detail"]
-                        if failure.get("call_id"):
-                            failure_data["call_id"] = failure["call_id"]
-                        failure_event = {
-                            "type": "session.skill_load_fail",
-                            "data": failure_data,
-                        }
-                        run_trace.record(failure_event, seq)
-                        batch.append((seq, failure_event))
-                        hook_runner.fire(
-                            "session.skill_load_fail",
-                            {
-                                **failure_data,
-                                "run_id": run_id,
-                                "message_id": message["id"],
-                                "project": dict(message).get("project"),
-                            },
-                        )
-                # SI-070: a kill between tool calls must still leave a result.
-                _checkpoint_result(result_path, cause="incomplete_run", summary=last_text)
-            if not db.is_ephemeral_event(event):
-                meaningful += 1
-            batch.append((event_seq, event))
-            if len(batch) >= 20:
-                _flush_events(conn, run_id, batch)
-                batch.clear()
-            if event.get("type") == "assistant.message_delta":
-                data = event.get("data")
-                if isinstance(data, dict):
-                    delta = data.get("deltaContent")
-                    if isinstance(delta, str):
-                        tail.delta(delta)
-            elif event.get("type") in ("assistant.turn_start", "tool.execution_start"):
-                # A tool call or a new turn ends the message being streamed.
-                tail.reset()
-            if event.get("type") == "assistant.message":
-                data = event.get("data")
-                content = data.get("content") if isinstance(data, dict) else None
-                # Some CLI builds send ``assistant.message`` with empty content
-                # and stream the text only as deltas; fall back to those.
-                text = tail.commit(content if isinstance(content, str) else None)
-                if text:
-                    last_text = text
-                    _note_checkpoint_text(run_id, text)
-                if on_handoff is not None and not handoff_seen:
-                    partial = _read_handoff(result_path)
-                    if partial is not None and on_handoff(partial):
-                        handoff_seen = True
-            loop_hit = guard.observe_hit(event)
-            if loop_hit is not None and not state["loop"]:
-                state["loop_guard"] = loop_hit.payload()
-                if loop_hit.action == "warn":
-                    # SI-072: one corrective notice before any kill. Job-mode
-                    # stdin is closed after the prompt: queue it for the CLI
-                    # postToolUse hook when in-band notices are enabled, else
-                    # it stays trace-only and the rule is stated up front in
-                    # the prompt's # Limits block.
-                    seq += 1
-                    notice = _loop_notice(loop_hit)
-                    if notice_dir is not None:
-                        _queue_loop_notice(
-                            settings.db_path,
-                            run_id,
-                            notice,
-                            notice_dir=notice_dir,
-                        )
-                    warning = _notice_event(
-                        "loop_guard",
-                        notice,
-                        loop_hit.payload(),
-                        delivery=delivery_label,
-                    )
-                    run_trace.record(warning, seq)
-                    batch.append((seq, warning))
-                    continue
-                state["loop"] = loop_hit.message
-                _write_json_atomic(result_path.parent / "loop-guard.json", loop_hit.payload())
-                _checkpoint_result(
-                    result_path,
-                    cause="loop_guard",
-                    summary=last_text,
-                    stop_cause=stop_policy.LOOP_GUARD,
-                    loop_guard=loop_hit.payload(),
-                )
-                terminate_process(proc.pid)
-                break
-            if event_limit and meaningful > event_limit and not state["overflow"]:
-                state["overflow"] = True
-                terminate_process(proc.pid)
-                break
-        drain_delivered()
-        _flush_events(conn, run_id, batch)
-        # A kill mid-message leaves no ``assistant.message`` terminator: keep
-        # the pending deltas, the last words describe the run.
-        last_text = tail.commit() or last_text
-        exit_code = proc.wait()
-        stderr_reader.join(timeout=5)
-        stderr_tail = run_log.stderr_tail()
-        discard_share_on_success(usage_path.parent / SHARE_FILENAME, exit_code)
-        stop.set()
-        watcher.join(timeout=15)
-        if state["overflow"]:
-            error = f"event cap exceeded ({meaningful} events, limit {event_limit})"
-        elif state["turn_budget"]:
-            error = f"turn budget reached ({turn_budget.count} turns, limit {turn_budget.limit})"
-        elif state["task_budget"]:
-            detail = state["task_budget_detail"] or {}
-            error = (
-                f"task budget reached ({detail.get('spent', 0)} tokens, "
-                f"limit {detail.get('limit', 0)})"
-            )
-        elif state["loop"]:
-            error = state["loop"]
-            if exit_code in (0, None):
-                exit_code = 1
+            elif state["loop"]:
+                error = state["loop"]
+                if exit_code in (0, None):
+                    exit_code = 1
+            if not result_seen:
+                # The CLI can exit (or be killed) without writing its closing
+                # result event. Persist one so the transcript ends with the
+                # terminal exit code instead of a mid-work tail.
+                seq += 1
+                result_event = {
+                    "type": "result",
+                    "timestamp": db.iso(),
+                    "exitCode": exit_code,
+                    "synthetic": True,
+                }
+                run_trace.record(result_event, seq)
+                try:
+                    transcript.write(json.dumps(result_event, ensure_ascii=False) + "\n")
+                    transcript.flush()
+                except (OSError, ValueError):
+                    pass
+                if result_gate is not None:
+                    result_gate.hold(result_event)
+                else:
+                    batch.append((seq, result_event))
+                    _flush_events(conn, run_id, batch)
+                    batch.clear()
+        finally:
+            if batch:
+                try:
+                    _flush_events(conn, run_id, batch)
+                    batch.clear()
+                except Exception:
+                    pass
+            stop.set()
+            watcher.join(timeout=15)
+            if not child_reaped:
+                try:
+                    _ensure_child_stopped(proc, kill_grace)
+                except Exception:
+                    pass
+            stderr_reader.join(timeout=5)
 
     turn_budget_detail = None
     if state["turn_budget"]:
@@ -6116,6 +6879,7 @@ def _execute_codex(
     hook_runner: hooks_store.HookRunner,
     on_start=None,
     org: Org | None = None,
+    result_gate: ResultEventGate | None = None,
 ) -> ExecResult:
     """Run one pilot attempt through ``codex exec --json`` on OpenScale.
 
@@ -6149,7 +6913,7 @@ def _execute_codex(
     tool_args: dict[str, str] = {}
     last_text = {"text": ""}
     batch: list[tuple[int, dict]] = []
-    seq = 0
+    seq = db.next_event_seq(conn, run_id) - 1
     last_restart_watch = [0.0]
 
     with RunLog(
@@ -6210,7 +6974,10 @@ def _execute_codex(
                     )
             events.append(event)
             run_trace.record(event, event_seq)
-            batch.append((event_seq, event))
+            if result_gate is not None and kind == "result":
+                result_gate.hold(event)
+            else:
+                batch.append((event_seq, event))
             if kind == "session.start" and data.get("sessionId"):
                 try:
                     conn.execute(
@@ -6292,9 +7059,15 @@ def _execute_codex(
                 _flush_events(conn, run_id, batch)
                 batch.clear()
 
+        def codex_started(proc) -> None:
+            _record_worker_pid(conn, run_id, proc.pid)
+            if on_start is not None:
+                on_start(proc)
+
         session = codex_runner.CodexSession(
             argv, cwd=cwd, env=child, timeout=timeout,
             on_line=on_line, on_event=on_event,
+            on_start=codex_started,
         )
         try:
             session.run(prompt)
@@ -6304,6 +7077,7 @@ def _execute_codex(
                 error=str(exc), spawn_failed=True,
             )
         _flush_events(conn, run_id, batch)
+        batch.clear()
 
     usage_payload = codex_runner.usage_payload(session, provider["model"])
     try:
@@ -6321,6 +7095,19 @@ def _execute_codex(
         error = f"codex exited with code {session.exit_code}"
         if session.stderr_tail:
             error += f": {session.stderr_tail[-500:]}"
+    if not any(str(item.get("type")) == "result" for item in events):
+        seq += 1
+        result_event = {
+            "type": "result",
+            "timestamp": db.iso(),
+            "exitCode": session.exit_code,
+            "synthetic": True,
+        }
+        run_trace.record(result_event, seq)
+        if result_gate is not None:
+            result_gate.hold(result_event)
+        else:
+            _flush_events(conn, run_id, [(seq, result_event)])
     return ExecResult(
         exit_code=session.exit_code,
         last_text=session.last_text or last_text["text"],
@@ -6365,8 +7152,11 @@ def _execute_acp(
     org: Org | None = None,
     task_budget_guard: task_budget.TaskBudget | None = None,
     preloaded_skills: list[dict] | None = None,
+    result_gate: ResultEventGate | None = None,
 ) -> ExecResult:
-    sink = acp.EventSink(settings.db_path, run_id, transcript_path)
+    sink = acp.EventSink(
+        settings.db_path, run_id, transcript_path, result_gate=result_gate
+    )
     run_trace = trace_store.RunTrace(settings.runtime_dir, run_id, message["id"])
     run_trace.record_run(
         model=effective_model(settings, agent),
@@ -6379,13 +7169,14 @@ def _execute_acp(
     trace_seq = {"n": 0}
     text_tracker = _AssistantText()
     active = {"open": True}
+    result_seen = {"v": False}
     event_count = {"n": 0}
     overflow = {"hit": False}
     loop = {"hit": False, "error": None, "guard": None}
     handoff = {"seen": False}
     turn_budget_state = {"hit": False, "detail": None}
     task_budget_state = {"hit": False, "detail": None}
-    turn_budget = stop_policy.TurnBudget(stop_policy.turn_budget_for(settings))
+    turn_budget = _turn_budget_for_run(conn, settings, message, run_id)
     if task_budget_guard is None:
         task_budget_guard = task_budget.TaskBudget(0)
     event_limit = settings.max_events
@@ -6404,17 +7195,22 @@ def _execute_acp(
     )
     tool_names: dict[str, str] = {}
     tool_args: dict[str, str] = {}
+    tool_arg_values: dict[str, object] = {}
     tool_verbs: dict[str, str] = {}
     tool_commands: dict[str, str] = {}
     tool_paths: dict[str, str] = {}
     edit_pending: dict[str, dict] = {}
     read_pending: dict[str, bool] = {}
     read_nudge = read_nudge_store.ReadNudge()
+    verify_nudge = verify_nudge_store.VerifyNudge(
+        result_path,
+        enabled=_verify_nudge_enabled(org, message, cwd),
+    )
     tool_attempts: dict[str, int] = {}
-    skill_loads = prompts_store.SkillBodyLoads(
+    skill_loads = prompt_blocks.SkillBodyLoads(
         profile_dir,
         settings.home,
-        prompts_store._skill_body_limit(org),
+        prompt_blocks._skill_body_limit(org),
         linked_skills=getattr(agent, "skills", None),
         cwd=cwd,
         preloaded=preloaded_skills,
@@ -6423,6 +7219,8 @@ def _execute_acp(
     def on_event(event: dict) -> None:
         if not active["open"]:  # late event after the run released the process
             return
+        if event.get("type") == "result":
+            result_seen["v"] = True
         if (
             event.get("type") == "tool.execution_start"
             and not task_budget_state["hit"]
@@ -6463,11 +7261,12 @@ def _execute_acp(
                 approved_out=guard_approvals,
             )
         context_budget.remember_tool(
-            event, tool_names, tool_args, tool_verbs, tool_commands, tool_paths
+            event, tool_names, tool_args, tool_verbs, tool_commands,
+            tool_paths, tool_arg_values,
         )
         audit = context_budget.truncate_tool_event(
             event, budget, tool_names, tool_args, tool_verbs, tool_commands,
-            tool_paths,
+            tool_paths, tool_arg_values,
         )
         if audit is not None:
             trace_seq["n"] += 1
@@ -6599,6 +7398,17 @@ def _execute_acp(
                 trace_seq["n"] += 1
                 run_trace.record(nudge_event, trace_seq["n"])
                 sink.push(nudge_event)
+            verify_nudge_event = _verify_nudge_event(
+                verify_nudge,
+                event,
+                db_path=settings.db_path,
+                run_id=run_id,
+                delivery="steer",
+            )
+            if verify_nudge_event is not None:
+                trace_seq["n"] += 1
+                run_trace.record(verify_nudge_event, trace_seq["n"])
+                sink.push(verify_nudge_event)
             wip.observe_complete(event, tool_names)
             outcome = skill_loads.observe_complete(event, tool_names)
             if outcome is not None:
@@ -6608,7 +7418,7 @@ def _execute_acp(
                     warning_event = {
                         "type": "session.warning",
                         "data": {
-                            "message": prompts_store.skill_body_warning_text(warning),
+                            "message": prompt_blocks.skill_body_warning_text(warning),
                             "skill_body": warning,
                         },
                     }
@@ -6620,7 +7430,7 @@ def _execute_acp(
                     deprecation_event = {
                         "type": "session.warning",
                         "data": {
-                            "message": prompts_store.skill_deprecation_warning_text(deprecation),
+                            "message": prompt_blocks.skill_deprecation_warning_text(deprecation),
                             "skill_deprecation": deprecation,
                         },
                     }
@@ -6631,7 +7441,7 @@ def _execute_acp(
                 failure_data = {
                     "skill": failure.get("skill"),
                     "reason": failure.get("reason"),
-                    "message": prompts_store.skill_load_fail_text(failure),
+                    "message": prompt_blocks.skill_load_fail_text(failure),
                 }
                 if failure.get("detail"):
                     failure_data["detail"] = failure["detail"]
@@ -6905,6 +7715,15 @@ def _execute_acp(
     last_text = text_tracker.whole()
     if last_text:
         sink.push({"type": "assistant.message", "data": {"content": last_text[-8000:]}})
+    if not result_seen["v"]:
+        sink.push(
+            {
+                "type": "result",
+                "timestamp": db.iso(),
+                "exitCode": exit_code,
+                "synthetic": True,
+            }
+        )
     sink.close()
 
     turn_budget_detail = None
@@ -7010,6 +7829,10 @@ def run_message(
             on_run_started=start_keeper,
         )
     finally:
+        try:
+            pause.resolve_if_terminal(conn, message["id"])
+        except Exception:
+            pass
         stop.set()
         thread = keeper.get("thread")
         if thread is not None:
@@ -7086,6 +7909,23 @@ def _run_message(
     out_dir = settings.out_dir / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / "result.json"
+    result_gate = ResultEventGate()
+
+    def emit_phase_event(event_type: str, data: dict) -> None:
+        """Record a non-terminal status event while an attempt result is held."""
+        if not result_gate.has_pending():
+            return
+        seq = db.next_event_seq(conn, run_id)
+        event = {"type": event_type, "timestamp": db.iso(), "data": data}
+        _flush_events(conn, run_id, [(seq, event)])
+
+    def release_result_event() -> None:
+        """Emit the single terminal ``result`` event once the outcome is final."""
+        event = result_gate.take()
+        if event is None:
+            return
+        seq = db.next_event_seq(conn, run_id)
+        _flush_events(conn, run_id, [(seq, event)])
     usage_path = out_dir / "usage.json"
     # At the start of a run the outcome is not known yet: leave a parseable
     # checkpoint so even a hard kill cannot leave the directory empty.
@@ -7471,6 +8311,7 @@ def _run_message(
 
     env = run_env(settings, agent, profile_dir, project=project)
     env["AGENTS_RUN_ID"] = run_id
+    env["AGENTS_MESSAGE_ID"] = message["id"]
     if worktree_info is not None:
         env["AGENTS_WORKTREE"] = str(worktree_info.path)
         env["AGENTS_BRANCH"] = worktree_info.branch
@@ -7495,11 +8336,13 @@ def _run_message(
 
     handoff = {"done": False}
     session_persisted = {"done": False}
+    child_proc = {"proc": None}
 
     def on_spawn(proc) -> None:
         # The session id only belongs to the message once a child actually
         # started. Persisting it before the spawn leaves a never-created id that
         # the retry would try to resume.
+        child_proc["proc"] = proc
         if not session_persisted["done"]:
             session_persisted["done"] = True
             inbox.set_session(conn, message["id"], session_id)
@@ -7527,7 +8370,7 @@ def _run_message(
         handoff["done"] = True
         return True
 
-    def execute(
+    def _execute_once(
         prompt_text: str,
         *,
         resume_flag: bool,
@@ -7547,6 +8390,7 @@ def _run_message(
             # keeping the worktree vars this run already exported.
             attempt_env = run_env(settings, run_agent, profile_dir, project=project)
             attempt_env["AGENTS_RUN_ID"] = run_id
+            attempt_env["AGENTS_MESSAGE_ID"] = message["id"]
             if worktree_info is not None:
                 attempt_env["AGENTS_WORKTREE"] = str(worktree_info.path)
                 attempt_env["AGENTS_BRANCH"] = worktree_info.branch
@@ -7575,6 +8419,7 @@ def _run_message(
                 hook_runner=hook_runner,
                 on_start=on_spawn if resume_flag == resume else None,
                 org=org,
+                result_gate=result_gate,
             )
         if runner_mode == "acp":
             return _execute_acp(
@@ -7610,6 +8455,7 @@ def _run_message(
                 org=org,
                 task_budget_guard=task_budget_guard,
                 preloaded_skills=preloaded_skills,
+                result_gate=result_gate,
             )
         attempt_argv = argv
         if exec_agent is not None or resume_flag != resume:
@@ -7655,6 +8501,7 @@ def _run_message(
             task_budget_guard=task_budget_guard,
             preloaded_skills=preloaded_skills,
             notice_dir=notice_dir,
+            result_gate=result_gate,
         )
         if runner_router.fresh_after_missing_session(
             resume=resume_flag,
@@ -7713,8 +8560,38 @@ def _run_message(
                 task_budget_guard=task_budget_guard,
                 preloaded_skills=preloaded_skills,
                 notice_dir=notice_dir,
+                result_gate=result_gate,
             )
         return result
+
+    pause_watch_used = {"started": False}
+
+    def execute(prompt_text: str, **kwargs) -> ExecResult:
+        if pause_watch_used["started"]:
+            # Only the main turn is interrupted by pause; repair/verify/feedback
+            # turns are short and finish normally if a pause arrives during them.
+            return _execute_once(prompt_text, **kwargs)
+        pause_watch_used["started"] = True
+        pause_stop = threading.Event()
+        pause_thread = threading.Thread(
+            target=_pause_watch_loop,
+            args=(
+                settings,
+                run_id,
+                message["id"],
+                child_proc,
+                pause_stop,
+                PAUSE_KILL_GRACE_SECONDS,
+            ),
+            daemon=True,
+            name=f"pause-watch-{run_id}",
+        )
+        pause_thread.start()
+        try:
+            return _execute_once(prompt_text, **kwargs)
+        finally:
+            pause_stop.set()
+            pause_thread.join(timeout=1.0)
 
     execution = execute(
         prompt,
@@ -7727,6 +8604,23 @@ def _run_message(
         attempt_timeout=timeout,
     )
 
+    parked = _suspend_for_pause(
+        conn,
+        settings,
+        message,
+        agent,
+        run_id,
+        execution,
+        result_path=result_path,
+        out_dir=out_dir,
+        transcript_path=transcript_path,
+        hook_runner=hook_runner,
+        release_result=release_result_event,
+    )
+    if parked is not None:
+        _unregister_checkpoint(run_id)
+        return parked
+
     suspended = _suspend_for_restart(
         conn,
         settings,
@@ -7738,6 +8632,7 @@ def _run_message(
         out_dir=out_dir,
         transcript_path=transcript_path,
         hook_runner=hook_runner,
+        release_result=release_result_event,
     )
     if suspended is not None:
         _unregister_checkpoint(run_id)
@@ -7780,6 +8675,7 @@ def _run_message(
             result_schema=result_schema or {},
             repo_work=repo_work,
             verify_enforced=verify_enforced,
+            message_type=message["type"],
             home=settings.home,
             agent=agent.name,
             run_id=run_id,
@@ -7964,6 +8860,9 @@ def _run_message(
     truncation: str | None = None
     checkpoint_recovery: dict | None = None
     if has_agent_result():
+        emit_phase_event(
+            "run.validating", {"phase": "shape", "path": str(result_path)}
+        )
         result, guard_errors = read_result()
         # One repair attempt, and only when the run itself succeeded: a
         # timeout, cap or non-zero exit already explains the outcome.
@@ -7979,6 +8878,14 @@ def _run_message(
                 "run.result_guard",
                 run_id,
                 {"errors": guard_errors, "action": "repair"},
+            )
+            emit_phase_event(
+                "run.repairing",
+                {
+                    "action": "repair",
+                    "errors": guard_errors,
+                    "path": str(result_path),
+                },
             )
             repair = execute(
                 result_guard.repair_prompt(
@@ -8452,13 +9359,13 @@ def _run_message(
             prompt_meta["skill_body_warnings"] = int(
                 execution.skill.get("warnings", 0) or 0
             )
-        prompt_meta["segments"] = metrics.prompt_segments(
+        prompt_meta["segments"] = metrics_shared.prompt_segments(
             prompt,
             meta=prompt_meta,
             cache_read_tokens=int(tokens.get("cacheReadTokens", 0) or 0),
-            fresh_tokens=metrics.run_fresh_tokens(tokens),
+            fresh_tokens=metrics_shared.run_fresh_tokens(tokens),
             tool_result_bytes=int((tokens.get("context") or {}).get("kept_bytes", 0) or 0),
-            basis=metrics.cost_basis(started_at),
+            basis=metrics_shared.cost_basis(started_at),
         )
         tokens["prompt"] = prompt_meta
         # SI-150: a repo task that was offered an index but read no body gets
@@ -8561,6 +9468,10 @@ def _run_message(
                 mailbox=mailbox,
             )
 
+    # The shape check and every later validation gate have passed: emit the
+    # one terminal result event now, so a live viewer never sees done/exit
+    # before validation (and a shape-check repair is not a second completion).
+    release_result_event()
     run_status = "failed" if result.status == "failed" else "completed"
     _finish_run(
         conn,
@@ -8596,6 +9507,7 @@ def _run_message(
         message_type=message["type"],
         current_state=current_state,
         error=error,
+        has_answer=bool(result.answer),
         home=settings.home,
         agent=agent.name,
         run_id=run_id,
@@ -8670,14 +9582,28 @@ def _run_message(
         recovery_spent = thinking_recovery and thinking_recovery_attempts(
             conn, message["id"]
         ) >= 1
-        message_state = inbox.fail(
-            conn,
-            fresh if fresh is not None else message,
-            error or result.summary or "run failed",
-            mailbox=mailbox,
+        current_row = fresh if fresh is not None else message
+        if stop_loss_stopped or recovery_spent:
             # The guard must bound spend: a run killed for crossing its budget
             # is not retried into the same spend.
-            max_attempts=1 if (stop_loss_stopped or recovery_spent) else None,
+            attempt_limit = 1
+        elif session_in_use_recovery:
+            # The fresh-session recovery is already bounded to one per message
+            # by the audit counter. Give that recovery its requeue even when
+            # the message arrived at max_attempts (the incident shape: a crash
+            # requeue consumed the last attempt, then the live session collided).
+            attempt_limit = max(
+                int(current_row["max_attempts"] or 1),
+                int(current_row["attempts"] or 0) + 1,
+            )
+        else:
+            attempt_limit = None
+        message_state = inbox.fail(
+            conn,
+            current_row,
+            error or result.summary or "run failed",
+            mailbox=mailbox,
+            max_attempts=attempt_limit,
             backoff_seconds=0 if (reset_session or sigterm_resume) else settings.get_int("AGENTS_RETRY_BACKOFF", 30),
         )
         if message_state == "queued":
@@ -8736,7 +9662,6 @@ def _run_message(
 
     # ---- side effects ----------------------------------------------------
     # A needs_input run still did real work: keep its memories and delegations.
-    _journal(settings, agent, message, run_id, result, exit_code)
     if result.status != "failed":
         _persist_memories(conn, settings, agent, message, run_id, result)
         # Same run scope as the mid-run handoff, so a final result that repeats
@@ -8806,6 +9731,7 @@ def _run_message(
             )
         if failures:
             result.summary = _note_delegation_failures(result.summary, failures)
+            result.delegation_failures = list(failures)
             db.audit(
                 conn,
                 agent.name,
@@ -8820,6 +9746,21 @@ def _run_message(
                     file=sys.stderr,
                     flush=True,
                 )
+        if failures or warnings:
+            # The stored result and run row were written before enqueueing;
+            # rewrite both so a refused action cannot read as a clean done.
+            _persist_delegation_outcome(
+                conn,
+                result_path,
+                run_id,
+                result,
+                stop_cause=stop_cause,
+                missing_result=missing_result,
+                execution=execution,
+                checkpoint_recovery=checkpoint_recovery,
+            )
+
+    _journal(settings, agent, message, run_id, result, exit_code)
 
     if not finished_elsewhere:
         # The actor that finished the message already queued its report.
@@ -9179,8 +10120,8 @@ def _finish_run(
     # it cannot look pending forever.
     conn.execute("UPDATE steering SET state = 'dropped' WHERE run_id = ? AND state = 'pending'", (run_id,))
     try:
-        cost = metrics.usage_cost(
-            tokens or {}, basis=metrics.cost_basis(started_at)
+        cost = metrics_shared.usage_cost(
+            tokens or {}, basis=metrics_shared.cost_basis(started_at)
         )
         expansion_profile.record_run(
             settings.home,
@@ -9342,10 +10283,24 @@ def reap_pre_boot_runs(conn, boot_at: str) -> int:
 
     Only called once at startup: a worker cannot outlive the supervisor that
     spawned it in this design, so any run older than this process is an orphan.
+    A run whose message carries an active restart intent is recorded as
+    ``restarted`` (``stop_cause='restart'``) because the new supervisor resumes
+    it; every other orphan is a genuine ``failed``.
     """
-    return conn.execute(
+    placeholders = ", ".join("?" for _ in restart_resume.ACTIVE_STATES)
+    restarted = conn.execute(
+        "UPDATE runs SET status = 'restarted', stop_cause = ?, "
+        "error = COALESCE(error, 'abandoned: interrupted by supervisor restart'), "
+        "ended_at = ? "
+        "WHERE status = 'running' AND started_at < ? "
+        "AND message_id IN (SELECT message_id FROM restart_resumes"
+        f" WHERE kind = 'restart' AND state IN ({placeholders}))",
+        (stop_policy.RESTART, db.iso(), boot_at, *restart_resume.ACTIVE_STATES),
+    ).rowcount
+    failed = conn.execute(
         "UPDATE runs SET status = 'failed', "
         "error = COALESCE(error, 'abandoned: started before supervisor boot'), ended_at = ? "
         "WHERE status = 'running' AND started_at < ?",
         (db.iso(), boot_at),
     ).rowcount
+    return restarted + failed

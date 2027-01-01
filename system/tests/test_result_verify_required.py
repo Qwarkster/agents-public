@@ -11,6 +11,7 @@ import dataclasses
 import io
 import json
 import subprocess
+import tempfile
 import threading
 import time
 import sys
@@ -22,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agentsctl import acceptance, cli, db, inbox, metrics, result_guard, runner, worktree as worktree_store  # noqa: E402
+from agentsctl import acceptance, cli, db, inbox, metrics, result_guard, runner, verify_nudge, worktree as worktree_store  # noqa: E402
 from agentsctl.config import Org, ProjectConfig  # noqa: E402
 from agentsctl.models import Envelope  # noqa: E402
 from test_core import OrgTestCase  # noqa: E402
@@ -824,6 +825,118 @@ class NonRepoWorkVerifyTests(_RunHarness):
         self.assertNotIn("run.result_lint", audits)
         self.assertNotIn("run.verify", audits)
         self.assertNotIn("verify", json.loads(run["result_json"]))
+
+
+class VerifyNudgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.result_path = self.root / "result.json"
+
+    def _write(self, payload: dict) -> None:
+        self.result_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    @staticmethod
+    def _complete() -> dict:
+        return {"type": "tool.execution_complete", "data": {"success": True}}
+
+    def test_missing_verify_for_done_helper(self) -> None:
+        self.assertTrue(result_guard.missing_verify_for_done(done_result()))
+        self.assertFalse(
+            result_guard.missing_verify_for_done(done_result(verify="true"))
+        )
+        self.assertFalse(
+            result_guard.missing_verify_for_done(done_result(status="needs_input"))
+        )
+        self.assertFalse(result_guard.missing_verify_for_done(None))
+
+    def test_emits_once_for_done_without_verify(self) -> None:
+        self._write(done_result())
+        nudge = verify_nudge.VerifyNudge(self.result_path)
+        self.assertEqual(nudge.observe_complete(self._complete()), verify_nudge.NUDGE)
+        self.assertEqual(nudge.hints, 1)
+        self.assertIsNone(nudge.observe_complete(self._complete()))
+
+    def test_ignores_checkpoint_non_done_and_verified(self) -> None:
+        nudge = verify_nudge.VerifyNudge(self.result_path)
+        self._write({"checkpoint": True, "status": "done", "summary": "x"})
+        self.assertIsNone(nudge.observe_complete(self._complete()))
+        for payload in (done_result(status="needs_input"), done_result(verify="true")):
+            with self.subTest(payload=payload["status"]):
+                nudge = verify_nudge.VerifyNudge(self.result_path)
+                self._write(payload)
+                self.assertIsNone(nudge.observe_complete(self._complete()))
+
+    def test_waits_for_changed_result_file(self) -> None:
+        self._write({"checkpoint": True, "summary": "in progress"})
+        nudge = verify_nudge.VerifyNudge(self.result_path)
+        self.assertIsNone(nudge.observe_complete(self._complete()))
+        self._write(done_result())
+        self.assertEqual(nudge.observe_complete(self._complete()), verify_nudge.NUDGE)
+
+    def test_disabled_nudge_never_hints(self) -> None:
+        self._write(done_result())
+        nudge = verify_nudge.VerifyNudge(self.result_path, enabled=False)
+        self.assertIsNone(nudge.observe_complete(self._complete()))
+
+    def test_event_is_queued_as_steer_notice(self) -> None:
+        self._write(done_result())
+        notice_dir = self.root / "notices"
+        notice_dir.mkdir()
+        nudge = verify_nudge.VerifyNudge(self.result_path)
+        event = runner._verify_nudge_event(
+            nudge,
+            self._complete(),
+            db_path=None,
+            run_id="run_x",
+            delivery="steer",
+            notice_dir=notice_dir,
+        )
+        self.assertEqual(event["type"], "session.warning")
+        self.assertEqual(event["data"]["delivery"], "steer")
+        self.assertEqual(event["data"]["verify_nudge"], {"hints": 1})
+        notices = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in notice_dir.glob("*.json")
+        ]
+        self.assertEqual([item["actor"] for item in notices], ["verify_nudge"])
+        self.assertIn("verify", notices[0]["text"])
+
+    def test_enabled_only_for_enforced_repo_work(self) -> None:
+        repo = self.root / "repo"
+        repo.mkdir()
+        subprocess.run(
+            ["git", "init", "-q"], cwd=repo, check=True, capture_output=True
+        )
+        (repo / ".gitkeep").write_text("", encoding="utf-8")
+        plain = self.root / "plain"
+        plain.mkdir()
+
+        def org(policy) -> Org:
+            path = self.root / "system" / "config" / "org.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"agents": {"main": {"role": "x"}}, "projects": {}, "schedules": []}
+            if policy is not None:
+                data["policies"] = {"result_verify": policy}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return Org.load(path)
+
+        message = {"worktree": None}
+        self.assertTrue(
+            runner._verify_nudge_enabled(org({"mode": "enforce"}), message, repo)
+        )
+        self.assertFalse(
+            runner._verify_nudge_enabled(org({"mode": "advisory"}), message, repo)
+        )
+        self.assertFalse(
+            runner._verify_nudge_enabled(org({"mode": "enforce"}), message, plain)
+        )
+        self.assertFalse(
+            runner._verify_nudge_enabled(
+                org({"mode": "enforce"}), message, plain / "missing"
+            )
+        )
 
 
 if __name__ == "__main__":

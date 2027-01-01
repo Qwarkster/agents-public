@@ -197,6 +197,25 @@ class RunReaperTests(unittest.TestCase):
         self.assertEqual(self.run_row("run-old")["status"], "failed")
         self.assertEqual(self.run_row("run-new")["status"], "running")
 
+    def test_pre_boot_reaps_restart_intent_run_as_restarted(self) -> None:
+        boot = db.iso(db.utcnow())
+        self.add_message("msg-restart", "running")
+        self.add_run(
+            "run-restart",
+            "msg-restart",
+            started_at=db.iso(db.utcnow() - timedelta(minutes=5)),
+        )
+        self.conn.execute(
+            "INSERT INTO restart_resumes(message_id, state, kind, created_at, updated_at)"
+            " VALUES ('msg-restart', 'requeued', 'restart', ?, ?)",
+            (self.now, self.now),
+        )
+        self.conn.commit()
+        self.assertEqual(runner.reap_pre_boot_runs(self.conn, boot), 1)
+        row = self.run_row("run-restart")
+        self.assertEqual(row["status"], "restarted")
+        self.assertEqual(row["stop_cause"], "restart")
+
     def test_terminal_states_match_inbox(self) -> None:
         for state in inbox.TERMINAL_STATES:
             with self.subTest(state=state):

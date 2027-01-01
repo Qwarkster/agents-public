@@ -57,6 +57,71 @@ author's contract, then check in this order:
    merge by the author. Visual claims are marked unverified unless a render was captured
    outside the headless run.
 
+## Chess trainer review delta
+
+Applies only when the review dispatch carries an explicit `Trigger:` line naming a chess
+risk class: `Trigger: risk:auth-security` (LAN trust boundary, engine subprocess),
+`Trigger: risk:data-migration` (schema, imports, data corpus), `Trigger: risk:cutover`
+(engine pin, asset or data swap) or `Trigger: human request`. A routine chess slice with
+no `Trigger:` line merges on its PR-body test evidence and does not run this delta.
+
+Load the L1 skill (`agents/implementer/.github/skills/chess-engine-testing/SKILL.md`) and
+the L5 skill (`shared/skills/workflow/visual-a11y-qa-run/SKILL.md`) as the author's
+contract, then check in this order:
+
+1. **Evidence at the head.** `python3 -m unittest discover -s tests -v`,
+   `node --test web/test/*.test.mjs`, perft vectors and FEN/SAN/PGN round-trip, fake-engine
+   UCI fixture tests, `tools/smoke-engine.sh` (`SMOKE OK` with pinned Stockfish, or an
+   explicit `SKIP` and why), LAN/backup/restore-drill results for those scopes, and the L5
+   `report.json` summary — all at the exact PR head. A log at an older commit or the base
+   tree is not evidence for this head; match the SHA and the cited log paths.
+2. **Engine process safety.** Fixed argv with `shell=False` and minimal env; every
+   client-supplied and engine-returned FEN/move re-validated through `Board` before
+   `position`/`go`; whitelisted option ranges (Threads, Hash, Skill, Elo, MultiPV, Move
+   Overhead); handshake/ready and `go` timeouts ending `stop` -> SIGTERM -> SIGKILL;
+   `quit`/crash reaps the child and leaves no orphan (smoke check and server SIGTERM);
+   bounded play/analysis queues with 429/503 at cap; CPU, thread, hash and memory caps
+   (`MemoryMax`, `CPUQuota`, `TasksMax`, process limits); no client string reaches shell,
+   argv or a path.
+3. **Data import: licence, attribution, idempotency, path safety.** Committed data has a
+   manifest (`data/manifest.json`) recording source, licence (e.g. CC0/OFL), sha256, date,
+   count and attribution matching `NOTICE` and `notes/DATA.md`; importers validate schema,
+   legal moves, uniqueness and checksum before writing and are idempotent (re-run or
+   re-import yields the same rows, canonical dedupe, no stale merge); downloads use the
+   allowlist only (HTTPS, no userinfo/port/traversal, size/time caps, redirects
+   re-validated), archive/member paths reject absolute, `..` and symlink escapes, writes
+   stay under the data dir; fetched content is never executed and SQL stays parameterized.
+4. **LAN trust boundary and auth.** Default bind is loopback or the explicit LAN IP (no
+   `0.0.0.0` without a stated reason); Host/Origin/`Sec-Fetch-Site` allowlists cover
+   state-changing routes; JSON/import body limits and Content-Type checks; static path
+   traversal confined under `web/`; no auth is assumed on a trusted LAN, so state-changing
+   or admin endpoints need Origin protection and `/healthz` must not leak credentials;
+   systemd hardening and 0600/0700 data/backup permissions; no secrets in the repo or logs
+   (`LICHESS_TOKEN` env-only, never echoed).
+5. **Original assets and licence manifest.** Art, sounds, fonts and 3D models are original
+   or OFL/CC0 with attribution; `assets/provenance.json` / `web/assets/manifest.json`
+   records source, sha256, size/count per asset and every committed asset matches its
+   hash; GLB recipes and notes state provenance; no copyrighted or hotlinked remote assets,
+   fonts or scripts; `LICENSE`, `NOTICE`, `notes/ART.md` and `notes/DATA.md` are updated in
+   the same PR.
+6. **Accessibility.** Keyboard-only play and navigation (visible focus, no trap, shortcut
+   sheet accurate), square/piece labels and accessible names for board state, contrast,
+   reduced-motion and forced-colors paths, 200% zoom / 320px reflow; L5 `report.json` shows
+   `axeSerious=0`, `axeCritical=0` (or a documented allowlist), `consoleErrors=0`,
+   `pageErrors=0`, `remoteRequests=[]`; `docs/ACCESSIBILITY-AUDIT.md` updated for any new
+   state.
+7. **Visual evidence.** The L5 harness ran at the PR head (`cd scripts/visual && env -u
+   DISPLAY node run_qa.mjs --out <artifact-dir>`) covering 1600x1000, 390x844 and 320x568
+   light/dark, reduced-motion, forced-colors and 200% zoom for UI changes; `report.json`,
+   screenshot dir and baseline diff paths plus sha256 are cited in the PR body; baseline
+   changes are explained (3D SwiftShader pixel variance stated, not silently re-baselined);
+   visual claims without a captured render are marked unverified.
+8. **Scope.** No `.github/workflows` or CI config change (Actions ban, verified with
+   `check_actions_policy.py`); no secrets, credentials, tokens or `.env` committed; schema
+   changes are additive with a pre-migration backup and a migration test from every prior
+   schema; no unrelated churn or author merge; generated artifacts, `node_modules`, `out/`
+   and vendor binaries are untracked or gitignored.
+
 ## Skills and tools
 
 - `gh pr diff/view/review`, test runners, security and policy checks, `agentsctl`.

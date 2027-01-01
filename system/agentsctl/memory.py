@@ -609,9 +609,15 @@ def append_fact(
     if not key or not value:
         return False
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    marker = f"{key} —"
+    latest_for_key: str | None = None
     for line in existing.splitlines():
-        if line.startswith("- [") and f"{key} —" in line and value in line:
-            return False
+        if line.startswith("- [") and marker in line:
+            latest_for_key = line
+    # Only a repeat of the latest value is a no-op: re-recording an older value
+    # after a newer one (a state-fact rollback) must append so last-wins works.
+    if latest_for_key is not None and value in latest_for_key:
+        return False
     if not existing:
         title = "# Shared facts" if scope == "shared" else f"# {profile_dir.name} — durable facts"
         existing = f"{title}\n\n"
@@ -1512,7 +1518,13 @@ def _write_facts_cache(path: Path, stat, items: list[dict]) -> None:
 
 
 def _parse_markdown_facts(path: Path, scope: str, owner: str) -> list[dict]:
-    items: list[dict] = []
+    """Parse fact lines, keeping the newest (last) line per normalized key.
+
+    ``append_fact`` is an append-only log and ``compact_facts_file`` drops
+    every line except the newest for a key, so the mirror must resolve a
+    duplicate key the same way: last-wins.
+    """
+    items: dict[str, dict] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.startswith("- ["):
             continue
@@ -1521,17 +1533,17 @@ def _parse_markdown_facts(path: Path, scope: str, owner: str) -> list[dict]:
         value = match.group(3).strip() if match else line[2:].strip()
         if not key:
             continue
-        items.append(
-            {
-                "scope": scope,
-                "owner": owner,
-                "key": key,
-                "value": value,
-                "confidence": None,
-                "updated_at": None,
-            }
-        )
-    return items
+        marker = normalize_key(key) or key.casefold()
+        items.pop(marker, None)
+        items[marker] = {
+            "scope": scope,
+            "owner": owner,
+            "key": key,
+            "value": value,
+            "confidence": None,
+            "updated_at": None,
+        }
+    return list(items.values())
 
 
 def _markdown_facts(
@@ -1899,7 +1911,7 @@ def size_warnings(conn, home: Path, profiles: dict[str, Path] | None = None) -> 
 
 # Message states that still represent a live ticket: a fact cited by one of
 # these (or by an in_progress backlog row) is never expired.
-LIVE_MESSAGE_STATES = ("queued", "claimed", "running", "needs_input", "waiting")
+LIVE_MESSAGE_STATES = ("queued", "claimed", "running", "paused", "needs_input", "waiting")
 
 
 def _live_reference_haystack(conn, home: Path) -> str:

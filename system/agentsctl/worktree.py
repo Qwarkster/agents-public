@@ -99,6 +99,29 @@ def repo_root(path: Path) -> Path | None:
     return Path(completed.stdout.strip()).resolve()
 
 
+#: Repo-local identity for a project/worktree that has none configured, so a
+#: plain ``git commit`` does not fail with ``Author identity unknown``.
+DEFAULT_GIT_NAME = "agentsctl"
+DEFAULT_GIT_EMAIL = "agentsctl@localhost"
+
+
+def ensure_git_identity(path: Path, *, name: str = DEFAULT_GIT_NAME, email: str = DEFAULT_GIT_EMAIL) -> bool:
+    """Set repo-local ``user.name`` / ``user.email`` only when git has none.
+
+    An existing configured identity (repo-local or global) is preserved; a
+    repo without one gets the defaults. Returns True when a key was written.
+    """
+    changed = False
+    for key, value in (("user.name", name), ("user.email", email)):
+        current = git(path, ["config", "--get", key])
+        if current.returncode == 0 and current.stdout.strip():
+            continue
+        updated = git(path, ["config", "--local", key, value])
+        if updated.returncode == 0:
+            changed = True
+    return changed
+
+
 def has_commits(repo: Path) -> bool:
     return git(repo, ["rev-parse", "--verify", "HEAD"]).returncode == 0
 
@@ -163,6 +186,7 @@ def ensure(settings: Settings, project: ProjectConfig | None, agent: str, messag
 
     if path.is_dir():
         if _registered(repo, path):
+            ensure_git_identity(path)
             return Worktree(repo=repo, path=path, branch=branch, created=False)
         raise WorktreeError(f"path exists but is not a worktree of {repo}: {path}")
 
@@ -176,6 +200,7 @@ def ensure(settings: Settings, project: ProjectConfig | None, agent: str, messag
         completed = git(repo, ["worktree", "add", "-b", branch, str(path), base])
     if completed.returncode != 0:
         raise WorktreeError(completed.stderr.strip() or f"git worktree add failed ({completed.returncode})")
+    ensure_git_identity(path)
     return Worktree(repo=repo, path=path, branch=branch, created=True)
 
 
@@ -262,6 +287,7 @@ def reference_clone(repo: Path, path: Path, branch: str, base: str) -> Worktree:
     if checkout.returncode != 0:
         shutil.rmtree(path, ignore_errors=True)
         raise WorktreeError(checkout.stderr.strip() or f"could not check out {branch}")
+    ensure_git_identity(path)
     return Worktree(repo=path, path=path, branch=branch, created=True, mode="clone", clone_kind=clone_kind)
 
 
@@ -287,6 +313,7 @@ def _private_guard(info: Worktree) -> Worktree:
             f"private checkout {info.path} is on {name or '(detached HEAD)'}, "
             f"expected {info.branch}; refusing to hand it back"
         )
+    ensure_git_identity(info.path)
     return info
 
 
@@ -1220,7 +1247,7 @@ def private_checkout(settings: Settings, path: Path | str | None) -> Path | None
 ACTIVE_STATES = ("queued", "claimed", "running")
 # A message state that is terminal for lifecycle purposes: user_review is a
 # finished report waiting only for acknowledgement and must not hold disk.
-LIFECYCLE_DONE_STATES = ("done", "user_review", "needs_input", "failed", "dead", "cancelled")
+LIFECYCLE_DONE_STATES = ("done", "user_review", "user_answer", "needs_input", "failed", "dead", "cancelled")
 DEFAULT_LINGER_SECONDS = 1800
 DEFAULT_WORKTREE_SCAN_SECONDS = 600
 

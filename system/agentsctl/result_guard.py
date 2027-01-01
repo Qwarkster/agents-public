@@ -35,7 +35,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from .models import inputs_error
+from .models import inputs_error, normalize_answer
 
 #: SI-239: ``refs.result_schema`` may declare at most this many fields.
 SCHEMA_MAX_FIELDS = 12
@@ -44,7 +44,9 @@ SCHEMA_TYPES = ("string", "number", "boolean", "array", "object")
 #: ``refs`` keys the declared result schema may arrive under.
 SCHEMA_REF_KEYS = ("result_schema", "resultSchema")
 
-STATUSES = ("done", "needs_input", "blocked", "failed", "handoff")
+#: ``restarted`` marks a supervisor checkpoint for a run interrupted by a
+#: queued restart (the run resumes in the same session from its checkpoint).
+STATUSES = ("done", "needs_input", "blocked", "failed", "handoff", "restarted")
 LIST_FIELDS = ("artifacts", "questions", "next_actions", "memories")
 OBJECT_LISTS = ("artifacts", "next_actions", "memories")
 LOCAL_PATH_PREFIXES = ("/", "./", "../", "~/")
@@ -167,20 +169,46 @@ def verify_cwd(data: Any) -> str | None:
     return value or None
 
 
+def missing_verify_for_done(data: Any) -> bool:
+    """True for a ``done`` result object with no runnable verify command."""
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("status") or "").strip().lower() != "done":
+        return False
+    return verify_command(data) is None
+
+
 def verify_required_errors(data: Any, *, repo_work: bool, enforce: bool) -> list[str]:
     """Fatal errors for a ``done`` repo-work result with no runnable verify.
 
     Non-repo work and non-``done`` statuses are untouched. In advisory mode the
     caller records :data:`VERIFY_ADVISORY` instead of rejecting the result.
     """
-    if not repo_work or not enforce or not isinstance(data, dict):
+    if not repo_work or not enforce:
         return []
-    status = str(data.get("status") or "").strip().lower()
-    if status != "done":
+    return [VERIFY_ERROR] if missing_verify_for_done(data) else []
+
+
+def answer_required_errors(data: Any, *, message_type: str | None) -> list[str]:
+    """Fatal errors when a done ``question`` result lacks a dedicated answer.
+
+    A genuine question requires a dedicated response; other message types may
+    include ``answer`` optionally (implied question in a task). Non-done
+    statuses (needs_input/blocked/failed/handoff) are never required to answer.
+    """
+    if str(message_type or "").strip().lower() != "question":
         return []
-    if verify_command(data) is not None:
+    if not isinstance(data, dict):
         return []
-    return [VERIFY_ERROR]
+    if str(data.get("status") or "").strip().lower() != "done":
+        return []
+    answer, _warnings = normalize_answer(data.get("answer"))
+    if answer is None:
+        return [
+            "answer is required for a done question result: "
+            'add "answer": {"body": "..."}'
+        ]
+    return []
 
 
 def verify_advisories(data: Any, *, repo_work: bool, policy: Mapping[str, Any] | None) -> list[str]:
@@ -188,11 +216,7 @@ def verify_advisories(data: Any, *, repo_work: bool, policy: Mapping[str, Any] |
     resolved = policy or VERIFY_POLICY_DEFAULTS
     if not repo_work or not resolved.get("enabled") or resolved.get("mode") == "enforce":
         return []
-    if not isinstance(data, dict) or str(data.get("status") or "").strip().lower() != "done":
-        return []
-    if verify_command(data) is not None:
-        return []
-    return [VERIFY_ADVISORY]
+    return [VERIFY_ADVISORY] if missing_verify_for_done(data) else []
 
 
 def shape_warnings(data: Any) -> list[str]:
@@ -210,6 +234,9 @@ def shape_warnings(data: Any) -> list[str]:
     recommendation = data.get("recommendation")
     if recommendation is not None and not isinstance(recommendation, str):
         warnings.append("recommendation must be a string (coerced)")
+
+    _answer, answer_warnings = normalize_answer(data.get("answer"))
+    warnings.extend(answer_warnings)
 
     for field_name in LIST_FIELDS:
         value = data.get(field_name)
@@ -658,6 +685,9 @@ def repair_prompt(errors: list[str], *, result_path: str, agent: str) -> str:
         "(objects for artifacts/next_actions/memories, strings for questions)\n"
         '- optional "recommendation": a string with the advised answer when a '
         "question is asked (omit it when there is none)\n"
+        '- "answer": dedicated question response as {"body": "...", "format": '
+        '"markdown"}; REQUIRED for a done question message, optional when '
+        "answering an implied question in a task\n"
         '- every next_actions entry needs a non-empty "to" and "type"\n'
         f"{verify_hint}{schema_hint}"
         "- chain fields are optional: \"depends_on\" (list of msg:/pr:/repo:/approval: "

@@ -140,3 +140,33 @@ Tests:
 python3 -m pytest system/tests/test_bearing_guard.py
 python3 -m unittest system.tests.test_bearing_guard -v
 ```
+
+## doc_anchors.py — doc-anchor check, resolve and refresh helper
+
+`doc_anchors.py` replaces the ad-hoc python scripts that refreshed `path:line`
+anchors in Track 4 docs. It resolves names against the git-tracked file list for
+a named ref (`git ls-files` for `worktree`, `git ls-tree` for a branch/commit),
+never against a working-tree walk, so an ambiguous basename such as
+`index.html` resolves the same way every time.
+
+```bash
+python3 system/tools/doc_anchors.py check docs/foo.md --ref origin/main
+python3 system/tools/doc_anchors.py resolve index.html --ref origin/main
+python3 system/tools/doc_anchors.py refresh docs/foo.md --base-ref <old-ref> [--write]
+```
+
+Resolution rule: an exact repo-relative tracked path wins; otherwise the matching
+suffix candidates (`<name>` or `*/<name>`) are ranked by fewest path components,
+then shortest path, then lexicographic order. The chosen path is printed with the
+full candidate list so an ambiguous pick stays visible.
+
+`check` flags unresolved targets and line ranges outside the target file at
+`--ref` (exit 1 when stale). `refresh` maps anchors from `--base-ref` to `--ref`
+using a line diff, reports moved/gone anchors, and rewrites markdown only with
+`--write`. All commands accept `--json`.
+
+Tests:
+
+```bash
+python3 -m unittest system.tests.test_doc_anchors -v
+```

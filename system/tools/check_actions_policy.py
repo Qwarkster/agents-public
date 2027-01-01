@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Guard: GitHub Actions is banned outright.
+"""Guard: GitHub Actions is banned outright, with one project-specific exception.
 
 Policy (human directive 2026-12-02, superseding the release-only policy in
 shared memory ``shared.ci-release-only-supersedes-require-ci-scope``): no
 GitHub Actions trigger of any kind may exist. Not release, not
 ``workflow_dispatch``, not tag pushes: every workflow file is a violation.
 
+Exception (human decision 2026-12-28, ``msg_17984219134962cfa3c``; scope
+amendment ``agents/pm/artifacts/towerrpg/towerrpg-phase1-scope-amendment-2026-12-28.md``):
+the public home-site repository ``Qwarkster/towerrpg`` may use GitHub Actions
+as required. The exemption is the explicit ``ACTIONS_EXEMPT_PROJECTS`` slug set
+(``towerrpg`` only) and covers workflow files, enabled Actions, ``require_ci:
+true`` and required status checks. Every other project stays under the ban, and
+local test evidence remains the towerrpg merge gate unless it later sets
+``require_ci: true``.
+
 Checks, every project in the org registry (``AGENTS_ORG_CONFIG`` when set, else
 ``system/config/org.json``):
 
 1. ``merge_policy.require_ci`` is false. A CI gate cannot be satisfied when
    Actions is banned, so the flag is a violation in its own right.
-2. Every project checkout has an empty ``.github/workflows/``. A workflow file
-   present at all is reported with the events it declares, whatever they are
-   (``pull_request``, ``push``, ``schedule``, ``release``,
-   ``workflow_dispatch``, ``workflow_call``, ...). No project is exempt.
+2. Every project checkout outside ``ACTIONS_EXEMPT_PROJECTS`` has an empty
+   ``.github/workflows/``. A workflow file present at all is reported with the
+   events it declares, whatever they are (``pull_request``, ``push``,
+   ``schedule``, ``release``, ``workflow_dispatch``, ``workflow_call``, ...).
 3. With ``--remote``: the same check against the GitHub default branch, repo
    settings must report ``actions/permissions.enabled == false``, and ``main``
    must carry no required status checks. A workflow the registry still lists
@@ -55,6 +64,12 @@ WORKFLOW_DIR = Path(".github") / "workflows"
 #: any required check on another project — stays a violation.
 ORG_PROJECT_SLUG = "agents"
 ALLOWED_REQUIRED_CHECKS = frozenset({"guard/org-tooling-cap"})
+#: Project slugs with a project-specific human exception to the Actions ban.
+#: The 2026-12-28 human decision (``msg_17984219134962cfa3c``) permits the
+#: public home-site ``Qwarkster/towerrpg`` to use Actions as required. Keyed by
+#: slug so the scrubbed ``example-org/towerrpg`` registry placeholder matches;
+#: no other project is exempt.
+ACTIONS_EXEMPT_PROJECTS = frozenset({"towerrpg"})
 #: Per-probe subprocess timeout. A contended or cold disk used to stall the
 #: self-check git ls-tree/show calls for minutes (10m39s at 2026-12-26 16:19Z).
 GIT_TIMEOUT_SECONDS = 30.0
@@ -109,14 +124,21 @@ def workflow_violations(workflows: dict[str, str]) -> list[str]:
     return problems
 
 
+def _exempt(slug: str) -> bool:
+    return slug in ACTIONS_EXEMPT_PROJECTS
+
+
 def registry_violations(config: dict) -> list[str]:
     """``require_ci`` is illegal under the release-only policy.
 
     No CI may run, so no project can satisfy a CI gate: flag the flag itself,
     independently of the repo's triggers (``local_violations`` reports those).
+    Projects in ``ACTIONS_EXEMPT_PROJECTS`` may set it when they opt in to CI.
     """
     problems = []
     for slug, entry in config.get("projects", {}).items():
+        if _exempt(slug):
+            continue
         if entry.get("merge_policy", {}).get("require_ci") is not True:
             continue
         problems.append(
@@ -196,9 +218,11 @@ def _workflow_texts(path: Path) -> dict[str, str]:
 
 
 def local_violations(config: dict) -> list[str]:
-    """No-workflow check for every project, with no exemptions."""
+    """No-workflow check for every non-exempt project."""
     problems = []
     for slug, entry in config.get("projects", {}).items():
+        if _exempt(slug):
+            continue
         path = Path(entry.get("path", ""))
         if not entry.get("path") or not path.is_dir():
             continue
@@ -229,6 +253,11 @@ def _content_absent(result: subprocess.CompletedProcess) -> bool:
 def remote_violations(config: dict) -> list[str]:
     problems = []
     for slug, entry in config.get("projects", {}).items():
+        if _exempt(slug):
+            # Exempt before touching ``repo``: the shipped registry carries the
+            # ``example-org/towerrpg`` placeholder, which the host repo map
+            # resolves only inside ``Org.load``, not in this raw-JSON audit.
+            continue
         repo = entry.get("repo")
         if not repo:
             continue
@@ -277,7 +306,11 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"  - {problem}")
         return 1
-    print("GitHub Actions ban: clean (no workflows, Actions disabled)")
+    exempt = sorted(
+        slug for slug in config.get("projects", {}) if _exempt(slug)
+    )
+    suffix = f"; Actions exempt: {', '.join(exempt)}" if exempt else ""
+    print(f"GitHub Actions ban: clean (no workflows, Actions disabled{suffix})")
     return 0
 
 

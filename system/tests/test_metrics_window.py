@@ -34,7 +34,7 @@ def _connect() -> sqlite3.Connection:
         "CREATE TABLE messages (id TEXT PRIMARY KEY, recipient TEXT NOT NULL,"
         " state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT,"
         " completed_at TEXT, idempotency_key TEXT, cancel_reason TEXT,"
-        " cancel_detail TEXT)"
+        " cancel_detail TEXT, not_before TEXT)"
     )
     conn.execute(
         "CREATE TABLE runs (id TEXT PRIMARY KEY, message_id TEXT, agent TEXT,"
@@ -50,10 +50,22 @@ class MessageWindowTests(unittest.TestCase):
         self.conn = _connect()
         self.addCleanup(self.conn.close)
 
-    def message(self, message_id: str, state: str, created_at: datetime) -> None:
+    def message(
+        self,
+        message_id: str,
+        state: str,
+        created_at: datetime,
+        not_before: datetime | None = None,
+    ) -> None:
         self.conn.execute(
-            "INSERT INTO messages (id, recipient, state, created_at) VALUES (?, 'main', ?, ?)",
-            (message_id, state, db.iso(created_at)),
+            "INSERT INTO messages (id, recipient, state, created_at, not_before)"
+            " VALUES (?, 'main', ?, ?, ?)",
+            (
+                message_id,
+                state,
+                db.iso(created_at),
+                db.iso(not_before) if not_before is not None else None,
+            ),
         )
 
     def pair(self, message_id: str, at: datetime) -> None:
@@ -146,6 +158,45 @@ class MessageWindowTests(unittest.TestCase):
         self.assertEqual(data["messages"], {"queued": 1})
         self.assertEqual(data["queued"], 2)
         self.assertGreaterEqual(data["oldest_queued_seconds"], 12 * 86400 - 60)
+
+    def test_deferred_queued_rows_do_not_age_the_queue(self) -> None:
+        self.message(
+            "m-old-held",
+            "queued",
+            FIXED_NOW - timedelta(days=12),
+            not_before=FIXED_NOW + timedelta(hours=3),
+        )
+        # not_before == now is eligible, matching the claim predicate.
+        self.message(
+            "m-ready",
+            "queued",
+            FIXED_NOW - timedelta(days=2),
+            not_before=FIXED_NOW,
+        )
+
+        data = self.snapshot(7)
+
+        self.assertEqual(data["queued"], 2)
+        self.assertEqual(data["oldest_queued_seconds"], 2 * 86400)
+
+    def test_all_queued_deferred_reports_null_oldest(self) -> None:
+        self.message(
+            "m-held-old",
+            "queued",
+            FIXED_NOW - timedelta(days=12),
+            not_before=FIXED_NOW + timedelta(hours=3),
+        )
+        self.message(
+            "m-held-new",
+            "queued",
+            FIXED_NOW - timedelta(days=2),
+            not_before=FIXED_NOW + timedelta(hours=1),
+        )
+
+        data = self.snapshot(7)
+
+        self.assertEqual(data["queued"], 2)
+        self.assertIsNone(data["oldest_queued_seconds"])
 
     def test_missing_messages_table_still_reports_zero(self) -> None:
         conn = _connect()

@@ -31,7 +31,7 @@ CHECKPOINT_FILENAME = "checkpoint.json"
 CHECKPOINT_JSON_CAP = 6000
 CHECKPOINT_PROMPT_CAP = 8000
 ACTIVE_STATES = ("pending", "notified", "checkpointed", "requeued")
-TERMINAL_MESSAGE_STATES = ("done", "user_review", "needs_input", "failed", "dead", "cancelled")
+TERMINAL_MESSAGE_STATES = ("done", "user_review", "user_answer", "needs_input", "failed", "dead", "cancelled")
 #: Keys copied into a normalized checkpoint from an agent-written file/result.
 _CHECKPOINT_KEYS = (
     "state",
@@ -112,8 +112,8 @@ def ensure_intent(
         conn.execute(
             "INSERT INTO restart_resumes(message_id, run_id, agent, session_id,"
             " checkpoint_path, checkpoint_json, state, reason, requested_at,"
-            " created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)",
+            " created_at, updated_at, kind)"
+            " VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, 'restart')",
             (
                 message_id,
                 run_id,
@@ -130,7 +130,7 @@ def ensure_intent(
     conn.execute(
         "UPDATE restart_resumes SET run_id = ?, agent = ?, session_id = ?,"
         " checkpoint_path = NULL, checkpoint_json = NULL, state = ?, reason = ?,"
-        " requested_at = ?, updated_at = ?, resumed_at = NULL"
+        " requested_at = ?, updated_at = ?, resumed_at = NULL, kind = 'restart'"
         " WHERE message_id = ?",
         (run_id, agent, session_id, state, reason, requested_at, now, message_id),
     )
@@ -517,6 +517,12 @@ def should_suspend(conn, settings, message_id: str) -> dict | None:
     (any state except ``resumed``) or a restart request is pending right now.
     """
     intent = get_intent(conn, message_id)
+    if intent is not None and intent.get("kind") == "pause":
+        # A pause intent is handled by the pause park path, never as a restart
+        # suspend (which would requeue the message for automatic dispatch).
+        if restart.pending(settings) is None:
+            return None
+        return {"state": "pending", "requested_at": None, "reason": ""}
     if is_active(intent):
         return intent
     if restart.pending(settings) is not None:
@@ -663,6 +669,18 @@ def prompt_block(conn, message_id: str) -> str | None:
     resumed_note = (
         f" The same native session ({session}) is resumed." if session else ""
     )
+    if intent.get("kind") == "pause":
+        return (
+            "\n# Paused task checkpoint\n\n"
+            "This task was paused by the operator and resumes in the same session "
+            "from the saved checkpoint below "
+            f"(reason: {origin}).{resumed_note} Continue from this saved state "
+            "instead of starting over; do not repeat completed work. Write "
+            "result.json when the task is finished.\n\n"
+            "```json\n"
+            f"{body}\n"
+            "```\n"
+        )
     return (
         "\n# Restart checkpoint\n\n"
         "This task was interrupted by a queued supervisor restart and resumes "
@@ -727,8 +745,10 @@ def mark_resumed(
         "checkpoint_path": intent.get("checkpoint_path"),
         "resumed": bool(resumed) if resumed is not None else True,
         "reason": intent.get("reason"),
+        "kind": intent.get("kind") or "restart",
     }
-    db.audit(conn, "supervisor", "restart.resumed", run_id or message_id, detail)
+    action = "run.resumed" if intent.get("kind") == "pause" else "restart.resumed"
+    db.audit(conn, "supervisor", action, run_id or message_id, detail)
     return get_intent(conn, message_id)
 
 
@@ -785,6 +805,11 @@ def reconcile_on_boot(conn, settings, mailbox=None) -> list[dict]:
                 (_now(), intent["message_id"]),
             )
             continue
+        if intent["kind"] == "pause":
+            from . import pause as pause_mod
+
+            if pause_mod.reconcile_on_boot(conn, settings, dict(intent)):
+                continue
         if message["state"] in ("claimed", "running"):
             requeue_for_restart(
                 conn,

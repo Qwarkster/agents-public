@@ -1,8 +1,10 @@
-"""SI-173: per-turn aggregate tool-result cap with spill-backed stubs.
+"""SI-173: per-turn aggregate tool-result cap with spill-backed slices.
 
-A fixture turn with four 3 KB results keeps at most 8 KB and stubs the rest
-with a resolving spill pointer; a single 5 KB result passes unchanged.
-``context report`` shows ``turn_omitted_bytes``.
+A fixture turn with four 3 KB results keeps at most 8 KB and slices (not full
+stubs) the later results with a resolving spill pointer and a ctx digest hint;
+a single 5 KB result passes unchanged. Three 12 KB results under the shipped
+24 KB cap keep useful slices of all three. ``context report`` shows
+``turn_omitted_bytes``.
 
 Run with:  python3 -m unittest system.tests.test_context_per_turn_budget -v
 """
@@ -78,7 +80,7 @@ class PerTurnBudgetTests(unittest.TestCase):
             spill_dir=tmp,
         )
 
-    def test_four_three_kb_results_keep_at_most_eight_kb_and_spill_the_rest(self) -> None:
+    def test_four_three_kb_results_keep_at_most_eight_kb_and_slice_the_rest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             budget = self._budget(tmp)
             events = [_turn_start()]
@@ -98,12 +100,16 @@ class PerTurnBudgetTests(unittest.TestCase):
             kept_total = sum(len(text.encode("utf-8")) for text in kept)
             self.assertLessEqual(kept_total, 8_000)
 
-            # The first two 3 KB results fit; the third and fourth spill.
+            # The first 3 KB result fits; later calls keep a useful head/tail
+            # slice plus a marker naming the spill and the ctx digest command.
             self.assertEqual("1:" + "x" * 2_998, kept[0])
-            self.assertEqual("2:" + "x" * 2_998, kept[1])
-            for index, text in ((2, kept[2]), (3, kept[3])):
-                self.assertIn("[tool result omitted: per-turn cap 3000 bytes at ", text)
+            for index in range(1, 4):
+                text = kept[index]
+                self.assertTrue(text.startswith(f"{index + 1}:"), text[:20])
+                self.assertIn("[per-turn cap:", text)
+                self.assertIn("agentsctl ctx digest", text)
                 path = _spill_path(text)
+                self.assertIn(str(path), text)
                 self.assertTrue(path.is_file())
                 self.assertEqual(
                     (f"{index + 1}:" + "x" * 2_998).encode("utf-8"),
@@ -111,14 +117,50 @@ class PerTurnBudgetTests(unittest.TestCase):
                 )
 
             omitted_audits = [audit for audit in audits if audit is not None]
-            self.assertEqual(2, len(omitted_audits))
-            self.assertEqual(3_000, omitted_audits[0]["data"]["turn_omitted_bytes"])
-            self.assertEqual(6_000, omitted_audits[1]["data"]["turn_omitted_bytes"])
-            self.assertEqual(6_000, budget.turn_omitted_bytes)
-            self.assertEqual(6_000, budget.stats()["turn_omitted_bytes"])
-            self.assertEqual(2, len(budget.spill_files))
+            self.assertEqual(3, len(omitted_audits))
+            self.assertGreater(budget.turn_omitted_bytes, 0)
+            self.assertEqual(
+                budget.turn_omitted_bytes, budget.stats()["turn_omitted_bytes"]
+            )
+            self.assertEqual(3, len(budget.spill_files))
             for path in budget.spill_files:
                 self.assertTrue(Path(path).is_file())
+
+    def test_three_12kb_results_keep_useful_slices_under_24kb_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = ContextBudget(
+                0,
+                per_tool_limit=20_000,
+                per_turn_limit=24_000,
+                spill_dir=tmp,
+            )
+            events = [_turn_start()]
+            payloads = []
+            for index in range(1, 4):
+                payload = f"{index}:" + "y" * 11_998
+                payloads.append(payload.encode("utf-8"))
+                events.append(_start(f"c{index}"))
+                events.append(_complete(f"c{index}", payload))
+            _feed(budget, events)
+            kept = [
+                event["data"]["result"]["content"]
+                for event in events
+                if event.get("type") == "tool.execution_complete"
+            ]
+            total = sum(len(text.encode("utf-8")) for text in kept)
+            self.assertLessEqual(total, 24_000)
+            # All three keep a useful slice: the first whole, the next two
+            # head/tail slices that still start and end with their payload text.
+            self.assertEqual(payloads[0].decode("utf-8"), kept[0])
+            for index in (1, 2):
+                text = kept[index]
+                self.assertTrue(text.startswith(f"{index + 1}:"), text[:20])
+                self.assertIn("[per-turn cap:", text)
+                self.assertIn("agentsctl ctx digest", text)
+                path = _spill_path(text)
+                self.assertTrue(path.is_file())
+                self.assertEqual(payloads[index], path.read_bytes())
+            self.assertEqual(2, len(budget.spill_files))
 
     def test_single_five_kb_result_passes_untouched(self) -> None:
         text = "5" + "y" * 4_999
@@ -150,12 +192,15 @@ class PerTurnBudgetTests(unittest.TestCase):
                     third,
                 ],
             )
-            # First turn keeps c0 (5 KB), then c1 (5 KB) is stubbed; the new
-            # turn resets the counter so c2 (5 KB) is kept whole.
+            # First turn keeps c0 (5 KB), then c1 (5 KB) is sliced by the
+            # remaining turn budget; the new turn resets the counter so c2
+            # (5 KB) is kept whole.
             self.assertEqual("x" * 5_000, first["data"]["result"]["content"])
-            self.assertIn("[tool result omitted:", second["data"]["result"]["content"])
+            self.assertIn("[per-turn cap:", second["data"]["result"]["content"])
+            self.assertIn("agentsctl ctx digest", second["data"]["result"]["content"])
             self.assertEqual("b" * 5_000, third["data"]["result"]["content"])
-            self.assertEqual(5_000, budget.turn_omitted_bytes)
+            self.assertGreater(budget.turn_omitted_bytes, 0)
+            self.assertLess(budget.turn_omitted_bytes, 5_000)
 
     def test_assistant_message_is_the_fallback_turn_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,7 +296,7 @@ class PerTurnConfigTests(unittest.TestCase):
             )
         )["limits"]
         limits = self._load(shipped["context_max_bytes_per_turn"])
-        self.assertEqual(limits["context_max_bytes_per_turn"], 8_000)
+        self.assertEqual(limits["context_max_bytes_per_turn"], 24_000)
 
     def test_bad_per_turn_shapes_are_rejected(self) -> None:
         for bad in ("8000", -1, True, 1.5):

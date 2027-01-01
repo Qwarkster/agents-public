@@ -137,6 +137,25 @@ class SessionInUseRecoveryTests(unittest.TestCase):
         self.assertFalse(resume)
         self.assertNotEqual(session_id, LIVE_SESSION)
 
+    def test_recovery_requeues_at_max_attempts(self) -> None:
+        # Incident shape: the crash requeue already consumed the attempt budget
+        # (attempts=2, max_attempts=2). The fresh-session recovery is still
+        # granted once and must not dead-letter the message.
+        self.conn.execute(
+            "UPDATE messages SET attempts = 1, max_attempts = 2 WHERE id = ?",
+            (self.message_id,),
+        )
+        outcome, row = self._run()
+        self.assertEqual(outcome.status, "failed")
+        self.assertEqual(outcome.message_state, "queued")
+        self.assertEqual(row["state"], "queued")
+        self.assertIsNone(row["session_id"])
+        count = self.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE action = ?",
+            (runner.SESSION_IN_USE_ACTION,),
+        ).fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_recovery_is_bounded_to_one_per_message(self) -> None:
         self._run()
         # Pretend a second live session somehow arrives: the one-shot guard must

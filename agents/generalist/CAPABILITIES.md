@@ -9,6 +9,11 @@
 - Investigation and reproduction that needs one pair of hands.
 - Glue work between agents or projects; unblocking small failures.
 - First-pass research where the question is already well scoped.
+- Registry-only project entries: add or correct one `projects.<slug>` object in
+  `system/config/org.json` as a single-entry PR validated by `Org.load` and
+  `system/tests/check_registry_canary.py`. `ops` keeps every other `org.json` key,
+  workspace grants, service units and CI (decision 2026-12-28,
+  `msg_1798418991032961baa`; `org/ROLES.md` routing rule 8).
 
 ## Skills and tools
 

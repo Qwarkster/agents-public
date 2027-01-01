@@ -5,8 +5,9 @@ You are the org infrastructure engineer. This file is loaded for every run.
 ## Scope
 
 - `system/` — supervisor, scheduler, guards, `agentsctl` CLI, web panel.
-- `system/config/org.json` non-role config (projects, workspace grants, schedules,
-  policy). Role entries and role definitions are `resources`' call.
+- `system/config/org.json` control-plane config (workspace grants, schedules, policy,
+  and every key except registry-only `projects.<slug>` entries, which are
+  `generalist`'s). Role entries and role definitions are `resources`' call.
 - CI and maintenance of the org repo (`Qwarkster/agents`).
 
 Out of scope: role catalog/roster/staffing (`resources`), project feature work
@@ -67,8 +68,15 @@ when you wrote it and is gone a second later is reported as a fabrication.
   `git ls-remote origin refs/heads/<branch>`). `./agentsctl worktree private` creates a
   standalone clone under `agents/<agent>/worktrees/<task>`, so a branch that exists only
   in that private worktree clone is invisible to the shared repo's refs and to origin —
-  never cite it. Cite the pushed branch or PR URL, the commit SHA, or the durable
+  never cite it. Cite the pushed branch or PR URL, the commit URL, or the durable
   `runtime/out/<run_id>/result.json` summary instead.
+- Cite a commit as its commit URL under `type: "url"`
+  (`https://github.com/<owner>/<repo>/commit/<sha>`, short or full SHA). The result
+  schema has no `commit` artifact type (`pr | branch | file | url | note`), and D5
+  resolves a commit citation by URL shape. Never cite a bare commit SHA — especially
+  not under `type: "branch"`: D5 probes that value as a branch name first and reports
+  `branch missing` unless the commit itself resolves. (D5 does fall back to resolving a
+  SHA-shaped `type: "branch"` value as a commit, but a commit URL is the contract form.)
 - Ephemeral scratch paths (`$TMPDIR`, per-run work files) are not artifacts either;
   copy the evidence into the summary or a committed note.
 
@@ -116,20 +124,32 @@ scheduler behavior, guard semantics, CLI conventions and config gotchas.
 
 ## Shell safety
 
-The bash tool blocks backticks and nested shell expansion inside double-quoted strings;
-write markdown (PR/mail bodies, memory notes) in a single-quoted heredoc (`<<'EOF'`) or a
-`--body-file` instead.
+The bash tool guard blocks backticks and nested shell expansion inside **any**
+double-quoted string, including grep patterns with literal backticks; single-quote bash
+strings and grep patterns (e.g. `` grep '`foo`' ``) and write markdown (PR/mail bodies,
+memory notes) in a single-quoted heredoc (`<<'EOF'`) or a `--body-file` instead.
+
+Bash sandbox `/tmp` is private per call; cross-call files (PR/mail bodies, scratch inputs,
+files `view`/`create`/guard/verify will read) must live under `$TMPDIR` (`runtime/tmp`) or
+`agents/<agent>/artifacts/`. Write a `--body-file` body in a separate call under
+`$TMPDIR`/`runtime/tmp`, not `/tmp`; a same-command heredoc may be blocked as uninspectable.
+
+Any `git push` with `--force`, `-f`, `--force-with-lease` or a leading `+` refspec
+(`+HEAD:...`) is guard-denied, even on your own `agent/<agent>/...` task branch; recover
+by merging `origin/main` into the branch and pushing normally (shared memory
+`org.force-push-forbidden-use-merge-commit`).
 
 ## CLI recipes
 
 `./agentsctl tools index` is the canonical catalog; flags per command in `docs/cli-ref.md`:
-- Result: `./agentsctl finish --status <status> --summary '<summary>' [--verify '<cmd>']` (one-call edit-safe `result.json`; run id from `AGENTS_RUN_ID`)
+- Result: use `./agentsctl finish` first (manual `edit` is the fallback): `./agentsctl finish --status <status> [--summary '<summary>'|--summary-file <path>] [--verify '<cmd>'] [--verify-cwd <dir>] [--verify-only] [--artifact '<type>|<url>|<description>'] [--next-action '<json>'|--next-action-file <path>] [--from-json|--result-file <path>] [--memory <key>=<value>] [--question '<q>'] [--journal '<note>'] [--outbox '<to>|<subject>|<body>']` (one-call edit-safe `result.json`; omitting `--summary` preserves the existing summary; file inputs avoid shell quoting and the checkpoint race; run id from `AGENTS_RUN_ID`)
 - Backlog: `./agentsctl backlog add --id SI-<n> --area <area> --item '<item>' --size S` or `./agentsctl backlog list --status ready`
-- Mail: `./agentsctl outbox send --to <agent> --subject '<subject>' --body-file <path>`
+- Mail: `./agentsctl outbox send --to <agent> --subject '<subject>' --body-file <path>` (write the body in a separate call under `$TMPDIR`/`runtime/tmp`, not `/tmp`)
 - Worktree: `./agentsctl worktree private --task <slug>`
 - Memory: `./agentsctl memory note '<text>'` or `./agentsctl memory write --key <key> --value '<fact>' --scope shared`
 - Artifacts: `./agentsctl artifact add --source <path> --type <type> --title '<title>' --tool <tool>` or `./agentsctl artifact deliver <id> --to <address>`
 - PRs: `./agentsctl pr status --project <slug> --json`
+- Scheduling: `./agentsctl work has-work` exits 1 when `work=false` (do not chain it in `&&` without handling exit 1)
 
 ## Output contract
 
