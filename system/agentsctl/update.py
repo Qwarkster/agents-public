@@ -313,7 +313,7 @@ def touches_ui(paths) -> bool:
     return any(any(marker in path for marker in UI_PATH_MARKERS) for path in paths)
 
 
-def _release_step(settings: Settings, say, *, restart: bool) -> dict:
+def _release_step(settings: Settings, say, *, restart: bool, label: str = "") -> dict:
     """Build HEAD into a release and make it the activated one.
 
     A fast-forward only moves the checkout. The supervisor imports the
@@ -341,7 +341,14 @@ def _release_step(settings: Settings, say, *, restart: bool) -> dict:
     if not restart:
         say("release: built but not activated (--no-restart); `deploy status` shows the drift")
         return {"state": "built", "release": name, "head": head}
-    activated = deploy_mod.activate(settings, name)
+    reason = (
+        f"{label} (deploy activate {name[:12]})"
+        if label
+        else f"deploy activate {name[:12]}"
+    )
+    activated = deploy_mod.activate(
+        settings, name, reason=reason, by="agentsctl update" if label else "deploy"
+    )
     if not activated.get("ok"):
         raise UpdateError(
             f"release activate failed: {activated.get('error') or 'unknown error'}", exit_code=1
@@ -487,7 +494,9 @@ def update(
     if old == new:
         say("up to date")
         builds = restart_mod.running_builds(settings)
-        release = _release_step(settings, say, restart=restart)
+        release = _release_step(
+            settings, say, restart=restart, label=f"agentsctl update {old[:7]} -> {new[:7]}"
+        )
         if restart and (builds["stale"] or release["state"] == "activated"):
             for name in builds["stale"]:
                 say(f"stale: {name} runs build {builds[name]} but HEAD is {builds['head']}")
@@ -672,7 +681,9 @@ def update(
 
     restart_state = "skipped"
     web_state = "skipped:no_restart"
-    release = _release_step(settings, say, restart=restart)
+    release = _release_step(
+        settings, say, restart=restart, label=f"agentsctl update {old[:7]} -> {new[:7]}"
+    )
     if restart:
         if release["state"] == "activated":
             restart_state = f"queued:release {release['release'][:12]}"

@@ -2428,7 +2428,11 @@ class Handler(BaseHTTPRequestHandler):
                 run = db.row_to_dict(run_row)
                 run["result"] = db.loads(run.pop("result_json", None), None)
                 run["tokens"] = db.loads(run.pop("tokens_json", None), {})
-                run.update(run_telemetry.for_run(conn, self.settings, run))
+                # History/Result payloads already sum per-run values; keep this
+                # run's own increment so a resumed task is not double counted.
+                run.update(run_telemetry.for_run(
+                    conn, self.settings, run, seed_tokens=False
+                ))
                 run = self._annotate_run_pause(conn, run, row["state"])
                 runs.append(run)
             timing = _run_timing_from_rows(runs)

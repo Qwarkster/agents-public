@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 
-from . import db, restart
+from . import db, restart, stop_policy
 
 CHECKPOINT_FILENAME = "checkpoint.json"
 CHECKPOINT_JSON_CAP = 6000
@@ -109,24 +110,43 @@ def ensure_intent(
         )
         return False, get_intent(conn, message_id)
     if existing is None:
-        conn.execute(
-            "INSERT INTO restart_resumes(message_id, run_id, agent, session_id,"
-            " checkpoint_path, checkpoint_json, state, reason, requested_at,"
-            " created_at, updated_at, kind)"
-            " VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, 'restart')",
-            (
-                message_id,
-                run_id,
-                agent,
-                session_id,
-                state,
-                reason,
-                requested_at,
-                now,
-                now,
-            ),
-        )
-        return True, get_intent(conn, message_id)
+        try:
+            conn.execute(
+                "INSERT INTO restart_resumes(message_id, run_id, agent, session_id,"
+                " checkpoint_path, checkpoint_json, state, reason, requested_at,"
+                " created_at, updated_at, kind)"
+                " VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, 'restart')",
+                (
+                    message_id,
+                    run_id,
+                    agent,
+                    session_id,
+                    state,
+                    reason,
+                    requested_at,
+                    now,
+                    now,
+                ),
+            )
+            return True, get_intent(conn, message_id)
+        except sqlite3.IntegrityError:
+            # The supervisor's ensure_live_intents and the run's restart watch
+            # can observe the same cycle at once; the loser created nothing,
+            # so refresh that row instead of surfacing an uncaught UNIQUE error.
+            existing = get_intent(conn, message_id)
+            if existing is not None and (
+                not requested_at
+                or not existing.get("requested_at")
+                or existing.get("requested_at") == requested_at
+            ):
+                conn.execute(
+                    "UPDATE restart_resumes SET"
+                    " run_id = COALESCE(?, run_id), agent = COALESCE(?, agent),"
+                    " session_id = COALESCE(?, session_id), updated_at = ?"
+                    " WHERE message_id = ?",
+                    (run_id, agent, session_id, now, message_id),
+                )
+                return False, get_intent(conn, message_id)
     conn.execute(
         "UPDATE restart_resumes SET run_id = ?, agent = ?, session_id = ?,"
         " checkpoint_path = NULL, checkpoint_json = NULL, state = ?, reason = ?,"
@@ -168,6 +188,15 @@ def mark_notified(
             requested_at=requested_at,
             state="notified",
         )
+        if intent is not None and intent.get("state") == "pending":
+            # ensure_intent lost an insert race to a same-cycle row; still
+            # advance it so the next tick does not notify the run a second time.
+            conn.execute(
+                "UPDATE restart_resumes SET state = 'notified', updated_at = ?"
+                " WHERE message_id = ? AND state = 'pending'",
+                (_now(), message_id),
+            )
+            intent = get_intent(conn, message_id)
         return True, intent
     now = _now()
     conn.execute(
@@ -473,7 +502,6 @@ def record_checkpoint(
             state="pending",
         )
         existing = get_intent(conn, message_id)
-    serialized = json.dumps(checkpoint, ensure_ascii=False, sort_keys=True)
     state = existing.get("state") if existing else "pending"
     if state not in ACTIVE_STATES:
         # A checkpoint observed after the message was resumed/terminal belongs
@@ -482,12 +510,36 @@ def record_checkpoint(
     new_state = state
     if agent_written and state in ("pending", "notified", "checkpointed"):
         new_state = "checkpointed"
+
+    def _without_capture(data) -> dict | None:
+        if not isinstance(data, dict):
+            return None
+        return {key: value for key, value in data.items() if key != "captured_at"}
+
+    previous = None
+    if existing is not None and existing.get("checkpoint_json"):
+        try:
+            previous = json.loads(existing["checkpoint_json"])
+        except (TypeError, ValueError):
+            previous = None
+    same_content = (
+        previous is not None
+        and _without_capture(previous) == _without_capture(checkpoint)
+        and existing.get("checkpoint_path") == checkpoint_path
+    )
+    serialized = (
+        existing.get("checkpoint_json")
+        if same_content
+        else json.dumps(checkpoint, ensure_ascii=False, sort_keys=True)
+    )
     changed = (
         existing is None
-        or existing.get("checkpoint_json") != serialized
+        or not same_content
         or existing.get("checkpoint_path") != checkpoint_path
         or existing.get("state") != new_state
     )
+    if not changed:
+        return False, existing
     now = _now()
     conn.execute(
         "UPDATE restart_resumes SET"
@@ -653,7 +705,76 @@ def all_checkpointed(conn, requested_at: str | None = None) -> tuple[bool, int]:
     return True, len(rows)
 
 
-def prompt_block(conn, message_id: str) -> str | None:
+def resume_turn_position(
+    conn,
+    message_id: str,
+    *,
+    run_id: str | None = None,
+    settings=None,
+) -> dict | None:
+    """Turn position of a resumed run: turns spent, limit and remainder.
+
+    Uses the same durable calculation that seeds the run's ``TurnBudget``
+    (:func:`stop_policy.prior_resumed_turns` and
+    :func:`stop_policy.turn_budget_for`), so the prompt never disagrees with
+    the counter that will stop the run. ``None`` when the budget is unset
+    (limit <= 0) or there is no prior restarted/paused run (seed 0), which
+    keeps the resume prompt unchanged for ordinary runs.
+    """
+    if settings is None or not message_id:
+        return None
+    try:
+        limit = int(stop_policy.turn_budget_for(settings) or 0)
+    except Exception:
+        return None
+    if limit <= 0:
+        return None
+    seed = stop_policy.prior_resumed_turns(
+        conn, message_id, excluding_run_id=run_id
+    )
+    try:
+        spent = int(seed.get("turns") or 0)
+    except Exception:
+        spent = 0
+    if spent <= 0:
+        return None
+    return {
+        "spent": spent,
+        "limit": limit,
+        "remaining": max(0, limit - spent),
+    }
+
+
+def turn_position_note(position: dict | None, *, pause: bool = False) -> str:
+    """Agent-facing sentence stating the resume turn position."""
+    if not position:
+        return ""
+    try:
+        spent = int(position.get("spent") or 0)
+        limit = int(position.get("limit") or 0)
+        remaining = int(position.get("remaining") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if spent <= 0 or limit <= 0:
+        return ""
+    origin = "an operator pause" if pause else "a supervisor restart"
+    return (
+        f"You are resuming this task after {origin} at turn {spent} of {limit} "
+        f"({spent} turns already spent across prior runs of this task); "
+        f"{remaining} turns remain in the budget before wrap-up. Budget the "
+        "remaining turns and do not repeat completed work or assume a fresh "
+        "turn budget."
+    )
+
+
+def prompt_block(
+    conn,
+    message_id: str,
+    *,
+    settings=None,
+    run_id: str | None = None,
+    position: dict | None = None,
+) -> str | None:
     """Checkpoint injection for the resumed run (empty for ordinary runs)."""
     intent = get_intent(conn, message_id)
     if intent is None or intent.get("state") != "requeued":
@@ -669,41 +790,68 @@ def prompt_block(conn, message_id: str) -> str | None:
     resumed_note = (
         f" The same native session ({session}) is resumed." if session else ""
     )
+    if position is None and settings is not None:
+        position = resume_turn_position(
+            conn, message_id, run_id=run_id, settings=settings
+        )
     if intent.get("kind") == "pause":
+        position_note = turn_position_note(position, pause=True)
+        position_sentence = f" {position_note}" if position_note else ""
         return (
             "\n# Paused task checkpoint\n\n"
             "This task was paused by the operator and resumes in the same session "
             "from the saved checkpoint below "
-            f"(reason: {origin}).{resumed_note} Continue from this saved state "
-            "instead of starting over; do not repeat completed work. Write "
-            "result.json when the task is finished.\n\n"
+            f"(reason: {origin}).{resumed_note}{position_sentence} Continue from "
+            "this saved state instead of starting over; do not repeat completed "
+            "work. Write result.json when the task is finished.\n\n"
             "```json\n"
             f"{body}\n"
             "```\n"
         )
+    position_note = turn_position_note(position)
+    position_sentence = f" {position_note}" if position_note else ""
     return (
         "\n# Restart checkpoint\n\n"
         "This task was interrupted by a queued supervisor restart and resumes "
         f"automatically in the same session from the saved checkpoint below "
-        f"(reason: {origin}).{resumed_note} Continue from this saved state "
-        "instead of starting over; do not repeat completed work. Write "
-        "result.json when the task is finished.\n\n"
+        f"(reason: {origin}).{resumed_note}{position_sentence} Continue from "
+        "this saved state instead of starting over; do not repeat completed "
+        "work. Write result.json when the task is finished.\n\n"
         "```json\n"
         f"{body}\n"
         "```\n"
     )
 
 
-def pending_prompt_notice(reason: str, checkpoint_path: Path | str) -> str:
+def pending_prompt_notice(
+    reason: str,
+    checkpoint_path: Path | str,
+    *,
+    turn_position: dict | None = None,
+) -> str:
     """Prompt-time notice for runs that start while a restart is queued."""
+    position_line = ""
+    if turn_position:
+        try:
+            spent = int(turn_position.get("spent") or 0)
+            limit = int(turn_position.get("limit") or 0)
+            remaining = int(turn_position.get("remaining") or 0)
+        except (TypeError, ValueError):
+            spent = limit = remaining = 0
+        if spent > 0 and limit > 0:
+            position_line = (
+                f" You are at turn {spent} of {limit} ({remaining} turns remain "
+                "in the task's turn budget); budget the remaining turns and do "
+                "not assume a fresh turn budget."
+            )
     return (
         "\n# Restart queued\n\n"
         f"A supervisor restart is queued ({reason or 'no reason given'}). "
         f"Save your context now as JSON at {checkpoint_path} with state "
         '("in_progress" or "done"), summary, done, in_progress, next_steps, '
-        "artifacts, and branch/worktree/PR paths. Do not start new long work; "
-        "finish the current step and end this turn cleanly. This task resumes "
-        "automatically in the same session after the restart.\n"
+        f"artifacts, and branch/worktree/PR paths.{position_line} Do not start "
+        "new long work; finish the current step and end this turn cleanly. This "
+        "task resumes automatically in the same session after the restart.\n"
     )
 
 

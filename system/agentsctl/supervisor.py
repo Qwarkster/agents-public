@@ -215,6 +215,11 @@ class Supervisor:
         # failing them; cleared is never needed (the process exits).
         self._restarting = False
         self._restart_checkpointed_at: float | None = None
+        # When this supervisor first observed the pending request while runs
+        # were active; the drain grace is measured from here, not from the
+        # request file's wall-clock age across a boot/deferral.
+        self._restart_observed_at: float | None = None
+        self._restart_request_key: str | None = None
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, settings.max_parallel), thread_name_prefix="agent-run"
         )
@@ -932,7 +937,11 @@ class Supervisor:
             result = restart_mod.ensure_web(self.settings)
         except Exception as exc:  # never let a panel failure stop the daemon
             result = {"web": f"failed:{exc}"}
-        print(f"[{db.iso()}] web restart requested ({web_reason or 'no reason'}); {result.get('web')}", file=sys.stderr)
+        print(
+            f"[{db.iso()}] panel restart requested (panel only; supervisor untouched) "
+            f"({web_reason or 'no reason'}); {result.get('web')}",
+            file=sys.stderr,
+        )
         try:
             db.audit(conn, "supervisor", "web.restart", None, {"reason": web_reason, **result})
         except Exception:
@@ -983,6 +992,8 @@ class Supervisor:
         pending = restart_mod.pending(self.settings)
         if pending is None:
             self._restart_checkpointed_at = None
+            self._restart_observed_at = None
+            self._restart_request_key = None
             return False
         if guarded:
             window = canary_slot.guarded_window_at()
@@ -1001,10 +1012,20 @@ class Supervisor:
                     restart_resume.ensure_live_intents(conn, self.settings, pending)
                 except Exception:
                     pass
+            # Grace must not expire while the guard defers the restart.
+            self._restart_observed_at = None
+            self._restart_checkpointed_at = None
             return True
         self._slot_defer_marker = None
         with self._lock:
             active = self._active
+        request_key = str(pending.get("requested_at") or "")
+        if self._restart_request_key != request_key:
+            self._restart_request_key = request_key
+            self._restart_observed_at = None
+            self._restart_checkpointed_at = None
+        if self._restart_observed_at is None:
+            self._restart_observed_at = time.time()
         if active:
             try:
                 restart_resume.ensure_live_intents(conn, self.settings, pending)
@@ -1013,7 +1034,12 @@ class Supervisor:
             now = time.time()
             grace = stop_policy.restart_grace_seconds(self.settings)
             requested = restart_mod._iso_to_epoch(pending.get("requested_at") or "")
-            deadline = (requested if requested is not None else now) + grace
+            observed = self._restart_observed_at
+            # Grace is measured from when this supervisor started draining the
+            # request: a request left pending across a boot, a guard deferral
+            # or a coalesced ask must not burn its window before runs are told.
+            started = max(requested, observed) if requested is not None else observed
+            deadline = started + grace
             forced_reason: str | None = None
             if now >= deadline:
                 forced_reason = f"restart grace {grace}s elapsed"

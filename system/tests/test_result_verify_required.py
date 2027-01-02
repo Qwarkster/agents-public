@@ -326,6 +326,9 @@ class RepoWorkVerifyTests(_RunHarness):
         self.assertIn(bad_command, feedback_prompt)
         self.assertIn("exit code: 1", feedback_prompt)
         self.assertIn("BAD OUTPUT", feedback_prompt)
+        self.assertIn("sanitized environment", feedback_prompt)
+        self.assertIn("AGENTS_CONCISE", feedback_prompt)
+        self.assertIn("--json", feedback_prompt)
         self.assertEqual(
             (self.home / "verify-order").read_text(encoding="utf-8"),
             "bad\ngood\n",
@@ -441,6 +444,7 @@ class RepoWorkVerifyTests(_RunHarness):
         outcome, run, audits, prompts, _ = self._run([done_result(verify=command)])
         self.assertEqual(outcome.status, "done")
         self.assertEqual(len(prompts), 1)
+        self.assertNotIn("sanitized environment", prompts[0])
         stored = json.loads(run["result_json"])
         self.assertEqual(stored["verify_result"]["attempts"], 1)
         self.assertEqual(stored["verify_result"]["exit_code"], 0)

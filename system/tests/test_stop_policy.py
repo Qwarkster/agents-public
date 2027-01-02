@@ -96,6 +96,45 @@ class ConfigTests(unittest.TestCase):
                 del os.environ["AGENTS_STOP_GRACE_SECONDS"]
 
 
+class TurnBudgetWrapUpTextTests(unittest.TestCase):
+    @staticmethod
+    def _turn() -> dict:
+        return {"type": "assistant.turn_start", "data": {"turnId": "1"}}
+
+    def test_seed_zero_keeps_unseeded_wording(self) -> None:
+        budget = stop_policy.TurnBudget(120)
+        budget.observe(self._turn())
+        text = budget.wrap_up_text()
+        self.assertIn("this run has used 1 of 120 model turns.", text)
+        self.assertIn("write result.json (status, summary, artifacts, next_actions)", text)
+        self.assertNotIn("carried over", text)
+        self.assertNotIn("this attempt", text)
+        self.assertEqual(budget.warn_at, 118)
+
+    def test_seed_positive_discloses_carried_over_split(self) -> None:
+        budget = stop_policy.TurnBudget(120, seed=52)
+        for _ in range(66):
+            budget.observe(self._turn())
+        text = budget.wrap_up_text()
+        self.assertIn(
+            "this run has used 118 of 120 model turns "
+            "(52 carried over from a prior interrupted attempt; 66 this attempt)",
+            text,
+        )
+        self.assertIn("./agentsctl finish", text)
+        self.assertIn("BEFORE finishing the current step", text)
+        self.assertEqual(budget.warn_at, 118)
+
+    def test_seed_positive_with_no_new_turns_still_names_split(self) -> None:
+        budget = stop_policy.TurnBudget(120, seed=48)
+        text = budget.wrap_up_text()
+        self.assertIn(
+            "48 of 120 model turns (48 carried over from a prior interrupted attempt; "
+            "0 this attempt)",
+            text,
+        )
+
+
 class FakeProc:
     def __init__(self, pid: int, *, dies_on=15, ignore=()):
         self.pid = pid

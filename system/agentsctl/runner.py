@@ -1856,6 +1856,33 @@ def _summarise_usage(usage: dict, tier: str | None = None) -> dict:
     return totals
 
 
+def _finished_run_tokens(
+    conn, settings: Settings, run_id: str, usage: dict, tokens: dict
+) -> dict:
+    """Per-run tokens for a suspended job run.
+
+    The Copilot usage file is session-cumulative on resume, so a pause/restart
+    suspension must store this run's delta like a normal completion. Otherwise
+    ``tokens_json`` rows for a restart chain repeat earlier runs' tokens and
+    metrics/history/task totals double count them.
+    """
+    try:
+        row = conn.execute(
+            "SELECT mode, started_at FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+    except Exception:
+        row = None
+    if row is None:
+        return tokens
+    mode = row["mode"] if hasattr(row, "keys") else row[0]
+    started_at = row["started_at"] if hasattr(row, "keys") else row[1]
+    if str(mode or "") != "job":
+        return tokens
+    return _usage_delta(
+        conn, settings, run_id, str(started_at or ""), usage or {}, tokens
+    )
+
+
 def _read_usage(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -3801,6 +3828,7 @@ _EDIT_PATH_KEYS = (
     "notebook_path",
 )
 _READ_TOOLS = frozenset({"view", "read"})
+_READ_BASH_TOOLS = frozenset({"read_bash"})
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
 
@@ -3830,6 +3858,28 @@ class LoopHit:
         }
 
 
+class _LoopScope:
+    """Repeat/similar state for one agent's tool calls within a run.
+
+    A CLI session interleaves the main agent with any number of parallel
+    subagents; each gets its own counts, clusters and warned signatures so
+    siblings that happen to read the same file once do not add up to a loop.
+    """
+
+    __slots__ = ("counts", "clusters", "edit_clusters", "warned")
+
+    def __init__(self) -> None:
+        self.counts: dict[tuple, int] = {}
+        # Per tool: ``[representative signature, match count]`` clusters, bounded
+        # to ``max_signatures`` so each similarity check stays cheap.
+        self.clusters: dict[str, list[list]] = {}
+        # Per edit target path: ``[content digest, match count]``. A changed digest
+        # resets the count, so iterating on one file never looks like a loop.
+        self.edit_clusters: dict[str, list] = {}
+        # SI-072: signatures that already received their one corrective notice.
+        self.warned: set[str] = set()
+
+
 class LoopGuard:
     """Detect a model that keeps issuing the same or near-identical tool call.
 
@@ -3846,6 +3896,13 @@ class LoopGuard:
     per target path instead of per argument text, and the cluster count resets
     whenever the edit's content digest changes: successive rewrites of one hot file
     are progress, not a loop. Identical edits still hit the exact-repeat counter.
+
+    Repeat counts, similarity clusters and warned signatures are scoped per agent:
+    the main agent and each subagent (``agentId``/``parentToolCallId``, the same
+    predicate ``TurnBudget`` uses) do not aggregate, so parallel subagents that
+    each read the same file once are not a loop. The no-progress plateau and the
+    total tool-call cap stay run-wide. ``read_bash`` waits cluster by ``shellId``
+    (changing the delay on one shell is the same wait; another shell is other work).
     """
 
     def __init__(
@@ -3865,13 +3922,10 @@ class LoopGuard:
         self.max_no_progress = max(0, int(max_no_progress or 0))
         self.similarity = min(1.0, max(0.0, float(similarity)))
         self.max_signatures = max(1, int(max_signatures or 0))
-        self.counts: dict[tuple, int] = {}
-        # Per tool: ``[representative signature, match count]`` clusters, bounded
-        # to ``max_signatures`` so each similarity check stays cheap.
-        self.clusters: dict[str, list[list]] = {}
-        # Per edit target path: ``[content digest, match count]``. A changed digest
-        # resets the count, so iterating on one file never looks like a loop.
-        self.edit_clusters: dict[str, list] = {}
+        self._main_scope = _LoopScope()
+        # Per-subagent scopes keyed by agent id (bounded like clusters: an
+        # evicted scope only makes the guard more forgiving for that agent).
+        self._agent_scopes: dict[str, _LoopScope] = {}
         self.tool_calls = 0
         self.no_progress = 0
         # Signatures exercised since the last substantive assistant message,
@@ -3880,8 +3934,52 @@ class LoopGuard:
         # ``no_progress``. Bounded so a long, genuinely varied run cannot grow it
         # without limit; a signature that returns after eviction reads as new.
         self.window_signatures: dict[str, None] = {}
-        # SI-072: signatures that already received their one corrective notice.
-        self.warned: set[str] = set()
+
+    @property
+    def counts(self) -> dict[tuple, int]:
+        """Exact-repeat counts for the main agent."""
+        return self._main_scope.counts
+
+    @property
+    def clusters(self) -> dict[str, list[list]]:
+        """Similarity clusters for the main agent."""
+        return self._main_scope.clusters
+
+    @property
+    def edit_clusters(self) -> dict[str, list]:
+        """Edit-content clusters for the main agent."""
+        return self._main_scope.edit_clusters
+
+    @property
+    def warned(self) -> set[str]:
+        """Signatures already warned in the main agent's scope."""
+        return self._main_scope.warned
+
+    def _scope_for(self, event: dict) -> _LoopScope:
+        """The repeat/similar scope for the agent whose call ``event`` is.
+
+        Main-agent events (no ``agentId``/``parentToolCallId``) use the shared
+        primary scope. Subagent events carry their own scope, matching the
+        ``TurnBudget`` predicate (``stop_policy.event_agent_id`` /
+        ``is_subagent_event``): a subagent event without an id falls back to
+        its ``parentToolCallId`` so it can never charge the main agent.
+        """
+        if not stop_policy.is_subagent_event(event):
+            return self._main_scope
+        agent_id = stop_policy.event_agent_id(event)
+        if agent_id is None:
+            data = event.get("data")
+            parent = ""
+            if isinstance(data, dict):
+                parent = str(data.get("parentToolCallId") or "").strip()
+            agent_id = f"parent:{parent}" if parent else "<subagent>"
+        scope = self._agent_scopes.get(agent_id)
+        if scope is None:
+            scope = _LoopScope()
+            self._agent_scopes[agent_id] = scope
+            if len(self._agent_scopes) > self.max_signatures:
+                del self._agent_scopes[next(iter(self._agent_scopes))]
+        return scope
 
     def observe(self, event: dict) -> str | None:
         hit = self.observe_hit(event)
@@ -3927,12 +4025,13 @@ class LoopGuard:
             key = (tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
         except (TypeError, ValueError):
             key = (tool_name, str(arguments))
-        count = self.counts.get(key, 0) + 1
-        self.counts[key] = count
+        scope = self._scope_for(event)
+        count = scope.counts.get(key, 0) + 1
+        scope.counts[key] = count
 
         if self.limit and count >= self.limit:
             return self._loop_hit(
-                tool_name, arguments, count,
+                scope, tool_name, arguments, count,
                 f"repeated tool call loop: {tool_name} "
                 f"x{count}: {self._signature_detail(arguments)}",
             )
@@ -3940,10 +4039,10 @@ class LoopGuard:
         if self.similar_limit and tool_name in _EDIT_TOOLS:
             target = self._edit_target(arguments)
             if target is not None:
-                similar_count = self._observe_edit(target, arguments)
+                similar_count = self._observe_edit(scope, target, arguments)
                 if similar_count >= self.similar_limit:
                     return self._loop_hit(
-                        tool_name, arguments, similar_count,
+                        scope, tool_name, arguments, similar_count,
                         f"repeated similar tool call loop: {tool_name} "
                         f"x{similar_count} on {target}: {self._signature_detail(arguments)}",
                         kind="similar",
@@ -3951,10 +4050,10 @@ class LoopGuard:
                 return None
 
         if self.similar_limit:
-            similar_count = self._observe_similar(tool_name, arguments)
+            similar_count = self._observe_similar(scope, tool_name, arguments)
             if similar_count >= self.similar_limit:
                 return self._loop_hit(
-                    tool_name, arguments, similar_count,
+                    scope, tool_name, arguments, similar_count,
                     f"repeated similar tool call loop: {tool_name} "
                     f"x{similar_count}: {self._signature_detail(arguments)}",
                     kind="similar",
@@ -3962,11 +4061,18 @@ class LoopGuard:
         return None
 
     def _loop_hit(
-        self, tool: str, arguments: object, count: int, message: str, *, kind: str = "repeat"
+        self,
+        scope: _LoopScope,
+        tool: str,
+        arguments: object,
+        count: int,
+        message: str,
+        *,
+        kind: str = "repeat",
     ) -> LoopHit:
         """Warn once per signature; a repeat of it forces the bounded handoff."""
         signature = self.signature_of(tool, arguments)
-        if signature in self.warned:
+        if signature in scope.warned:
             return LoopHit(
                 "handoff",
                 f"loop guard handoff: {message} "
@@ -3977,7 +4083,7 @@ class LoopGuard:
                 count,
                 kind,
             )
-        self.warned.add(signature)
+        scope.warned.add(signature)
         return LoopHit(
             "warn",
             f"{message} (signature {signature}, repeats {count}); "
@@ -4054,7 +4160,7 @@ class LoopGuard:
         digest = hashlib.sha256(cls._signature(arguments).encode("utf-8")).hexdigest()[:16]
         return f"{tool}#sha256:{digest}"
 
-    def _observe_edit(self, path: str, arguments: object) -> int:
+    def _observe_edit(self, scope: _LoopScope, path: str, arguments: object) -> int:
         """Count untouched repeats of one file; a new digest restarts the count.
 
         Distinct edits to the same path are progress, and identical arguments are
@@ -4062,12 +4168,12 @@ class LoopGuard:
         run forever either: each digest still accumulates in ``counts``.
         """
         digest = self._content_digest(arguments)
-        cluster = self.edit_clusters.get(path)
+        cluster = scope.edit_clusters.get(path)
         if cluster is None or cluster[0] != digest:
-            self.edit_clusters[path] = [digest, 1]
-            if len(self.edit_clusters) > self.max_signatures:
+            scope.edit_clusters[path] = [digest, 1]
+            if len(scope.edit_clusters) > self.max_signatures:
                 # Forget the oldest target; its count was already spent.
-                del self.edit_clusters[next(iter(self.edit_clusters))]
+                del scope.edit_clusters[next(iter(scope.edit_clusters))]
             return 1
         cluster[1] += 1
         return cluster[1]
@@ -4099,22 +4205,20 @@ class LoopGuard:
             raw = str(arguments)
         return hashlib.sha256(" ".join(raw.split()).encode("utf-8")).hexdigest()[:16]
 
-    def _observe_similar(self, tool_name: str, arguments: object) -> int:
+    def _observe_similar(
+        self, scope: _LoopScope, tool_name: str, arguments: object
+    ) -> int:
         """Count this call against the nearest known call for the same tool."""
         signature = self._signature(arguments)
-        if tool_name in _READ_TOOLS:
-            key = self._read_cluster_key(arguments)
+        if tool_name in _READ_TOOLS or tool_name in _READ_BASH_TOOLS:
+            key = (
+                self._read_cluster_key(arguments)
+                if tool_name in _READ_TOOLS
+                else self._read_bash_cluster_key(arguments)
+            )
             if key is not None:
-                clusters = self.clusters.setdefault(tool_name, [])
-                for cluster in clusters:
-                    if cluster[0] == key:
-                        cluster[1] += 1
-                        return cluster[1]
-                clusters.append([key, 1])
-                if len(clusters) > self.max_signatures:
-                    del clusters[0]
-                return 1
-        clusters = self.clusters.setdefault(tool_name, [])
+                return self._count_cluster(scope, tool_name, key)
+        clusters = scope.clusters.setdefault(tool_name, [])
         for cluster in clusters:
             if self._is_similar(cluster[0], signature):
                 cluster[1] += 1
@@ -4122,6 +4226,18 @@ class LoopGuard:
         clusters.append([signature, 1])
         if len(clusters) > self.max_signatures:
             # Forget the oldest distinct call; its count was already spent.
+            del clusters[0]
+        return 1
+
+    def _count_cluster(self, scope: _LoopScope, tool_name: str, key: str) -> int:
+        """Increment the cluster matching ``key`` (or start it)."""
+        clusters = scope.clusters.setdefault(tool_name, [])
+        for cluster in clusters:
+            if cluster[0] == key:
+                cluster[1] += 1
+                return cluster[1]
+        clusters.append([key, 1])
+        if len(clusters) > self.max_signatures:
             del clusters[0]
         return 1
 
@@ -4156,6 +4272,24 @@ class LoopGuard:
         else:
             range_key = "all"
         return f"{path}\x00{range_key}"
+
+    @staticmethod
+    def _read_bash_cluster_key(arguments: object) -> str | None:
+        """Cluster key for a ``read_bash`` wait: the shell being polled.
+
+        A changed ``delay`` on the same shell is the same wait, and different
+        shells are distinct background work, so they must not share a cluster
+        (the same pattern as the view read-slice key).
+        """
+        if not isinstance(arguments, dict):
+            return None
+        shell_id = arguments.get("shellId")
+        if shell_id is None or isinstance(shell_id, bool):
+            return None
+        value = str(shell_id).strip()
+        if not value:
+            return None
+        return f"shell:{value}"
 
     def _is_similar(self, left: str, right: str) -> bool:
         if left == right:
@@ -5602,6 +5736,9 @@ def _suspend_for_pause(
         fallback_text=fallback_text,
     )
     tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    tokens = _finished_run_tokens(
+        conn, settings, run_id, execution.usage or {}, tokens
+    )
     credits = tokens.get("totalNanoAiu")
     summary = str(checkpoint.get("summary") or "").strip() or (
         "paused; resume continues in the same session"
@@ -5724,6 +5861,9 @@ def _suspend_for_restart(
         if current is None or current["state"] != "queued":
             return None
     tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    tokens = _finished_run_tokens(
+        conn, settings, run_id, execution.usage or {}, tokens
+    )
     credits = tokens.get("totalNanoAiu")
     stop_cause = stop_policy.RESTART
     summary = str(checkpoint.get("summary") or "").strip() or (
@@ -6202,6 +6342,37 @@ def _execute_job(
 
             threading.Thread(target=pump_stdout, daemon=True, name="job-stdout").start()
 
+            def watch_restart() -> None:
+                nonlocal seq, last_restart_watch
+                moment = time.monotonic()
+                if moment - last_restart_watch < 1.0:
+                    return
+                # Job-mode stdin is closed after the prompt, so the restart
+                # notice is trace evidence (or a notice file for the CLI hook);
+                # poll on idle too because a silent model turn or a long tool
+                # call emits no stdout for minutes.
+                last_restart_watch = moment
+                try:
+                    _notified, _intent, notice = _observe_restart(
+                        conn,
+                        settings,
+                        message,
+                        run_id,
+                        session_id=None,
+                        result_path=result_path,
+                        out_dir=result_path.parent,
+                        fallback_text=last_text,
+                        deliver=delivery_label,
+                        notice_dir=notice_dir,
+                    )
+                except Exception as exc:
+                    notice = None
+                    print(f"restart watch error: {exc}", file=sys.stderr)
+                if notice is not None:
+                    seq += 1
+                    run_trace.record(notice, seq)
+                    batch.append((seq, notice))
+
             def lines():
                 # A long tool call emits nothing on stdout for minutes: flush
                 # the pending batch on idle so its events stay live and survive
@@ -6210,6 +6381,9 @@ def _execute_job(
                     try:
                         item = line_queue.get(timeout=0.5)
                     except queue.Empty:
+                        drain_delivered()
+                        drain_guard_events()
+                        watch_restart()
                         if batch:
                             _flush_events(conn, run_id, batch)
                             batch.clear()
@@ -6227,32 +6401,7 @@ def _execute_job(
                     result_seen = True
                 drain_delivered()
                 drain_guard_events()
-                moment = time.monotonic()
-                if moment - last_restart_watch >= 1.0:
-                    # Job-mode stdin is closed after the prompt, so the restart
-                    # notice is trace evidence; the prompt notice and the bounded
-                    # supervisor grace cover what this run can actually receive.
-                    last_restart_watch = moment
-                    try:
-                        _notified, _intent, notice = _observe_restart(
-                            conn,
-                            settings,
-                            message,
-                            run_id,
-                            session_id=None,
-                            result_path=result_path,
-                            out_dir=result_path.parent,
-                            fallback_text=last_text,
-                            deliver=delivery_label,
-                            notice_dir=notice_dir,
-                        )
-                    except Exception as exc:
-                        notice = None
-                        print(f"restart watch error: {exc}", file=sys.stderr)
-                    if notice is not None:
-                        seq += 1
-                        run_trace.record(notice, seq)
-                        batch.append((seq, notice))
+                watch_restart()
                 seq += 1
                 event_seq = seq
                 guard_denial = None
@@ -8239,18 +8388,23 @@ def _run_message(
         prompt_tail=prompt_tail,
         spill_dir=trace_store.runs_dir(settings.runtime_dir) / str(run_id),
     )
-    restart_block = restart_resume.prompt_block(conn, message["id"])
+    turn_position = restart_resume.resume_turn_position(
+        conn, message["id"], run_id=run_id, settings=settings
+    )
+    restart_block = restart_resume.prompt_block(
+        conn, message["id"], position=turn_position
+    )
     if restart_block:
         prompt = prompt + restart_block
         prompt_meta["restart_resume"] = True
-    else:
-        pending_restart = restart_mod.pending(settings)
-        if pending_restart is not None:
-            prompt = prompt + restart_resume.pending_prompt_notice(
-                str(pending_restart.get("reason") or ""),
-                restart_resume.checkpoint_path_for(out_dir),
-            )
-            prompt_meta["restart_queued"] = True
+    pending_restart = restart_mod.pending(settings)
+    if pending_restart is not None:
+        prompt = prompt + restart_resume.pending_prompt_notice(
+            str(pending_restart.get("reason") or ""),
+            restart_resume.checkpoint_path_for(out_dir),
+            turn_position=turn_position,
+        )
+        prompt_meta["restart_queued"] = True
     prompt_meta.update(context_meta)
     prompt_meta["duration_ms"] = round((time.monotonic() - prompt_assembly_started) * 1000.0, 1)
     run_trace.record_prompt(prompt_meta)

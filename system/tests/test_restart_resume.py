@@ -731,6 +731,11 @@ class BoundedRestartTests(RestartResumeBase):
             with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch(
                 "sys.stderr", stderr
             ):
+                # The grace clock starts at first observation, not at the
+                # request file's timestamp from 600s ago.
+                self.assertTrue(sup._restart_if_requested(self.conn))
+                self.assertFalse(sup._stop.is_set())
+                sup._restart_observed_at = time.time() - 601
                 self.assertTrue(sup._restart_if_requested(self.conn))
             self.assertTrue(sup._stop.is_set())
             self.assertTrue(sup.respawn_requested)
@@ -763,6 +768,239 @@ class BoundedRestartTests(RestartResumeBase):
             self.assertTrue(checkpoint["next_steps"])
         finally:
             sup.close()
+
+    def test_stale_request_gets_full_grace_from_first_observation(self) -> None:
+        sup = Supervisor(self.settings, self.org)
+        try:
+            message_id = self.enqueue()
+            inbox.claim(self.conn, "main", 600)
+            run_id = db.new_id("run")
+            self.conn.execute(
+                "UPDATE messages SET state = 'running', session_id = ? WHERE id = ?",
+                (SESSION, message_id),
+            )
+            self.conn.execute(
+                "INSERT INTO runs(id, message_id, agent, mode, session_id, status, started_at)"
+                " VALUES (?, ?, 'main', 'job', ?, 'running', ?)",
+                (run_id, message_id, SESSION, db.iso()),
+            )
+            path = restart.request(self.settings, "deploy activate", by="deploy")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["requested_at"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 900)
+            )
+            path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+            sup._active = 1
+            with mock.patch.object(restart, "managed_unit", return_value=None):
+                # Fresh supervisor observing a 15-minute-old pending request:
+                # first loop pauses dispatch but does NOT force-stop yet.
+                self.assertTrue(sup._restart_if_requested(self.conn))
+                self.assertFalse(sup._stop.is_set())
+                self.assertTrue(path.exists())
+                # A second fresh process (as after a boot) also gets its own
+                # full grace window instead of inheriting the file's age.
+                other = Supervisor(self.settings, self.org)
+                try:
+                    other._active = 1
+                    self.assertTrue(other._restart_if_requested(self.conn))
+                    self.assertFalse(other._stop.is_set())
+                    self.assertTrue(path.exists())
+                finally:
+                    other.close()
+        finally:
+            sup.close()
+
+    def test_ensure_intent_survives_concurrent_insert_race(self) -> None:
+        message_id = self.enqueue()
+        restart_resume.ensure_intent(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+            state="notified",
+        )
+        real_get = restart_resume.get_intent
+        calls = {"n": 0}
+
+        def fake_get(conn, mid):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # the row appeared between SELECT and INSERT
+            return real_get(conn, mid)
+
+        with mock.patch.object(restart_resume, "get_intent", side_effect=fake_get):
+            new_cycle, intent = restart_resume.ensure_intent(
+                self.conn,
+                message_id=message_id,
+                run_id="run_b",
+                agent="main",
+                session_id=SESSION,
+                reason="deploy activate abc",
+                requested_at="2027-01-01T00:00:00Z",
+                state="pending",
+            )
+        self.assertFalse(new_cycle)
+        self.assertEqual(intent["state"], "notified")
+
+    def test_mark_notified_race_does_not_repeat_notice(self) -> None:
+        message_id = self.enqueue()
+        restart_resume.ensure_intent(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+            state="pending",
+        )
+        real_get = restart_resume.get_intent
+        calls = {"n": 0}
+
+        def fake_get(conn, mid):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return None  # mark_notified's check and ensure_intent's check
+            return real_get(conn, mid)
+
+        with mock.patch.object(restart_resume, "get_intent", side_effect=fake_get):
+            first, intent = restart_resume.mark_notified(
+                self.conn,
+                message_id=message_id,
+                run_id="run_a",
+                agent="main",
+                session_id=SESSION,
+                reason="deploy activate abc",
+                requested_at="2027-01-01T00:00:00Z",
+            )
+        self.assertTrue(first)
+        self.assertEqual(intent["state"], "notified")
+        again, intent = restart_resume.mark_notified(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+        )
+        self.assertFalse(again, "a lost insert race must not notify the run twice")
+        self.assertEqual(intent["state"], "notified")
+
+    def test_record_checkpoint_is_stable_across_captured_at(self) -> None:
+        message_id = self.enqueue()
+        restart_resume.ensure_intent(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+            state="notified",
+        )
+        out = self.settings.out_dir / "run_a" / "checkpoint.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        first = {"state": "in_progress", "summary": "half done", "captured_at": "t1"}
+        changed, intent = restart_resume.record_checkpoint(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            checkpoint=first,
+            checkpoint_path=str(out),
+            agent_written=True,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+        )
+        self.assertTrue(changed)
+        self.assertEqual(intent["state"], "checkpointed")
+        second = {"state": "in_progress", "summary": "half done", "captured_at": "t2"}
+        changed, intent = restart_resume.record_checkpoint(
+            self.conn,
+            message_id=message_id,
+            run_id="run_a",
+            agent="main",
+            session_id=SESSION,
+            checkpoint=second,
+            checkpoint_path=str(out),
+            agent_written=True,
+            reason="deploy activate abc",
+            requested_at="2027-01-01T00:00:00Z",
+        )
+        self.assertFalse(changed, "unchanged checkpoint content must not re-audit")
+        self.assertEqual(intent["state"], "checkpointed")
+
+    def test_silent_job_child_gets_notice_without_stdout(self) -> None:
+        message_id = self.enqueue()
+        run_id = "run_job_silent"
+        transcript = self.home / "silent.jsonl"
+        out_dir = self.settings.out_dir / run_id
+        notices = out_dir / "notices"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.conn.execute(
+            "UPDATE messages SET state = 'running', session_id = ? WHERE id = ?",
+            (SESSION, message_id),
+        )
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status, transcript_path, started_at)"
+            " VALUES (?, ?, 'main', NULL, 'job', 'running', ?, ?)",
+            (run_id, message_id, str(transcript), db.iso()),
+        )
+        self.conn.commit()
+        restart.request(self.settings, "deploy activate", by="deploy")
+        script = (
+            "import json, time\n"
+            "time.sleep(3.0)\n"
+            "print(json.dumps({'type': 'result', 'data': {'exitCode': 0}}), flush=True)\n"
+        )
+        outcome: dict = {}
+
+        def run() -> None:
+            try:
+                outcome["result"] = runner._execute_job(
+                    conn=self.conn,
+                    settings=self.settings,
+                    argv=[sys.executable, "-c", script],
+                    prompt="",
+                    cwd=self.home,
+                    env=dict(os.environ),
+                    log_path=self.home / "silent.log",
+                    transcript_path=transcript,
+                    usage_path=self.home / "silent-usage.json",
+                    run_id=run_id,
+                    message=self.message_row(message_id),
+                    timeout=30,
+                    on_start=None,
+                    result_path=out_dir / "result.json",
+                    notice_dir=notices,
+                )
+            except Exception as exc:  # surfaced after join
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        try:
+            seen: list[Path] = []
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and not seen:
+                seen = sorted(notices.glob("*.json"))
+                if not seen:
+                    time.sleep(0.05)
+            self.assertTrue(
+                seen,
+                "silent job child got no restart notice while producing no stdout",
+            )
+            payload = json.loads(seen[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload["actor"], "restart")
+            self.assertIn("Supervisor restart is queued", payload["text"])
+        finally:
+            worker.join(timeout=15)
+        self.assertNotIn("error", outcome, outcome.get("error"))
 
     def test_resume_retry_keeps_checkpoint_for_thinking_400_fallback(self) -> None:
         message_id = self.enqueue()
@@ -1150,6 +1388,291 @@ class PauseResumeTests(RestartResumeBase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+class ResumeTurnPositionTests(RestartResumeBase):
+    """The injected resume prompt states the task's turn position explicitly."""
+
+    def _set_budget(self, limit: int) -> None:
+        path = self.settings.org_config_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"stop_policy": {"turn_budget": limit}}), encoding="utf-8"
+        )
+
+    def _add_run(self, run_id: str, status: str, message_id: str) -> None:
+        self.conn.execute(
+            "INSERT INTO runs(id, message_id, agent, project, mode, status,"
+            " transcript_path, started_at)"
+            " VALUES (?, ?, 'main', NULL, 'job', ?, ?, ?)",
+            (
+                run_id,
+                message_id,
+                status,
+                str(self.home / f"{run_id}.jsonl"),
+                db.iso(),
+            ),
+        )
+
+    def _add_turns(self, run_id: str, count: int) -> None:
+        for index in range(count):
+            self.conn.execute(
+                "INSERT INTO events(run_id, seq, ts, type, agent_id, payload)"
+                " VALUES (?, ?, ?, 'assistant.turn_start', NULL, ?)",
+                (
+                    run_id,
+                    index + 1,
+                    db.iso(),
+                    json.dumps(
+                        {
+                            "type": "assistant.turn_start",
+                            "data": {"turnId": str(index)},
+                        }
+                    ),
+                ),
+            )
+
+    def _seed_requeued_intent(
+        self, message_id: str, *, kind: str = "restart"
+    ) -> None:
+        restart_resume.ensure_intent(
+            self.conn,
+            message_id=message_id,
+            run_id="run_prev_restart",
+            agent="main",
+            session_id=SESSION,
+            reason="deploy activate",
+            requested_at="2026-12-25T00:00:00Z",
+            state="requeued",
+        )
+        restart_resume.record_checkpoint(
+            self.conn,
+            message_id=message_id,
+            run_id="run_prev_restart",
+            agent="main",
+            session_id=SESSION,
+            checkpoint={"state": "in_progress", "summary": "saved work"},
+            checkpoint_path="/tmp/checkpoint.json",
+            agent_written=True,
+            reason="deploy activate",
+            requested_at="2026-12-25T00:00:00Z",
+        )
+        if kind == "pause":
+            self.conn.execute(
+                "UPDATE restart_resumes SET kind = 'pause' WHERE message_id = ?",
+                (message_id,),
+            )
+
+    def _claim(self, message_id: str) -> str:
+        self.conn.execute(
+            "UPDATE messages SET not_before = NULL, session_id = ? WHERE id = ?",
+            (SESSION, message_id),
+        )
+        inbox.claim(self.conn, "main", 600)
+        return message_id
+
+    def _run(self, message_id: str, fake_execute):
+        message = self.message_row(message_id)
+        with mock.patch.object(
+            runner, "_execute_job", side_effect=fake_execute
+        ), mock.patch.object(runner, "_journal"), mock.patch.object(
+            runner, "_persist_memories"
+        ), mock.patch.object(runner, "_enqueue_actions"):
+            return runner.run_message(
+                conn=self.conn,
+                settings=self.settings,
+                org=self.org,
+                message=message,
+                mailbox=self.mailbox,
+            )
+
+    def _seed_two_prior_runs(self, message_id: str, *, restarted: int, paused: int) -> None:
+        self._add_run("run_prev_restart", "restarted", message_id)
+        self._add_turns("run_prev_restart", restarted)
+        self._add_run("run_prev_pause", "paused", message_id)
+        self._add_turns("run_prev_pause", paused)
+
+    def test_restart_resume_prompt_states_turn_position_matching_turn_budget(self) -> None:
+        self._set_budget(120)
+        message_id = self.enqueue()
+        self._seed_two_prior_runs(message_id, restarted=5, paused=3)
+        self._seed_requeued_intent(message_id)
+        budget = runner._turn_budget_for_run(
+            self.conn, self.settings, {"id": message_id}, "run_cur"
+        )
+        self.assertEqual(budget.limit, 120)
+        self.assertEqual(budget.count, 8)
+        block = restart_resume.prompt_block(
+            self.conn, message_id, settings=self.settings, run_id="run_cur"
+        )
+        self.assertIn("# Restart checkpoint", block)
+        self.assertIn("after a supervisor restart at turn 8 of 120", block)
+        self.assertIn("8 turns already spent across prior runs of this task", block)
+        self.assertIn("112 turns remain in the budget before wrap-up", block)
+        self.assertIn(
+            "do not repeat completed work or assume a fresh turn budget", block
+        )
+
+    def test_pause_resume_prompt_states_turn_position(self) -> None:
+        self._set_budget(20)
+        message_id = self.enqueue()
+        self._add_run("run_prev_pause", "paused", message_id)
+        self._add_turns("run_prev_pause", 4)
+        self._seed_requeued_intent(message_id, kind="pause")
+        block = restart_resume.prompt_block(
+            self.conn, message_id, settings=self.settings, run_id="run_cur"
+        )
+        self.assertIn("# Paused task checkpoint", block)
+        self.assertIn("after an operator pause at turn 4 of 20", block)
+        self.assertIn("16 turns remain in the budget before wrap-up", block)
+
+    def test_resumed_run_prompt_injected_by_runner_matches_turn_budget(self) -> None:
+        self._set_budget(10)
+        message_id = self.enqueue()
+        self._seed_two_prior_runs(message_id, restarted=4, paused=2)
+        self._seed_requeued_intent(message_id)
+        self._claim(message_id)
+        prompts: list[str] = []
+
+        def execute(**kwargs):
+            prompts.append(kwargs["prompt"])
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["result_path"].write_text(
+                json.dumps({"status": "done", "summary": "finished after resume"}),
+                encoding="utf-8",
+            )
+            return runner.ExecResult(
+                exit_code=0,
+                last_text="finished after resume",
+                usage={},
+                timed_out=False,
+                error=None,
+            )
+
+        outcome = self._run(message_id, execute)
+        self.assertEqual(outcome.message_state, "done")
+        budget = runner._turn_budget_for_run(
+            self.conn, self.settings, {"id": message_id}, outcome.run_id
+        )
+        self.assertEqual(budget.count, 6)
+        self.assertEqual(budget.limit, 10)
+        prompt = prompts[0]
+        self.assertIn("# Restart checkpoint", prompt)
+        self.assertIn(f"at turn {budget.count} of {budget.limit}", prompt)
+        self.assertIn(f"{budget.limit - budget.count} turns remain", prompt)
+
+    def test_fresh_run_prompt_has_no_resume_turn_block(self) -> None:
+        self._set_budget(10)
+        message_id = self.enqueue()
+        self._claim(message_id)
+        prompts: list[str] = []
+
+        def execute(**kwargs):
+            prompts.append(kwargs["prompt"])
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["result_path"].write_text(
+                json.dumps({"status": "done", "summary": "fresh run"}),
+                encoding="utf-8",
+            )
+            return runner.ExecResult(
+                exit_code=0,
+                last_text="fresh run",
+                usage={},
+                timed_out=False,
+                error=None,
+            )
+
+        outcome = self._run(message_id, execute)
+        self.assertEqual(outcome.message_state, "done")
+        prompt = prompts[0]
+        self.assertNotIn("# Restart checkpoint", prompt)
+        self.assertNotIn("# Paused task checkpoint", prompt)
+        self.assertNotIn("already spent across prior runs", prompt)
+        self.assertNotIn("You are resuming this task", prompt)
+        self.assertIsNone(
+            restart_resume.resume_turn_position(
+                self.conn, message_id, run_id=outcome.run_id, settings=self.settings
+            )
+        )
+
+    def test_budget_unset_leaves_resume_prompt_unchanged(self) -> None:
+        message_id = self.enqueue()
+        self._seed_two_prior_runs(message_id, restarted=3, paused=2)
+        self._seed_requeued_intent(message_id)
+        self.assertIsNone(
+            restart_resume.resume_turn_position(
+                self.conn, message_id, run_id="run_cur", settings=self.settings
+            )
+        )
+        baseline = restart_resume.prompt_block(self.conn, message_id)
+        block = restart_resume.prompt_block(
+            self.conn, message_id, settings=self.settings, run_id="run_cur"
+        )
+        self.assertEqual(block, baseline)
+        self.assertNotIn("already spent across prior runs", block)
+        self.assertIn(
+            "Continue from this saved state instead of starting over; "
+            "do not repeat completed work.",
+            block,
+        )
+
+    def test_zero_seed_leaves_resume_prompt_unchanged(self) -> None:
+        self._set_budget(10)
+        message_id = self.enqueue()
+        # Completed runs never seed a resumed budget; only suspended runs count.
+        self._add_run("run_done", "completed", message_id)
+        self._add_turns("run_done", 5)
+        self._seed_requeued_intent(message_id)
+        self.assertIsNone(
+            restart_resume.resume_turn_position(
+                self.conn, message_id, run_id="run_cur", settings=self.settings
+            )
+        )
+        baseline = restart_resume.prompt_block(self.conn, message_id)
+        block = restart_resume.prompt_block(
+            self.conn, message_id, settings=self.settings, run_id="run_cur"
+        )
+        self.assertEqual(block, baseline)
+        self.assertNotIn("already spent across prior runs", block)
+
+    def test_pending_restart_notice_consistent_with_resumed_turn_position(self) -> None:
+        self._set_budget(10)
+        message_id = self.enqueue()
+        self._seed_two_prior_runs(message_id, restarted=4, paused=2)
+        self._seed_requeued_intent(message_id)
+        self._claim(message_id)
+        restart.request(self.settings, "deploy activate", by="deploy")
+        prompts: list[str] = []
+
+        def execute(**kwargs):
+            prompts.append(kwargs["prompt"])
+            kwargs["usage_path"].write_text("{}", encoding="utf-8")
+            kwargs["transcript_path"].write_text("", encoding="utf-8")
+            kwargs["log_path"].write_text("", encoding="utf-8")
+            kwargs["result_path"].write_text(
+                json.dumps({"status": "done", "summary": "finished after resume"}),
+                encoding="utf-8",
+            )
+            return runner.ExecResult(
+                exit_code=0,
+                last_text="finished after resume",
+                usage={},
+                timed_out=False,
+                error=None,
+            )
+
+        self._run(message_id, execute)
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        self.assertIn("# Restart checkpoint", prompt)
+        self.assertIn("# Restart queued", prompt)
+        self.assertIn("at turn 6 of 10", prompt)
+        self.assertEqual(prompt.count("at turn 6 of 10"), 2)
+        self.assertEqual(prompt.count("4 turns remain"), 2)
 
 
 if __name__ == "__main__":
