@@ -39,7 +39,8 @@
       "../../.local/share/towerrpg-backups",
       "../../towerrpg-backups-mirror",
       "../../.local/share/lantern",
-      "../../.config/lantern"
+      "../../.config/lantern",
+      "../../.local/share/keel-web"
     ]
   },
   "disk": {
