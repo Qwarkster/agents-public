@@ -7453,6 +7453,108 @@ class RunLimitTests(OrgTestCase):
         self.assertIn("#sha256:", cap.signature)
         self.assertEqual(cap.payload()["kind"], "tool_cap")
 
+    def test_loop_guard_scopes_repeats_per_subagent(self) -> None:
+        """Parallel subagents each reading one shared file once are not a loop."""
+        guard = runner.LoopGuard(3)
+        shared = {"command": "cat runtime/tmp/msg/HEAD_MAP.md"}
+
+        def call(agent_id: str | None = None) -> dict:
+            event = {
+                "type": "tool.execution_start",
+                "data": {"toolName": "bash", "arguments": shared},
+            }
+            if agent_id is not None:
+                event["agentId"] = agent_id
+            return event
+
+        for agent_id in ("056742f5", "73398c86", "a3994b89", "c95aa98e"):
+            self.assertIsNone(
+                guard.observe_hit(call(agent_id)),
+                f"subagent {agent_id}'s first read was flagged",
+            )
+        # Main's own repeats still warn at 3 and hand off at 4: the subagents'
+        # reads did not aggregate into the main agent's counter.
+        main_hits = [guard.observe_hit(call()) for _ in range(4)]
+        self.assertIsNone(main_hits[0])
+        self.assertIsNone(main_hits[1])
+        self.assertIsNotNone(main_hits[2])
+        self.assertEqual(main_hits[2].action, "warn")
+        self.assertEqual(main_hits[2].kind, "repeat")
+        self.assertEqual(main_hits[2].repeat_count, 3)
+        self.assertIsNotNone(main_hits[3])
+        self.assertEqual(main_hits[3].action, "handoff")
+        self.assertEqual(main_hits[3].repeat_count, 4)
+
+    def test_loop_guard_scopes_warned_and_clusters_per_subagent(self) -> None:
+        guard = runner.LoopGuard(3)
+
+        def call(agent_id: str | None = None, command: str = "echo hi") -> dict:
+            event = {
+                "type": "tool.execution_start",
+                "data": {"toolName": "bash", "arguments": {"command": command}},
+            }
+            if agent_id is not None:
+                event["agentId"] = agent_id
+            return event
+
+        sub_hits = [guard.observe_hit(call("agent-a")) for _ in range(3)]
+        self.assertIsNone(sub_hits[0])
+        self.assertIsNone(sub_hits[1])
+        self.assertEqual(sub_hits[2].action, "warn")
+        # A subagent's warning does not consume the main agent's one warning.
+        main_hits = [guard.observe_hit(call()) for _ in range(3)]
+        self.assertIsNone(main_hits[0])
+        self.assertIsNone(main_hits[1])
+        self.assertEqual(main_hits[2].action, "warn")
+        self.assertEqual(main_hits[2].kind, "repeat")
+
+        similar = runner.LoopGuard(3)
+        for index in range(5):
+            self.assertIsNone(
+                similar.observe_hit(call("agent-b", "x" * 200 + str(index)))
+            )
+        sub_similar = similar.observe_hit(call("agent-b", "x" * 200 + "5"))
+        self.assertIsNotNone(sub_similar)
+        self.assertEqual(sub_similar.kind, "similar")
+        self.assertNotIn("bash", similar.clusters)
+
+    def test_loop_guard_read_bash_clusters_by_shell_id(self) -> None:
+        """Different background shells with delay 60 are distinct work."""
+        guard = runner.LoopGuard(3)
+        for index in range(8):
+            hit = guard.observe_hit(
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolName": "read_bash",
+                        "arguments": {"shellId": str(100 + index), "delay": 60},
+                    },
+                }
+            )
+            self.assertIsNone(hit, f"read_bash shell {100 + index} was clustered")
+
+    def test_loop_guard_read_bash_same_shell_any_delay_still_trips(self) -> None:
+        """Six waits on one shell cluster even when the delay changes."""
+        guard = runner.LoopGuard(3)
+        delays = [0, 5, 30, 60, 90, 120]
+        hits = [
+            guard.observe_hit(
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolName": "read_bash",
+                        "arguments": {"shellId": "106", "delay": delay},
+                    },
+                }
+            )
+            for delay in delays
+        ]
+        for hit in hits[:5]:
+            self.assertIsNone(hit)
+        self.assertIsNotNone(hits[5])
+        self.assertEqual(hits[5].kind, "similar")
+        self.assertEqual(hits[5].repeat_count, 6)
+
     def test_ephemeral_deltas_are_not_persisted(self) -> None:
         message_id = self.enqueue(subject="event noise")
         self.conn.execute(
@@ -13800,15 +13902,20 @@ class RestartTests(OrgTestCase):
             )
             path.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
             # The old idle-starvation cap is gone: a queued restart is bounded
-            # by stop_policy.restart_grace_seconds (default 120s), so a request
-            # older than the grace forces the graceful stop instead of waiting
-            # indefinitely for natural task completion.
+            # by stop_policy.restart_grace_seconds, measured from this
+            # supervisor's first observation of the request -- a stale request
+            # left over a boot or deferral gets a full grace, not an immediate
+            # force-stop on the first loop.
             self.settings.env["AGENTS_RESTART_IDLE_STARVE_SECONDS"] = "120"
             supervisor._active = 1
             stderr = io.StringIO()
             with mock.patch.object(restart, "managed_unit", return_value=None), mock.patch.object(
                 runner, "terminate_process"
             ) as terminate, mock.patch("sys.stderr", stderr):
+                self.assertTrue(supervisor._restart_if_requested(self.conn))
+                self.assertFalse(supervisor._stop.is_set())
+                self.assertTrue(path.exists())
+                supervisor._restart_observed_at = time.time() - 901
                 self.assertTrue(supervisor._restart_if_requested(self.conn))
             terminate.assert_not_called()
             self.assertTrue(supervisor._stop.is_set())

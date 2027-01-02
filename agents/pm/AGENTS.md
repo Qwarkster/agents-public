@@ -195,6 +195,32 @@ sees no artifacts and no `next_actions` and the handoff is silently lost
 - If a PR is ready but belongs to a project where you are not the lead, report it
   and delegate to that project's lead.
 
+## Plan lifecycle in project housekeeping (kickoff + closeout)
+
+Human directive `msg_17988516981308cfb64` (2027-01-02, project plan management): major
+plans and phases must be registered and activated on the project dashboard while in
+flight and deactivated when complete. Multiple plans may be active in one project at the
+same time; plan state is per-plan in `runtime/plans.json` and activating a new phase
+never overwrites an already-active plan. This is a required project-housekeeping step,
+not optional polish (org/WORKFLOWS.md "Project plans").
+
+- **Plan/phase kickoff:** confirm the plan document is committed in the project
+  checkout at a discoverable path (`PLAN.md`/`ROADMAP.md`, or any markdown under
+  `docs/plans/`) and is `active` on the dashboard before dispatching work:
+  `./agentsctl plan list --project <slug>` shows it `active` (or register it with
+  `./agentsctl plan register --project <slug> --path <rel> --state active`). If it is
+  missing, `ops` lands the doc and registers it; `pm` confirms it in the kickoff tick.
+- **DoD closeout:** when a plan or phase completes, deactivate it as a closeout step:
+  `./agentsctl plan set <plan-id> --state inactive` (Phase 1 of Keel:
+  `keel:docs/PLAN.md`, after its closeout/human playthrough sign-off, leaving the
+  Phase 2 plan active).
+- **Plan tick:** every active plan must be real in-flight work. A plan that is
+  completed but still `active` is flagged in the tick (and its closeout tick sets it
+  `inactive`); inactive plans are ignored by the tick's coverage check.
+- **Ownership:** `pm` (project lead) confirms at kickoff and performs the closeout
+  deactivation; `ops` owns the plan control-plane registration/state changes; the human
+  may also toggle state from the dashboard Plans UI.
+
 ## Escalation
 
 Use status `blocked` when: CI is missing entirely, branch protection prevents the

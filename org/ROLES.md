@@ -28,7 +28,7 @@ dispatches, project leads assign contributors, and `triage` decomposes large req
 |---|---|---|---|---|
 | `main` | Lead | Dispatch-only Chief of Staff: interpret inbound work, hand it to the owning agent, report upward | Incoming work with no explicit owner; periodic standup | No (project leads merge) |
 | `clerk` | Staff / advisory | Email clerk: classify ambiguous mail, answer/route, ticket and thread hygiene | Unknown info requests, ambiguous mail, routing questions | No |
-| `pm` | Lead | Project lead for assigned projects: PR triage and policy merge | Projects with `lead: pm` | Yes, under policy |
+| `pm` | Lead | Project lead for assigned projects: PR triage and policy merge; project plan lifecycle (register/activate at plan or phase kickoff, deactivate at DoD closeout) | Projects with `lead: pm` | Yes, under policy |
 | `resources` | Staff / advisory | Role catalog, staffing, workload analysis, onboarding, capability gaps | New role, overload, role overlap, org design, weekly capacity review | No |
 | `triage` | Staff / advisory | Decompose large or ambiguous work into owned subtasks; recommend reassignment | >3 steps, multiple roles/projects, unclear acceptance criteria | No |
 | `scout` | Staff / advisory | Low-context reconnaissance: answer one bounded repository question and return a digest of `path:line` findings, never a transcript or a change | A bounded lookup whose raw reads would cost the caller more than the answer ("where is X defined", "what changed in Y") | No |
@@ -94,7 +94,10 @@ lane health only.
    *Reviewer: optional independent review* above.
 4. **External evidence**: `researcher`; the brief goes back to the requester.
 5. **Large/ambiguous**: `triage` first. It produces the plan; `main` or the project lead
-   dispatches unless the request explicitly authorizes triage to dispatch.
+   dispatches unless the request explicitly authorizes triage to dispatch. A major plan
+   or phase is registered and set `active` on the project dashboard at kickoff and set
+   `inactive` at DoD closeout — see *Project plan lifecycle: `pm` and `ops`* below and
+   [`WORKFLOWS.md` § Project plans](WORKFLOWS.md).
 6. **Unknown info or ambiguous email**: `clerk`. It classifies, answers or routes, and
    keeps the ticket/thread; it does not execute project work.
 7. **Role/capacity questions**: `resources`. It defines roles and spots gaps; it does not
@@ -412,6 +415,25 @@ straddles two agents.
 | `system/agentsctl/static/*`, panel markup/CSS/client JS, panel-scoped read JSON | `frontend` | `ops` (may review for API/auth constraints) |
 | `system/agentsctl/email_html.py`, notification/outbox templates | `frontend` | `ops` |
 | Project static-site shells and styling | `frontend` (or the project's `implementer` when the shell carries app logic) | `ops` |
+
+## Project plan lifecycle: `pm` and `ops`
+
+Registering, activating and deactivating major project plans and phases is a **required
+project-housekeeping step** (`org/WORKFLOWS.md` § *Project plans*; human directive
+`msg_17988516981308cfb64`, 2027-01-02). Plan documents live in the project checkout at a
+discoverable path; multiple plans may be `active` in one project at the same time and
+state is per-plan in `runtime/plans.json`, so activating a new phase never overwrites an
+already-active plan.
+
+- **`pm` (project lead)** checks at kickoff that the plan document is in the project
+  checkout at a discoverable path and `active` on the project dashboard before
+  dispatching work, and at DoD closeout deactivates the finished plan
+  (`./agentsctl plan set <plan-id> --state inactive`) as a required closeout step. The
+  `pm` routine is in `agents/pm/AGENTS.md` § *Plan lifecycle in project housekeeping*.
+- **`ops`** owns plan control-plane registration and state changes (`runtime/plans.json`,
+  `plan register`/`plan set`, repairing missing or wrong state).
+- **The human** may also toggle plan state from the dashboard Plans UI; **`frontend`**
+  owns that UI.
 
 ## Workload decisions
 

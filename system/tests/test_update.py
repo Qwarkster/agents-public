@@ -174,8 +174,9 @@ class UpdateBookkeepingTests(unittest.TestCase):
             calls["created"] = ref
             return {"ok": True, "changed": True, "release": target, "sha": target}
 
-        def fake_activate(settings, name):
+        def fake_activate(settings, name, **kwargs):
             calls["activated"] = name
+            calls["activate_kwargs"] = kwargs
             return {"ok": True, "changed": True, "release": name,
                     "restart_requested": "restart.request"}
 
@@ -189,6 +190,9 @@ class UpdateBookkeepingTests(unittest.TestCase):
             report = update_mod.update(self.settings, restart=True, emit=lines.append)
         self.assertEqual(target, calls["created"])
         self.assertEqual(target, calls["activated"])
+        self.assertEqual(calls["activate_kwargs"].get("by"), "agentsctl update")
+        self.assertIn("agentsctl update", calls["activate_kwargs"].get("reason", ""))
+        self.assertIn("deploy activate", calls["activate_kwargs"].get("reason", ""))
         self.assertEqual("activated", report["release"]["state"])
         self.assertEqual(f"queued:release {target[:12]}", report["restart"])
         self.assertTrue(any("release: activated" in line for line in lines), lines)

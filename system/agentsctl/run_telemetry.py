@@ -971,6 +971,190 @@ def _run_tokens(run: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _run_context(conn, run_id: str) -> dict | None:
+    """Durable row fields needed for resume/token accounting; None if absent."""
+    if not run_id:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, message_id, status, session_id, started_at, mode, tokens_json"
+            " FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        values = dict(row) if hasattr(row, "keys") else dict(zip(
+            ("id", "message_id", "status", "session_id", "started_at", "mode",
+             "tokens_json"),
+            row,
+        ))
+    except (TypeError, ValueError):
+        return None
+    return values
+
+
+def _usage_file_is_cumulative(data, started_at: str) -> bool:
+    """True when usage.json covers a session that started before this run.
+
+    Copilot writes the whole session's cumulative counters on resume; a fresh
+    session's ``sessionStartTime`` is at/after the run's own start. This mirrors
+    ``runner._usage_delta``'s fresh-session check.
+    """
+    if not isinstance(data, dict) or not started_at:
+        return False
+    session_start = str(data.get("sessionStartTime") or "")
+    if not session_start:
+        return False
+    return session_start[:19] < str(started_at)[:19]
+
+
+def _stored_snapshot_is_cumulative(
+    settings, run_id: str, started_at: str, stored_total: int
+) -> bool:
+    """Legacy restarted/paused rows stored the whole session snapshot.
+
+    Older suspend paths wrote the raw cumulative usage into ``tokens_json``
+    (the same total as the run's ``usage.json``). A newer delta snapshot has a
+    different total once earlier runs spent tokens, so equality is a reliable
+    legacy marker and prevents double counting across restart chains.
+    """
+    if stored_total <= 0:
+        return False
+    data = _read_usage_file(settings, run_id)
+    if not data:
+        return False
+    if not _usage_file_is_cumulative(data, started_at):
+        return False
+    snap = _snapshot_from_usage_data(data)
+    return int(snap.get("running_total") or 0) == int(stored_total)
+
+
+def _prior_token_context(
+    conn,
+    settings,
+    run_id: str,
+    *,
+    current_status: str,
+    current_session_id: str,
+    current_started_at: str,
+    message_id: str,
+) -> dict:
+    """Tokens spent by earlier runs of this task when the current run resumes it.
+
+    Scope: seeding activates only for a resumed task (a current restarted/paused
+    run, or any run of a message that has a prior restarted/paused run), so a
+    task that never restarted is byte-for-byte unchanged. Once active, ``total``
+    counts **every** earlier run of the message (restarted, paused, failed,
+    completed), matching the human wording "all runs". Increments are normalised
+    per run so legacy session-cumulative suspend snapshots are not counted twice
+    and cache reads stay inside provider input (counted once).
+    """
+    empty = {"active": False, "total": 0, "same_session": 0}
+    if not run_id or not message_id:
+        return empty
+    try:
+        resumed_ids = stop_policy.prior_resumed_run_ids(
+            conn, message_id, excluding_run_id=run_id
+        )
+    except Exception:
+        resumed_ids = []
+    active = bool(resumed_ids) or current_status in stop_policy.RESUMED_TURN_STATUSES
+    if not active:
+        return empty
+    try:
+        rows = conn.execute(
+            "SELECT id, status, session_id, started_at, tokens_json FROM runs"
+            " WHERE message_id = ? AND id != ? ORDER BY started_at, id",
+            (str(message_id), str(run_id)),
+        ).fetchall()
+    except Exception:
+        return {"active": True, "total": 0, "same_session": 0}
+    by_session: dict[str, int] = {}
+    total = 0
+    have_key = bool(current_started_at)
+    for row in rows:
+        try:
+            values = dict(row) if hasattr(row, "keys") else {
+                "id": row[0],
+                "status": row[1],
+                "session_id": row[2],
+                "started_at": row[3],
+                "tokens_json": row[4],
+            }
+        except Exception:
+            continue
+        prior_id = str(values.get("id") or "")
+        if not prior_id:
+            continue
+        prior_started = str(values.get("started_at") or "")
+        if have_key and (prior_started, prior_id) >= (
+            str(current_started_at), str(run_id)
+        ):
+            continue
+        raw = values.get("tokens_json")
+        tokens = db.loads(raw, {}) if raw is not None else {}
+        if not isinstance(tokens, dict):
+            tokens = {}
+        snap = _snapshot_from_tokens(tokens)
+        stored = int(snap.get("running_total") or 0)
+        session = str(values.get("session_id") or "")
+        prior_cumulative = by_session.get(session, 0) if session else 0
+        cumulative = False
+        if stored > 0 and prior_cumulative > 0:
+            cumulative = _stored_snapshot_is_cumulative(
+                settings, prior_id, prior_started, stored
+            )
+        if cumulative and stored >= prior_cumulative:
+            increment = stored - prior_cumulative
+            if session:
+                by_session[session] = stored
+        else:
+            increment = stored
+            if session:
+                by_session[session] = prior_cumulative + increment
+        total += increment
+    same_session = (
+        by_session.get(str(current_session_id), 0) if current_session_id else 0
+    )
+    return {"active": True, "total": total, "same_session": same_session}
+
+
+def _seed_usage_snapshot(
+    snap: dict,
+    *,
+    active: bool,
+    seed_tokens: bool,
+    prior_total: int,
+    prior_same_session: int,
+    session_cumulative: bool,
+) -> dict:
+    """Replace the run's displayed token total with the resumed task total.
+
+    ``snap``'s ``running_total`` is either this run's own increment or a
+    session-cumulative snapshot (live usage.json / legacy suspend row). When it
+    is cumulative, earlier same-session tokens are already inside it, so only
+    the current increment is added to the prior all-run total. With
+    ``seed_tokens=False`` (History's message payload) the snapshot keeps this
+    run's own increment so the panel's existing sum over runs is not double
+    counted.
+    """
+    if not active:
+        return snap
+    current = int(snap.get("running_total") or 0)
+    if session_cumulative:
+        increment = max(0, current - int(prior_same_session or 0))
+    else:
+        increment = max(0, current)
+    if seed_tokens:
+        snap["running_total"] = max(0, int(prior_total or 0) + increment)
+    else:
+        snap["running_total"] = increment
+    return snap
+
+
 def _prior_turn_seed(conn, run_id: str, turn_limit: int) -> tuple[int, int]:
     """(main, subagent) turns from restarted/paused prior runs of this task.
 
@@ -997,7 +1181,7 @@ def _prior_turn_seed(conn, run_id: str, turn_limit: int) -> tuple[int, int]:
         return 0, 0
 
 
-def for_run(conn, settings, run: dict) -> dict:
+def for_run(conn, settings, run: dict, *, seed_tokens: bool = True) -> dict:
     """Additive telemetry fields for one run payload.
 
     Returns ``{"turns": int, "turn_limit": int, "turn_seed": int,
@@ -1005,15 +1189,50 @@ def for_run(conn, settings, run: dict) -> dict:
     "timing": dict}``.
     ``turn_limit`` is the configured ``stop_policy.turn_budget`` resolved with
     the runner's precedence (0 when disabled). The caller's existing fields
-    are never read from disk paths; the live usage file is only opened for a
-    ``running`` job run and its id is validated.
+    are never read from disk paths; usage files are opened only for validated
+    run ids (the live run's file, or a prior restarted/paused run's file solely
+    to detect a legacy session-cumulative snapshot).
+
+    A resumed task's usage snapshot is seeded with all earlier runs' tokens so
+    Following/run-progress continues instead of resetting to 0. With
+    ``seed_tokens=False`` (History's message payload) the snapshot keeps this
+    run's own increment; the panel already sums runs.
     """
     run_id = _run_id(run)
-    status = str(run.get("status") or "")
+    ctx = _run_context(conn, run_id) or {}
+    status = str(run.get("status") or ctx.get("status") or "")
     live = status == "running"
+    started_at = str(run.get("started_at") or ctx.get("started_at") or "")
+    session_id = str(ctx.get("session_id") or run.get("session_id") or "")
+    message_id = str(ctx.get("message_id") or run.get("message_id") or "")
     tokens = _run_tokens(run)
+    if not tokens and ctx.get("tokens_json"):
+        stored = db.loads(ctx.get("tokens_json"), {})
+        tokens = stored if isinstance(stored, dict) else {}
     turn_limit = stop_policy.turn_budget_for(settings)
     seed_turns, seed_subagent_turns = _prior_turn_seed(conn, run_id, turn_limit)
+    prior_tokens = _prior_token_context(
+        conn,
+        settings,
+        run_id,
+        current_status=status,
+        current_session_id=session_id,
+        current_started_at=started_at,
+        message_id=message_id,
+    )
+    seed_active = bool(prior_tokens.get("active"))
+    prior_total = int(prior_tokens.get("total") or 0)
+    prior_same_session = int(prior_tokens.get("same_session") or 0)
+
+    def seed(snap: dict, *, cumulative: bool) -> dict:
+        return _seed_usage_snapshot(
+            snap,
+            active=seed_active,
+            seed_tokens=seed_tokens,
+            prior_total=prior_total,
+            prior_same_session=prior_same_session,
+            session_cumulative=cumulative,
+        )
 
     if live:
         file_data = _read_usage_file(settings, run_id)
@@ -1029,6 +1248,10 @@ def for_run(conn, settings, run: dict) -> dict:
             )
         )
         if has_file_data:
+            file_cumulative = bool(
+                snap.get("running_total")
+                and _usage_file_is_cumulative(file_data, started_at)
+            )
             turn_starts, subagent_turns, turn_id = _turn_state_full(conn, run_id)
             if not snap.get("modelMetrics") or not snap.get("last_call"):
                 state = _event_state(conn, run_id)
@@ -1039,7 +1262,7 @@ def for_run(conn, settings, run: dict) -> dict:
                 "turns": _turn_number(turn_starts, turn_id) + seed_turns,
                 "subagent_turns": subagent_turns + seed_subagent_turns,
                 "turn_id": turn_id,
-                "usage": snap,
+                "usage": seed(snap, cumulative=file_cumulative),
             }
         else:
             state = _event_state(conn, run_id)
@@ -1047,10 +1270,17 @@ def for_run(conn, settings, run: dict) -> dict:
                 "turns": _turn_number(state["turn_starts"], state["turn_id"]) + seed_turns,
                 "subagent_turns": state["subagent_turn_starts"] + seed_subagent_turns,
                 "turn_id": state["turn_id"],
-                "usage": _snapshot_from_events(state),
+                "usage": seed(_snapshot_from_events(state), cumulative=False),
             }
     else:
         snap = _snapshot_from_tokens(tokens)
+        stored_cumulative = bool(
+            seed_active
+            and snap.get("running_total")
+            and _stored_snapshot_is_cumulative(
+                settings, run_id, started_at, int(snap.get("running_total") or 0)
+            )
+        )
         turn_starts, subagent_turns, turn_id = _turn_state_full(conn, run_id)
         raw_turns = _turn_number(turn_starts, turn_id)
         turns = raw_turns + seed_turns if (raw_turns or seed_turns) else 0
@@ -1082,7 +1312,7 @@ def for_run(conn, settings, run: dict) -> dict:
             "turns": turns,
             "subagent_turns": subagent_turns,
             "turn_id": turn_id,
-            "usage": snap,
+            "usage": seed(snap, cumulative=stored_cumulative),
         }
 
     result["turn_limit"] = turn_limit

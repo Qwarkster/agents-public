@@ -703,7 +703,13 @@ def create_release(settings: Settings, ref: str = "HEAD") -> dict:
             "path": str(target), "checks": checks}
 
 
-def activate(settings: Settings, release: str) -> dict:
+def activate(
+    settings: Settings,
+    release: str,
+    *,
+    reason: str | None = None,
+    by: str = "deploy",
+) -> dict:
     # The symlink swap changes what systemd runs, so a standalone ``deploy
     # activate`` must refuse an agent/CI shell just like apply, gate and
     # rollback. This runs before any release lookup or mutation.
@@ -748,7 +754,11 @@ def activate(settings: Settings, release: str) -> dict:
     _save_state(settings, active=name, previous=previous)
     ledger_append(settings, name, name, "activated")
     from . import restart as restart_mod
-    request = restart_mod.request(settings, reason=f"deploy activate {name[:12]}", by="deploy")
+    request = restart_mod.request(
+        settings,
+        reason=reason or f"deploy activate {name[:12]}",
+        by=by,
+    )
     return {"ok": True, "changed": True, "release": name, "previous": previous,
             "current": str(link), "restart_requested": str(request)}
 

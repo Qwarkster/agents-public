@@ -987,6 +987,7 @@ reuses the original root id so history stays on one thread.
 | Feature or substantial bug | `implementer` | implementer → tests/PR → reviewer → lead merge | PR merged, tests green, policy satisfied |
 | Project investigation/registration | `generalist` | inspect path → project notes → proposed `org.json` entry → human approval → single-entry registry PR (`Org.load` + `check_registry_canary.py`) → `pm` merge | project registered or rejected |
 | New project from scratch (`[PROJECT] new`) | `generalist` (step 5 sandbox grant stays `ops`) | intake → GitHub remote → scaffold → registry PR → grant → verify → report | repo live first, local tests green, policy registered, report sent |
+| Major plan/phase kickoff or closeout | project lead (`pm`); `ops` control plane | plan doc in the project checkout at a discoverable path → `./agentsctl plan register --project <slug> --path <rel> --state active` (or dashboard control) → `./agentsctl plan list --project <slug>`; at DoD → `./agentsctl plan set <plan-id> --state inactive` | kickoff: plan listed `active` on the project dashboard before dispatch; closeout: finished plan listed `inactive` and sibling active plans untouched |
 | Sandbox grant request | any agent | `workspace add` → `workspace list` → continue same run | grant confirmed and reported |
 | PR review | `reviewer` | reviewer verdict → author fixes or lead merges | verdict posted; blocking issues fixed |
 | Unexpected run outcome (deviation) | supervisor guard → `reviewer` (fallback `generalist`) | guard flags D1–D6 → `[DEVIATION]` item → verdict → fix by `ops`/owner → re-verify → close | verdict recorded and deviation cleared; defect fixed or false positive sent to `resources` |
@@ -2077,6 +2078,48 @@ line. A covered-only tick finishes `done` with the checked no-work assertion
 `No work: 0 uncovered active plans, verified via ./agentsctl plan has-work --json`
 and cites its journal entry.
 
+### Plan lifecycle is required project housekeeping (kickoff + closeout)
+
+Human directive `msg_17988516981308cfb64` (2027-01-02): registering, activating and
+deactivating major plans and phases is a **required project-housekeeping step**, not
+optional polish. Multiple plans may be `active` in one project at the same time (for
+example two phases, or parallel workstreams); plan state is per-plan in
+`runtime/plans.json`, so activating a new phase never overwrites an already-active
+plan, and every active plan must reflect real in-flight work.
+
+**Kickoff (major plan or phase start) — required before work is dispatched:**
+
+1. **Plan document in the project checkout.** The plan lives in the project checkout
+   at a discoverable path (the discovery patterns above: `PLAN.md`/`PLANS.md`/
+   `ROADMAP.md`, any markdown under `docs/plans/` or `plans/`, or a root/`docs/`
+   file whose name carries a plan/plans/roadmap token). A plan that exists only in an
+   agent workspace or artifact is not discoverable.
+2. **Register and activate.** Either
+   `./agentsctl plan register --project <slug> --path <rel> --state active`
+   or the dashboard Plans control for that plan. Confirm with
+   `./agentsctl plan list --project <slug>` that the plan shows `active`; it then
+   appears on the project dashboard and is covered by the `pm` plan tick.
+3. **Never toggle a sibling plan.** Activating a new phase leaves every
+   already-active plan in the same project `active`.
+
+**DoD closeout (plan or phase complete) — required closeout step:**
+
+1. **Deactivate the finished plan.** Run
+   `./agentsctl plan set <plan-id> --state inactive` (or toggle it inactive on the
+   dashboard) as part of closeout, so the plan tick stops treating it as active work
+   and stops creating or reviving covering tasks for it.
+2. **Sibling plans stay untouched.** Deactivating one plan never changes another
+   plan's state.
+3. **Plan tick flags drift.** A completed plan that is still `active` is flagged by
+   the `pm` plan tick; its closeout tick sets it `inactive`.
+
+**Owners:** `pm` (project lead) checks the plan is active at kickoff and performs or
+confirms the deactivation at DoD closeout; `ops` owns plan control-plane registration
+and state changes (`runtime/plans.json`, `plan register`/`plan set`, and repairing
+missing or wrong state); the human may also toggle plan state from the dashboard
+Plans UI. `pm`'s routine is in `agents/pm/AGENTS.md` § *Plan lifecycle in project
+housekeeping*.
+
 ## Worktrees and commits
 
 Never commit in the shared root `/home/user/projects/agents`: its branch HEAD moves under
@@ -2593,6 +2636,14 @@ from the estimate.
 emailed report is due): a single-PR fix; a one-off report/artifact request
 with no follow-on work; a routine triage/merge tick; a single-agent
 investigation finished in one run. Two criteria do not make a major task.
+
+**Plan/phase closeout is required and separate from the opt-in report ceremony.**
+When the closing work completes a registered project plan or phase, `pm` (project
+lead) deactivates that plan as a required closeout step — even when no PDF or emailed
+`[DONE]` report was requested: `./agentsctl plan set <plan-id> --state inactive`.
+Until it is `inactive`, the plan tick keeps treating the finished plan as active work
+and may create or revive tasks for it. Sibling active plans in the same project are
+not touched; see *Project plans* above.
 
 ### Required outputs, only when the human requested a report or closeout
 

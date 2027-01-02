@@ -631,6 +631,30 @@ class WebMessagesTests(unittest.TestCase):
         self.assertEqual(body["runs"][-1]["usage"]["last_call"], 2620)
         self.assertEqual(body["runs"][-1]["usage"]["requests"], 5)
 
+    def test_resumed_task_api_payload_sums_runs_and_following_seeds(self) -> None:
+        self.add("msg_resumed_tokens", state="done", completed_at="2026-01-05T00:10:00Z")
+        self._run(
+            "run_prev_tok", "msg_resumed_tokens", status="restarted",
+            tokens={"inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 80},
+            started_at="2026-01-05T00:00:00Z", ended_at="2026-01-05T00:01:00Z",
+        )
+        self._run(
+            "run_cur_tok", "msg_resumed_tokens", status="completed",
+            tokens={"inputTokens": 50, "outputTokens": 5, "cacheReadTokens": 40},
+            started_at="2026-01-05T00:02:00Z", ended_at="2026-01-05T00:03:00Z",
+        )
+        self.conn.commit()
+        status, body = self.get("/api/messages/msg_resumed_tokens")
+        self.assertEqual(status, 200, body)
+        # History sums per-run values without double counting resumed runs.
+        per_run = [run["usage"]["running_total"] for run in body["runs"]]
+        self.assertEqual(per_run, [110, 55])
+        self.assertEqual(sum(per_run), 165)
+        # Following/usage reports the resumed task's cumulative total.
+        status, usage = self.get("/api/runs/run_cur_tok/usage")
+        self.assertEqual(status, 200, usage)
+        self.assertEqual(usage["running_total"], 165)
+
     def test_live_acp_run_derives_tokens_from_events(self) -> None:
         self.add("msg_acp", state="running")
         self._run("run_acp", "msg_acp", status="running", mode="acp")

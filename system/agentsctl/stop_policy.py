@@ -75,8 +75,13 @@ DEFAULT_NOTICE_IN_PROMPT = False
 DEFAULT_IN_BAND_NOTICES = False
 #: Seconds a queued supervisor restart waits for active runs to checkpoint and
 #: end their turn before the graceful SIGTERM ladder takes over. Bounded so a
-#: long run can never hold a restart indefinitely.
-DEFAULT_RESTART_GRACE_SECONDS = 120
+#: long run can never hold a restart indefinitely. 120s was too short for
+#: job-mode runs: the in-band notice only lands at the next postToolUse hook,
+#: and observed p90 silence between events is ~164s, so every hourly restart
+#: force-stopped active runs at the deadline (33/53 interrupted runs, 18 with
+#: only a fallback checkpoint on 2027-01-01). 300s leaves room for one long
+#: tool call while still bounding the drain.
+DEFAULT_RESTART_GRACE_SECONDS = 300
 #: Extra seconds allowed after every active run has checkpointed for its turn
 #: to end cleanly before the restart proceeds anyway.
 DEFAULT_RESTART_FINISH_GRACE_SECONDS = 15
@@ -419,7 +424,9 @@ class TurnBudget:
     ``seed`` (plus the subagent seed fields) lets a resumed run continue the
     cumulative count of a task that a supervisor restart or operator pause
     suspended; see :func:`prior_resumed_turns`. A normal run seeds nothing and
-    behaves exactly as before.
+    behaves exactly as before. A seeded budget's wrap-up notice also discloses
+    the carried-over share so a resumed run can see how much of its cumulative
+    turns came from the interrupted attempt.
     """
 
     def __init__(
@@ -431,7 +438,8 @@ class TurnBudget:
         seed_subagent_turns_by_agent: dict[str, int] | None = None,
     ) -> None:
         self.limit = max(0, int(turns or 0))
-        self.count = max(0, int(seed or 0))
+        self.seed = max(0, int(seed or 0))
+        self.count = self.seed
         self.subagent_turns = max(0, int(seed_subagent_turns or 0))
         self.subagent_turns_by_agent: dict[str, int] = {}
         for agent_key, value in (seed_subagent_turns_by_agent or {}).items():
@@ -455,6 +463,16 @@ class TurnBudget:
         return max(1, self.limit - 2)
 
     def wrap_up_text(self) -> str:
+        if self.seed > 0:
+            attempt_turns = max(0, self.count - self.seed)
+            return (
+                f"Turn budget: this run has used {self.count} of {self.limit} model turns "
+                f"({self.seed} carried over from a prior interrupted attempt; "
+                f"{attempt_turns} this attempt). "
+                "Stop starting new work and wrap up now: write result.json via "
+                "`./agentsctl finish` BEFORE finishing the current step, then end the "
+                "run. Unfinished work will be picked up by the next tick."
+            )
         return (
             f"Turn budget: this run has used {self.count} of {self.limit} model turns. "
             "Stop starting new work and wrap up now: finish the current step, then "
@@ -644,9 +662,14 @@ class TurnBudget:
 RESUMED_TURN_STATUSES: tuple[str, ...] = ("restarted", "paused")
 
 
-def _prior_resumed_run_ids(
+def prior_resumed_run_ids(
     conn, message_id: str, excluding_run_id: str | None
 ) -> list[str]:
+    """Ids of restarted/paused runs of a task before the current attempt.
+
+    Shared by turn seeding and token-telemetry seeding so both resume checks
+    use one definition of a resumed task.
+    """
     if conn is None or not message_id:
         return []
     sql = "SELECT id FROM runs WHERE message_id = ? AND status IN (?, ?)"
@@ -668,6 +691,10 @@ def _prior_resumed_run_ids(
         if value:
             run_ids.append(str(value))
     return run_ids
+
+
+#: Backwards-compatible alias for callers/tests using the old private name.
+_prior_resumed_run_ids = prior_resumed_run_ids
 
 
 def _stored_turn_event(row_type: str, payload, agent_id) -> dict:
@@ -702,7 +729,7 @@ def prior_resumed_turns(
     database read error counts as zero and never fails a run.
     """
     seed: dict = {"turns": 0, "subagent_turns": 0, "subagent_turns_by_agent": {}}
-    for prior_run_id in _prior_resumed_run_ids(conn, message_id, excluding_run_id):
+    for prior_run_id in prior_resumed_run_ids(conn, message_id, excluding_run_id):
         try:
             rows = conn.execute(
                 "SELECT type, payload, agent_id FROM events"
