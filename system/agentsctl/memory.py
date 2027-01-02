@@ -278,7 +278,9 @@ def capture_human_answers(
         rows = conn.execute(
             "SELECT id, sender, recipient, type, subject, body, refs_json,"
             " created_at FROM messages WHERE recipient = ? AND type = 'answer'"
-            " ORDER BY created_at ASC, id ASC",
+            # rowid is insertion order: ids are msg_<ms><random>, so id
+            # ordering is random between rows sharing a created_at second.
+            " ORDER BY created_at ASC, rowid ASC",
             (agent,),
         ).fetchall()
     except sqlite3.Error:
