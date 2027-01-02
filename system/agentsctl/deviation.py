@@ -263,20 +263,27 @@ PR_GREEN_CLAIM = re.compile(
 )
 # An artifact description that reports the cited PR closed or superseded, e.g.
 # "CLOSED at 2026-11-30T00:40:39Z", "closed unmerged", "closed by pm",
-# "never merged", "superseded", "supersession by merged PR #M". Only
-# passive/noun forms: active-voice "supersedes #218" names the replacement,
-# not the cited PR's closure.
+# "never merged", "superseded", "supersession by merged PR #M", "Retired red
+# public mirror PR". Retirement is the public-sync closure verb
+# (public_sync.retire_pending closes the PR as "Retired by public-sync
+# operator"), so it is closure wording rather than an open/merged claim. Only
+# passive/noun forms, plus active "retire #N"/URL with the PR as its object:
+# active-voice "supersedes #218" names the replacement, not the cited PR's
+# closure.
 PR_CLOSED_DECLARATION = re.compile(
     r"\bclosed\b|\bnever merged\b"
-    r"|\bsuperseded\b|\bsupersess(?:ion|ions)\b",
+    r"|\bsuperseded\b|\bsupersess(?:ion|ions)\b"
+    r"|\bretir(?:ed|ing|ement)\b"
+    r"|\bretire\s+(?:#\d+\b|https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+\b)",
     re.IGNORECASE,
 )
 # The narrower summary-side closure report: "closed at <ts>", "closed unmerged",
 # "closing #N as superseded", "never merged", imperative "should close #N" /
-# "close #N", and supersession "superseded" / "supersession", but not
-# "closed the loop" / "close the loop" / "close a gap" (a closure needs a PR
-# object, not an arbitrary one). Attributable to the nearest PR reference in the
-# claim's own sentence.
+# "close #N", supersession "superseded" / "supersession", and retirement
+# "was retired through <sha>" / "retiring #N" / "retire #N", but not "closed
+# the loop" / "close the loop" / "close a gap" / "retired the cap" (a closure
+# needs a PR object, not an arbitrary one). Attributable to the nearest PR
+# reference in the claim's own sentence.
 PR_SUMMARY_CLOSED_DECLARATION = re.compile(
     r"\bnever merged\b"
     r"|\bclos(?:ed|ing)\b(?!\s+(?:the|a|an|its|our|this|that|these|those|out|off)\b)"
@@ -286,7 +293,12 @@ PR_SUMMARY_CLOSED_DECLARATION = re.compile(
     r"\bclose\s+(?:#\d+\b|https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+\b)"
     r"|\b(?:is|was|are|were)\s+(?:now\s+)?(?:[\w-]+\s+and\s+)?superseded\b"
     r"|\bsuperseded\b"
-    r"|\bsupersess(?:ion|ions)\b",
+    r"|\bsupersess(?:ion|ions)\b"
+    r"|\bretir(?:ed|ing|ement)\b(?!\s+(?:the|a|an|its|our|this|that|these|those|out|off)\b)"
+    r"|\b(?:should|must|please|will)\s+retire\s+"
+    r"(?:#\d+\b|https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+\b)"
+    r"|(?<!can )(?<!cannot )(?<!could )(?<!may )(?<!might )(?<!would )(?<!to )"
+    r"\bretire\s+(?:#\d+\b|https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+\b)",
     re.IGNORECASE,
 )
 # A positive claim that a PR is open or merged. Attributed to the nearest PR
