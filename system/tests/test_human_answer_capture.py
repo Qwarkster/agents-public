@@ -209,6 +209,50 @@ class HumanAnswerCaptureTests(unittest.TestCase):
         self.assertEqual(1, meta["human_answers_items"])
         self.assertEqual(1, prompt.count("PREF-SAME-ANSWER"))
 
+    def test_duplicate_answer_keeps_earliest_insert_despite_id_order(self) -> None:
+        # Same-second enqueues share created_at; ids are msg_<ms><random>, so
+        # the earliest insert can sort after the later one lexicographically.
+        first = inbox.enqueue(
+            self.conn,
+            Envelope.from_dict(
+                {
+                    "to": "main",
+                    "from": "human",
+                    "type": "answer",
+                    "subject": "[ANSWER] msg_q A",
+                    "body": "PREF-SAME-ANSWER id order dedupe",
+                    "id": "msg_1798850943027ffffff",
+                    "created_at": "2027-01-02T00:49:03Z",
+                }
+            ),
+            self.mailbox,
+            ["main"],
+        )
+        second = inbox.enqueue(
+            self.conn,
+            Envelope.from_dict(
+                {
+                    "to": "main",
+                    "from": "human",
+                    "type": "answer",
+                    "subject": "[ANSWER] msg_q B",
+                    "body": "PREF-SAME-ANSWER id order dedupe",
+                    "id": "msg_1798850943027100000",
+                    "created_at": "2027-01-02T00:49:03Z",
+                }
+            ),
+            self.mailbox,
+            ["main"],
+        )
+        self.assertNotEqual(first, second)
+        self.assertLess(second, first)
+
+        self.build(self.org(human_answers=True))
+
+        stored = memory.load_human_answers(self.profile)
+        self.assertEqual(1, len(stored))
+        self.assertEqual(first, stored[0]["message_id"])
+
     def test_non_human_message_is_ignored(self) -> None:
         self.enqueue_answer(
             "NON-HUMAN-ANSWER should not be captured",
