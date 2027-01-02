@@ -26,6 +26,16 @@ def _turn(kind: str = "assistant.turn_start") -> dict:
     return {"type": kind}
 
 
+def _tokens(*, input_tokens: int, output_tokens: int, cache_read: int = 0) -> dict:
+    return {
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "cacheReadTokens": cache_read,
+        "cacheWriteTokens": 0,
+        "reasoningTokens": 0,
+    }
+
+
 class TurnBudgetTests(unittest.TestCase):
     def test_disabled_budget_counts_nothing(self) -> None:
         budget = stop_policy.TurnBudget(0)
@@ -662,20 +672,32 @@ class ResumedTurnSeedBase(unittest.TestCase):
         *,
         message_id: str | None = None,
         stop_cause: str | None = None,
+        tokens: dict | None = None,
+        session_id: str | None = None,
+        started_at: str | None = None,
+        mode: str = "job",
     ) -> None:
         self.conn.execute(
             "INSERT INTO runs(id, message_id, agent, project, mode, status,"
-            " stop_cause, transcript_path, started_at)"
-            " VALUES (?, ?, 'ops', NULL, 'job', ?, ?, ?, ?)",
+            " stop_cause, transcript_path, started_at, session_id, tokens_json)"
+            " VALUES (?, ?, 'ops', NULL, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
                 message_id or self.message_id,
+                mode,
                 status,
                 stop_cause,
                 str(self.home / f"{run_id}.jsonl"),
-                db.iso(),
+                started_at or db.iso(),
+                session_id,
+                json.dumps(tokens) if tokens is not None else None,
             ),
         )
+
+    def write_usage(self, run_id: str, payload: dict) -> None:
+        out_dir = self.settings.out_dir / run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "usage.json").write_text(json.dumps(payload), encoding="utf-8")
 
     def add_event(self, run_id: str, seq: int, event: dict) -> None:
         self.conn.execute(
@@ -903,6 +925,230 @@ class ResumedTurnTelemetryTests(ResumedTurnSeedBase):
         self.assertEqual(telemetry["turns"], 4)
         self.assertEqual(telemetry["turn_seed"], 3)
         self.assertEqual(telemetry["subagent_turns"], 2)
+
+
+class ResumedTokenTelemetryTests(ResumedTurnSeedBase):
+    """Resumed token totals continue across prior runs, counted cache-once."""
+
+    def test_resumed_run_seeds_tokens_from_prior_restarted_and_paused_runs(self) -> None:
+        self.add_run(
+            "run_prev1", "restarted", stop_cause="restart",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=100, output_tokens=10, cache_read=80),
+        )
+        self.add_run(
+            "run_prev2", "paused",
+            started_at="2027-01-01T02:00:00Z",
+            tokens=_tokens(input_tokens=200, output_tokens=20, cache_read=160),
+        )
+        self.add_run(
+            "run_cur", "completed",
+            started_at="2027-01-01T03:00:00Z",
+            tokens=_tokens(input_tokens=50, output_tokens=5, cache_read=40),
+        )
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "completed", "mode": "job"},
+        )
+        # 110 + 220 + 55; cacheReadTokens is inside inputTokens (counted once).
+        self.assertEqual(telemetry["usage"]["running_total"], 385)
+        unseeded = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "completed", "mode": "job"},
+            seed_tokens=False,
+        )
+        self.assertEqual(unseeded["usage"]["running_total"], 55)
+
+    def test_no_restart_run_token_total_is_unchanged(self) -> None:
+        self.add_run(
+            "run_done", "completed",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=1000, output_tokens=100, cache_read=800),
+        )
+        self.add_run(
+            "run_cur", "running",
+            started_at="2027-01-01T02:00:00Z",
+        )
+        self.add_event("run_cur", 1, {
+            "type": "assistant.message",
+            "data": {"turnId": "0", "inputTokens": 100, "outputTokens": 10},
+        })
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["usage"]["running_total"], 110)
+        self.assertEqual(telemetry["turn_seed"], 0)
+
+    def test_chained_legacy_restart_snapshots_sum_without_double_counting(self) -> None:
+        self.add_run(
+            "run_r1", "restarted", stop_cause="restart", session_id="sess-a",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=100, output_tokens=10, cache_read=80),
+        )
+        self.write_usage("run_r1", {
+            "sessionStartTime": "2027-01-01T01:00:01.000Z",
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 80,
+            }}},
+        })
+        self.add_run(
+            "run_r2", "restarted", stop_cause="restart", session_id="sess-a",
+            started_at="2027-01-01T02:00:00Z",
+            # Legacy suspend row stored the whole session cumulative total.
+            tokens=_tokens(input_tokens=300, output_tokens=30, cache_read=240),
+        )
+        self.write_usage("run_r2", {
+            "sessionStartTime": "2027-01-01T01:00:01.000Z",
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 300, "outputTokens": 30, "cacheReadTokens": 240,
+            }}},
+        })
+        self.add_run(
+            "run_cur", "completed", session_id="sess-a",
+            started_at="2027-01-01T03:00:00Z",
+            tokens=_tokens(input_tokens=50, output_tokens=5, cache_read=40),
+        )
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "completed", "mode": "job"},
+        )
+        # run_r1 110 + run_r2 delta 220 + current 55 = 385, never 110+330+55.
+        self.assertEqual(telemetry["usage"]["running_total"], 385)
+        increments = []
+        for rid, status in (
+            ("run_r1", "restarted"),
+            ("run_r2", "restarted"),
+            ("run_cur", "completed"),
+        ):
+            hist = run_telemetry.for_run(
+                self.conn, self.settings,
+                {"id": rid, "status": status, "mode": "job"},
+                seed_tokens=False,
+            )
+            increments.append(hist["usage"]["running_total"])
+        # History sums the per-run increments to the same task total.
+        self.assertEqual(increments, [110, 220, 55])
+        self.assertEqual(sum(increments), 385)
+
+    def test_live_resumed_event_fold_includes_prior_tokens(self) -> None:
+        self.add_run(
+            "run_prev", "restarted", stop_cause="restart",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=100, output_tokens=10, cache_read=80),
+        )
+        self.add_run(
+            "run_cur", "running",
+            started_at="2027-01-01T02:00:00Z",
+        )
+        self.add_event("run_cur", 1, {
+            "type": "assistant.message",
+            "data": {"turnId": "0", "inputTokens": 100, "outputTokens": 10},
+        })
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["usage"]["running_total"], 220)
+
+    def test_live_resumed_cumulative_usage_file_is_not_double_counted(self) -> None:
+        self.add_run(
+            "run_prev", "restarted", stop_cause="restart", session_id="sess-b",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=100, output_tokens=10, cache_read=80),
+        )
+        self.add_run(
+            "run_cur", "running", session_id="sess-b",
+            started_at="2027-01-01T02:00:00Z",
+        )
+        self.write_usage("run_cur", {
+            "sessionStartTime": "2027-01-01T01:00:01.000Z",
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 180, "outputTokens": 20, "cacheReadTokens": 140,
+            }}},
+        })
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["usage"]["running_total"], 200)
+
+    def test_live_resumed_fresh_usage_file_adds_prior_tokens(self) -> None:
+        self.add_run(
+            "run_prev", "restarted", stop_cause="restart",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=100, output_tokens=10, cache_read=80),
+        )
+        self.add_run(
+            "run_cur", "running",
+            started_at="2027-01-01T02:00:00Z",
+        )
+        self.write_usage("run_cur", {
+            "sessionStartTime": "2027-01-01T02:00:01.000Z",
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 50, "outputTokens": 10, "cacheReadTokens": 40,
+            }}},
+        })
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "running", "mode": "job"},
+        )
+        self.assertEqual(telemetry["usage"]["running_total"], 170)
+
+    def test_suspend_token_helper_stores_per_run_delta_for_job_runs(self) -> None:
+        self.add_run(
+            "run_prev_susp", "completed", session_id="sess-d",
+            started_at="2027-01-01T00:00:00Z",
+        )
+        self.write_usage("run_prev_susp", {
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 80, "outputTokens": 5, "cacheReadTokens": 64,
+            }}},
+        })
+        self.add_run(
+            "run_susp", "running", session_id="sess-d",
+            started_at="2027-01-01T01:00:00Z",
+        )
+        usage = {
+            "sessionStartTime": "2027-01-01T00:00:01.000Z",
+            "modelMetrics": {"m": {"usage": {
+                "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 80,
+            }}},
+        }
+        tokens = runner._summarise_usage(usage)
+        delta = runner._finished_run_tokens(
+            self.conn, self.settings, "run_susp", usage, tokens
+        )
+        self.assertEqual(delta["inputTokens"], 20)
+        self.assertEqual(delta["outputTokens"], 5)
+        self.assertEqual(delta["cacheReadTokens"], 16)
+
+        self.add_run(
+            "run_acp_susp", "running", session_id="sess-d", mode="acp",
+            started_at="2027-01-01T01:00:00Z",
+        )
+        acp_tokens = runner._summarise_usage(usage)
+        unchanged = runner._finished_run_tokens(
+            self.conn, self.settings, "run_acp_susp", usage, acp_tokens
+        )
+        self.assertIs(unchanged, acp_tokens)
+
+    def test_cache_read_is_counted_once_in_seeded_total(self) -> None:
+        self.add_run(
+            "run_prev", "restarted", stop_cause="restart",
+            started_at="2027-01-01T01:00:00Z",
+            tokens=_tokens(input_tokens=1000, output_tokens=100, cache_read=900),
+        )
+        self.add_run(
+            "run_cur", "completed",
+            started_at="2027-01-01T02:00:00Z",
+            tokens=_tokens(input_tokens=500, output_tokens=50, cache_read=450),
+        )
+        telemetry = run_telemetry.for_run(
+            self.conn, self.settings,
+            {"id": "run_cur", "status": "completed", "mode": "job"},
+        )
+        self.assertEqual(telemetry["usage"]["running_total"], 1650)
 
 
 if __name__ == "__main__":

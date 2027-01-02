@@ -644,9 +644,14 @@ class TurnBudget:
 RESUMED_TURN_STATUSES: tuple[str, ...] = ("restarted", "paused")
 
 
-def _prior_resumed_run_ids(
+def prior_resumed_run_ids(
     conn, message_id: str, excluding_run_id: str | None
 ) -> list[str]:
+    """Ids of restarted/paused runs of a task before the current attempt.
+
+    Shared by turn seeding and token-telemetry seeding so both resume checks
+    use one definition of a resumed task.
+    """
     if conn is None or not message_id:
         return []
     sql = "SELECT id FROM runs WHERE message_id = ? AND status IN (?, ?)"
@@ -668,6 +673,10 @@ def _prior_resumed_run_ids(
         if value:
             run_ids.append(str(value))
     return run_ids
+
+
+#: Backwards-compatible alias for callers/tests using the old private name.
+_prior_resumed_run_ids = prior_resumed_run_ids
 
 
 def _stored_turn_event(row_type: str, payload, agent_id) -> dict:
@@ -702,7 +711,7 @@ def prior_resumed_turns(
     database read error counts as zero and never fails a run.
     """
     seed: dict = {"turns": 0, "subagent_turns": 0, "subagent_turns_by_agent": {}}
-    for prior_run_id in _prior_resumed_run_ids(conn, message_id, excluding_run_id):
+    for prior_run_id in prior_resumed_run_ids(conn, message_id, excluding_run_id):
         try:
             rows = conn.execute(
                 "SELECT type, payload, agent_id FROM events"

@@ -1856,6 +1856,33 @@ def _summarise_usage(usage: dict, tier: str | None = None) -> dict:
     return totals
 
 
+def _finished_run_tokens(
+    conn, settings: Settings, run_id: str, usage: dict, tokens: dict
+) -> dict:
+    """Per-run tokens for a suspended job run.
+
+    The Copilot usage file is session-cumulative on resume, so a pause/restart
+    suspension must store this run's delta like a normal completion. Otherwise
+    ``tokens_json`` rows for a restart chain repeat earlier runs' tokens and
+    metrics/history/task totals double count them.
+    """
+    try:
+        row = conn.execute(
+            "SELECT mode, started_at FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+    except Exception:
+        row = None
+    if row is None:
+        return tokens
+    mode = row["mode"] if hasattr(row, "keys") else row[0]
+    started_at = row["started_at"] if hasattr(row, "keys") else row[1]
+    if str(mode or "") != "job":
+        return tokens
+    return _usage_delta(
+        conn, settings, run_id, str(started_at or ""), usage or {}, tokens
+    )
+
+
 def _read_usage(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -5602,6 +5629,9 @@ def _suspend_for_pause(
         fallback_text=fallback_text,
     )
     tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    tokens = _finished_run_tokens(
+        conn, settings, run_id, execution.usage or {}, tokens
+    )
     credits = tokens.get("totalNanoAiu")
     summary = str(checkpoint.get("summary") or "").strip() or (
         "paused; resume continues in the same session"
@@ -5724,6 +5754,9 @@ def _suspend_for_restart(
         if current is None or current["state"] != "queued":
             return None
     tokens = _summarise_usage(execution.usage or {}, tier=agent.tier)
+    tokens = _finished_run_tokens(
+        conn, settings, run_id, execution.usage or {}, tokens
+    )
     credits = tokens.get("totalNanoAiu")
     stop_cause = stop_policy.RESTART
     summary = str(checkpoint.get("summary") or "").strip() or (
