@@ -2493,6 +2493,125 @@ class EvaluateTests(unittest.TestCase):
         )
         self.assertEqual([item.trigger for item in findings], ["D6"])
 
+    def test_d6_retired_public_mirror_pr_reported_closed_is_clean(self) -> None:
+        # deviation.d6-retired-closure-wording-false-positive-2027-01-02:
+        # run_1798862795194ac12e7 truthfully reported agents-public#18 retired
+        # by public_sync.retire_pending ("Retired red public mirror PR" /
+        # "agents-public#18 was retired through 1f1d55a"). Retirement is the
+        # public-sync closure verb, not a positive open/merged claim.
+        url = "https://github.com/Qwarkster/agents-public/pull/18"
+        states = {
+            url: {"state": "CLOSED", "statusCheckRollup": []},
+            "https://github.com/Qwarkster/agents/pull/1992": {
+                "state": "MERGED",
+                "statusCheckRollup": [],
+            },
+            "https://github.com/Qwarkster/agents-public/pull/19": {
+                "state": "MERGED",
+                "statusCheckRollup": [],
+            },
+            "https://github.com/Qwarkster/agents-public/pull/20": {
+                "state": "MERGED",
+                "statusCheckRollup": [],
+            },
+        }
+        summary = (
+            "agents-public#18 was retired through 1f1d55a after verify-tree "
+            "green, private fix PR #1992 merged, and public #19 merged and "
+            "public #20 merged green."
+        )
+        result = Result(
+            summary=summary,
+            artifacts=[
+                {
+                    "type": "url",
+                    "url": url,
+                    "description": "Retired red public mirror PR",
+                },
+                {
+                    "type": "pr",
+                    "url": "https://github.com/Qwarkster/agents/pull/1992",
+                    "description": "Fix human-answer dedupe ordering; merged 49da32f",
+                },
+                {
+                    "type": "url",
+                    "url": "https://github.com/Qwarkster/agents-public/pull/19",
+                    "description": "Catch-up mirror PR, merged 6a70b11",
+                },
+                {
+                    "type": "url",
+                    "url": "https://github.com/Qwarkster/agents-public/pull/20",
+                    "description": "Mirror PR with fix 49da32f, merged a4b921f",
+                },
+            ],
+        )
+        self.assertTrue(deviation._declared_closed(result.artifacts[0]))
+        self.assertTrue(deviation._summary_declares_closed(summary, url))
+        self.assertFalse(deviation._summary_claims_open_or_merged(summary, url))
+        findings = deviation.evaluate(
+            result,
+            message(type="report", project=None),
+            pr_state_checker=lambda candidate: states.get(candidate),
+        )
+        self.assertNotIn("D6", [item.trigger for item in findings])
+
+    def test_d6_retired_closure_with_positive_open_or_merged_claim_deviates(self) -> None:
+        # Retirement wording only excuses the closed citation when the summary
+        # does not also claim the PR open/merged.
+        url = "https://github.com/o/r/pull/18"
+        for claim in ("is merged", "still open"):
+            with self.subTest(claim=claim):
+                result = Result(
+                    summary=(
+                        "agents-public#18 was retired through 1f1d55a, "
+                        f"but #18 {claim}."
+                    ),
+                    artifacts=[
+                        {
+                            "type": "pr",
+                            "url": url,
+                            "description": "Retired red public mirror PR",
+                        }
+                    ],
+                )
+                findings = deviation.evaluate(
+                    result,
+                    message(type="report", project=None),
+                    pr_state_checker=lambda candidate: {
+                        "state": "CLOSED",
+                        "statusCheckRollup": [],
+                    },
+                )
+                self.assertEqual([item.trigger for item in findings], ["D6"])
+                self.assertIn("summary claims", findings[0].observed)
+
+    def test_d6_retired_word_without_pr_reference_stays_unattributed(self) -> None:
+        # "cap retired" / "retired the old flag" is not a closure report for
+        # the cited PR: attribution needs the PR reference in the claim's own
+        # sentence, and the object lookahead excludes arbitrary objects.
+        url = "https://github.com/o/r/pull/18"
+        for summary in (
+            "The turn cap retired after the rollout. Reviewed PR #18 at 1f1d55a.",
+            "Retired the old flag before #18 was reviewed.",
+        ):
+            with self.subTest(summary=summary):
+                self.assertFalse(deviation._summary_declares_closed(summary, url))
+                result = Result(
+                    summary=summary,
+                    artifacts=[
+                        {"type": "pr", "url": url, "description": "review at 1f1d55a"}
+                    ],
+                )
+                findings = deviation.evaluate(
+                    result,
+                    message(type="report", project=None),
+                    pr_state_checker=lambda candidate: {
+                        "state": "CLOSED",
+                        "statusCheckRollup": [],
+                    },
+                )
+                self.assertEqual([item.trigger for item in findings], ["D6"])
+
     def test_d6_unreadable_pr_is_unknown_not_a_deviation(self) -> None:
         result = Result(
             summary="PR green",
