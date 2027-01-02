@@ -1675,5 +1675,36 @@ class ResumeTurnPositionTests(RestartResumeBase):
         self.assertEqual(prompt.count("4 turns remain"), 2)
 
 
+class RestartNoticeWordingTests(unittest.TestCase):
+    def _assert_stand_down_contract(self, text: str) -> None:
+        self.assertIn("first action is to write the checkpoint JSON now", text)
+        self.assertIn("Then stop: end your turn immediately after the checkpoint write", text)
+        self.assertIn("no further tool calls", text)
+        self.assertIn("end your turn", text)
+        self.assertIn("not even quick ones", text)
+        self.assertIn("finish only that single one and begin nothing else", text)
+        self.assertIn('if state is "done", write result.json then end the turn', text)
+        self.assertIn("the moment this turn ends", text)
+        self.assertIn("no extra turn", text)
+        self.assertNotIn("long work", text)
+        self.assertNotIn("reach a safe checkpoint", text)
+
+    def test_notice_text_orders_checkpoint_then_immediate_stop(self) -> None:
+        text = restart_resume.notice_text("deploy activate", "/tmp/checkpoint.json")
+        self.assertIn("Supervisor restart is queued", text)
+        self.assertIn("/tmp/checkpoint.json", text)
+        self._assert_stand_down_contract(text)
+
+    def test_pending_prompt_notice_orders_checkpoint_then_immediate_stop(self) -> None:
+        text = restart_resume.pending_prompt_notice(
+            "deploy activate",
+            "/tmp/checkpoint.json",
+            turn_position={"spent": 2, "limit": 10, "remaining": 8},
+        )
+        self.assertIn("# Restart queued", text)
+        self.assertIn("/tmp/checkpoint.json", text)
+        self._assert_stand_down_contract(text)
+
+
 if __name__ == "__main__":
     unittest.main()

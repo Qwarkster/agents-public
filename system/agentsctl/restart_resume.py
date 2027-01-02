@@ -846,24 +846,39 @@ def pending_prompt_notice(
             )
     return (
         "\n# Restart queued\n\n"
-        f"A supervisor restart is queued ({reason or 'no reason given'}). "
-        f"Save your context now as JSON at {checkpoint_path} with state "
-        '("in_progress" or "done"), summary, done, in_progress, next_steps, '
-        f"artifacts, and branch/worktree/PR paths.{position_line} Do not start "
-        "new long work; finish the current step and end this turn cleanly. This "
-        "task resumes automatically in the same session after the restart.\n"
+        f"A supervisor restart is queued ({reason or 'no reason given'}). Your "
+        f"first action is to write the checkpoint JSON now to {checkpoint_path} "
+        'with state ("in_progress" or "done"), summary, done, in_progress, '
+        f"next_steps, artifacts, and branch/worktree/PR paths.{position_line} "
+        "Then stop: end your turn immediately after the checkpoint write. After "
+        "the checkpoint is written, make no further tool calls, edits, tests, "
+        "git operations or new steps - not even quick ones; everything else "
+        "happens after the restart resumes in this same session. If a tool call "
+        "or edit is already in progress, finish only that single one and begin "
+        "nothing else. Do not write result.json unless the task is actually "
+        'done; if state is "done", write result.json then end the turn. The '
+        "restart happens the moment this turn ends; there is no extra turn to "
+        "spend on small work. This task resumes automatically in the same "
+        "session after the restart.\n"
     )
 
 
 def notice_text(reason: str, checkpoint_path: Path | str) -> str:
     """Mid-run notice (ACP steer / trace warning) describing the restart."""
     return (
-        f"Supervisor restart is queued ({reason or 'no reason given'}). Save your "
-        f"context NOW before the restart: write {checkpoint_path} as JSON with "
-        'state ("in_progress" or "done"), summary, done, in_progress, next_steps, '
-        "artifacts, and branch/worktree/PR paths. Do not start new long work; "
-        "finish the current step and reach a safe checkpoint, then end this turn "
-        "cleanly. This task resumes automatically in this same session after the restart."
+        f"Supervisor restart is queued ({reason or 'no reason given'}). Your "
+        f"first action is to write the checkpoint JSON now to {checkpoint_path} "
+        'with state ("in_progress" or "done"), summary, done, in_progress, '
+        "next_steps, artifacts, and branch/worktree/PR paths. Then stop: end "
+        "your turn immediately after the checkpoint write. After the checkpoint "
+        "is written, make no further tool calls, edits, tests, git operations or "
+        "new steps - not even quick ones; everything else happens after the "
+        "restart resumes in this same session. If a tool call or edit is already "
+        "in progress, finish only that single one and begin nothing else. Do not "
+        "write result.json unless the task is actually done; if state is "
+        '"done", write result.json then end the turn. The restart happens the '
+        "moment this turn ends; there is no extra turn to spend on small work. "
+        "This task resumes automatically in this same session after the restart."
     )
 
 
